@@ -1,23 +1,26 @@
-import React, { useState, useEffect } from 'react';
-import { Lock, Zap, ExternalLink } from 'lucide-react';
+import React, { useState, useEffect, useCallback } from 'react';
+import { Lock, Zap } from 'lucide-react';
+
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
 
 export default function ProGate({ featureName, children }) {
   const [isPro, setIsPro] = useState(false);
   const [loading, setLoading] = useState(true);
   const [portalLoading, setPortalLoading] = useState(false);
 
-  useEffect(() => {
-    checkSubscriptionStatus();
-  }, []);
-
-  const checkSubscriptionStatus = async () => {
+  const checkSubscriptionStatus = useCallback(async () => {
     try {
       const token = localStorage.getItem('inkpdf_token');
-      const res = await fetch('http://localhost:5000/api/subscription', {
+      if (!token) {
+        setIsPro(false);
+        return;
+      }
+
+      const res = await fetch(`${API_BASE_URL}/api/subscription`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
       const data = await res.json();
-      
+
       if (res.ok && data.status === 'active' && data.plan_name && data.plan_name.toLowerCase().includes('pro')) {
         setIsPro(true);
       } else {
@@ -29,27 +32,35 @@ export default function ProGate({ featureName, children }) {
     } finally {
       setLoading(false);
     }
-  };
+  }, []);
+
+  useEffect(() => {
+    checkSubscriptionStatus();
+  }, [checkSubscriptionStatus]);
 
   const handleUpgrade = async () => {
     setPortalLoading(true);
     try {
       const token = localStorage.getItem('inkpdf_token');
-      // If user has a customer profile, open Stripe portal or redirect to checkout
-      const res = await fetch('http://localhost:5000/api/create-portal-session', {
+      if (!token) {
+        alert('Please log in first, then upgrade to InkPDF Pro via Billing.');
+        return;
+      }
+
+      const res = await fetch(`${API_BASE_URL}/api/create-checkout-session`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${token}` }
       });
       const data = await res.json();
-      
+
       if (res.ok && data.url) {
         window.location.href = data.url;
       } else {
-        alert('Please subscribe to InkPDF Pro via your billing panel to unlock this feature.');
+        alert(data.error || 'Please subscribe to InkPDF Pro via your billing panel to unlock this feature.');
       }
     } catch (err) {
       console.error(err);
-      alert('Could not initiate upgrade flow.');
+      alert('Could not initiate Walletdoc upgrade flow.');
     } finally {
       setPortalLoading(false);
     }
@@ -87,7 +98,7 @@ export default function ProGate({ featureName, children }) {
         className="flex items-center gap-2 px-6 py-3 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-semibold rounded-xl transition shadow-lg shadow-indigo-600/25 text-sm"
       >
         <Zap className="w-4 h-4" />
-        <span>{portalLoading ? 'Connecting to Stripe...' : 'Upgrade to Pro (ZAR)'}</span>
+        <span>{portalLoading ? 'Connecting to Walletdoc...' : 'Upgrade to Pro (ZAR)'}</span>
       </button>
     </div>
   );
