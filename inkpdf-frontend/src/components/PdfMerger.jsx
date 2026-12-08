@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { Files, Trash2, Download, Plus, CheckCircle2 } from 'lucide-react';
 import { mergePDFs } from '../utils/pdfEngine';
-import { trackPdfOperation } from '../utils/usageTracker'; // <-- 1. ADD THIS IMPORT
+import { trackPdfOperation } from '../utils/usageTracker';
 
-export default function PdfMerger({ onOperationComplete, onQuotaExceeded }) {
+export default function PdfMerger({ onOperationComplete, onQuotaExceeded, onRequireAuth }) {
   const [files, setFiles] = useState([]);
   const [merging, setMerging] = useState(false);
   const [success, setSuccess] = useState(false);
@@ -28,12 +28,10 @@ export default function PdfMerger({ onOperationComplete, onQuotaExceeded }) {
     setSuccess(false);
 
     try {
-      // 2. CHECK & LOG DAILY QUOTA BEFORE MERGING
       await trackPdfOperation('merge');
 
       const mergedBytes = await mergePDFs(files);
-      
-      // Create a blob and trigger download
+
       const blob = new Blob([mergedBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -48,7 +46,9 @@ export default function PdfMerger({ onOperationComplete, onQuotaExceeded }) {
       onOperationComplete?.();
     } catch (err) {
       console.error('Merge error:', err);
-      if (err?.isQuotaExceeded) {
+      if (err?.isAuthRequired || err?.status === 401) {
+        onRequireAuth?.();
+      } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
       } else {
         alert(err.message || 'Failed to merge PDF files.');
