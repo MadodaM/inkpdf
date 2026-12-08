@@ -1,9 +1,9 @@
 import React, { useState } from 'react';
 import { Upload, Minimize2, FileText, Download, CheckCircle2, Sliders } from 'lucide-react';
 import { compressPDF } from '../utils/pdfEngine';
-import { trackPdfOperation } from '../utils/usageTracker'; // <-- 1. ADD THIS IMPORT
+import { trackPdfOperation } from '../utils/usageTracker';
 
-export default function PdfCompressor({ onOperationComplete, onQuotaExceeded }) {
+export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, onRequireAuth }) {
   const [pdfFile, setPdfFile] = useState(null);
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
@@ -34,13 +34,11 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded }) 
     setSuccess(false);
 
     try {
-      // 2. CHECK & LOG DAILY QUOTA BEFORE COMPRESSING
       await trackPdfOperation('compress');
 
       const optimizedBytes = await compressPDF(pdfBytes, { stripMetadata });
       setCompressedSize(optimizedBytes.length);
 
-      // Trigger download
       const blob = new Blob([optimizedBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
@@ -55,7 +53,9 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded }) 
       onOperationComplete?.();
     } catch (err) {
       console.error('Compression error:', err);
-      if (err?.isQuotaExceeded) {
+      if (err?.isAuthRequired || err?.status === 401) {
+        onRequireAuth?.();
+      } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
       } else {
         alert(err.message || 'Failed to compress PDF.');
@@ -73,7 +73,7 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded }) 
     return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
   };
 
-  const savingsPercent = compressedSize && fileSize > 0 
+  const savingsPercent = compressedSize && fileSize > 0
     ? Math.max(0, Math.round((1 - compressedSize / fileSize) * 100))
     : 0;
 
