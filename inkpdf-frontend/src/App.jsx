@@ -155,9 +155,14 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => navigateTab('viewer')}
-                className="font-bold text-lg text-indigo-600"
+                className="flex items-center focus:outline-none"
+                title="InkPDF Home"
               >
-                InkPDF
+                <img
+                  src="/logo.png"
+                  alt="InkPDF"
+                  className="h-9 w-auto object-contain"
+                />
               </button>
               <span className="text-xs px-2.5 py-0.5 bg-indigo-50 text-indigo-600 rounded-full border border-indigo-200 font-medium">
                 POPIA Compliant • ZAR
