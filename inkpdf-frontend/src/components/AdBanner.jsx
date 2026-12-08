@@ -7,15 +7,25 @@ import React, { useEffect, useRef } from 'react';
  * @param {string} width - Banner width (e.g., '728').
  * @param {string} height - Banner height (e.g., '90').
  */
-export default function AdBanner({ zoneId, accountId = 'YOUR_ACCOUNT_ID', width = '728', height = '90' }) {
+export default function AdBanner({
+  zoneId = import.meta.env.VITE_ADBUTLER_ZONE_ID,
+  accountId = import.meta.env.VITE_ADBUTLER_ACCOUNT_ID,
+  width = '728',
+  height = '90',
+}) {
   const containerRef = useRef(null);
 
+  const hasValidConfig =
+    Boolean(zoneId && accountId) &&
+    !String(zoneId).startsWith('YOUR_') &&
+    !String(accountId).startsWith('YOUR_');
+
   useEffect(() => {
-    if (!zoneId || !accountId) return;
+    if (!hasValidConfig) return;
 
     // Create unique placement container ID
     const placementId = `ab_zone_${zoneId}_${Math.floor(Math.random() * 1000000)}`;
-    
+
     if (containerRef.current) {
       containerRef.current.innerHTML = `<div id="${placementId}"></div>`;
     }
@@ -24,15 +34,15 @@ export default function AdBanner({ zoneId, accountId = 'YOUR_ACCOUNT_ID', width 
     const script = document.createElement('script');
     script.type = 'text/javascript';
     script.async = true;
-    script.src = `https://servedbyadbutler.com/app.js`;
-    
+    script.src = 'https://servedbyadbutler.com/app.js';
+
     script.onload = () => {
       if (window.AdButler) {
         window.AdButler.ads = window.AdButler.ads || [];
         window.AdButler.ads.push({
           handler: function () {
             window.AdButler.register(accountId, zoneId, [width, height], placementId, {});
-          }
+          },
         });
       }
     };
@@ -40,16 +50,23 @@ export default function AdBanner({ zoneId, accountId = 'YOUR_ACCOUNT_ID', width 
     document.body.appendChild(script);
 
     return () => {
-      // Clean up script on unmount
       if (script.parentNode) {
         script.parentNode.removeChild(script);
       }
     };
-  }, [zoneId, accountId, width, height]);
+  }, [hasValidConfig, zoneId, accountId, width, height]);
+
+  if (!hasValidConfig) {
+    return null;
+  }
 
   return (
     <div className="flex justify-center items-center my-4 overflow-hidden rounded-lg border border-slate-200 bg-white p-2 shadow-sm">
-      <div ref={containerRef} style={{ width: `${width}px`, height: `${height}px` }} className="flex items-center justify-center bg-slate-50">
+      <div
+        ref={containerRef}
+        style={{ width: `${width}px`, height: `${height}px` }}
+        className="flex items-center justify-center bg-slate-50"
+      >
         <span className="text-xs text-slate-400 font-mono">Advertisement</span>
       </div>
     </div>
