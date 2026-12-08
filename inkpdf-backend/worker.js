@@ -1,10 +1,12 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { jwt, sign, verify } from 'hono/jwt';
+import { createRemoteJWKSet, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { Client } from 'pg';
 
 const app = new Hono();
+const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
 
 // CORS Middleware
 app.use('*', async (c, next) => {
@@ -27,6 +29,41 @@ async function getDb(env) {
   const client = new Client({ connectionString: env.DATABASE_URL });
   await client.connect();
   return client;
+}
+
+// OAuth User Lookup / Creation Helper
+async function findOrCreateOAuthUser(client, { email, provider, providerSub }) {
+  const normalizedEmail = email?.toLowerCase().trim();
+
+  if (providerSub) {
+    const bySub = await client.query(
+      'SELECT id, email FROM users WHERE auth_provider = $1 AND provider_sub = $2 LIMIT 1',
+      [provider, providerSub]
+    );
+    if (bySub.rows.length > 0) return bySub.rows[0];
+  }
+
+  if (normalizedEmail) {
+    const byEmail = await client.query(
+      'SELECT id, email FROM users WHERE LOWER(email) = $1 LIMIT 1',
+      [normalizedEmail]
+    );
+    if (byEmail.rows.length > 0) {
+      await client.query(
+        'UPDATE users SET auth_provider = COALESCE(auth_provider, $1), provider_sub = COALESCE(provider_sub, $2) WHERE id = $3',
+        [provider, providerSub || null, byEmail.rows[0].id]
+      );
+      return byEmail.rows[0];
+    }
+
+    const inserted = await client.query(
+      'INSERT INTO users (email, password_hash, auth_provider, provider_sub) VALUES ($1, NULL, $2, $3) RETURNING id, email',
+      [normalizedEmail, provider, providerSub || null]
+    );
+    return inserted.rows[0];
+  }
+
+  throw new Error('Provider did not supply a verified email address.');
 }
 
 // Health Check
@@ -83,6 +120,11 @@ app.post('/api/auth/login', async (c) => {
     }
 
     const user = res.rows[0];
+    if (!user.password_hash) {
+      await client.end();
+      return c.json({ error: 'This account uses Google or Apple sign-in.' }, 401);
+    }
+
     const valid = await bcrypt.compare(password, user.password_hash);
     if (!valid) {
       await client.end();
@@ -95,6 +137,88 @@ app.post('/api/auth/login', async (c) => {
   } catch (err) {
     await client.end();
     return c.json({ error: 'Internal server error' }, 500);
+  }
+});
+
+// Google Sign-In / Sign-Up
+app.post('/api/auth/google', async (c) => {
+  const { credential } = await c.req.json();
+  if (!credential) return c.json({ error: 'Missing Google credential' }, 400);
+
+  try {
+    const verifyRes = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`
+    );
+    if (!verifyRes.ok) {
+      return c.json({ error: 'Invalid Google token' }, 401);
+    }
+
+    const googlePayload = await verifyRes.json();
+    const expectedAud = c.env.GOOGLE_CLIENT_ID;
+    if (expectedAud && googlePayload.aud !== expectedAud) {
+      return c.json({ error: 'Google token audience mismatch' }, 401);
+    }
+    if (googlePayload.email_verified !== 'true') {
+      return c.json({ error: 'Google email is not verified' }, 401);
+    }
+
+    const client = await getDb(c.env);
+    try {
+      const user = await findOrCreateOAuthUser(client, {
+        email: googlePayload.email,
+        provider: 'google',
+        providerSub: googlePayload.sub,
+      });
+      const token = await sign({ userId: user.id, email: user.email }, c.env.JWT_SECRET);
+      await client.end();
+      return c.json({ message: 'Google sign-in successful', token, user });
+    } catch (dbErr) {
+      await client.end();
+      return c.json({ error: dbErr.message || 'Failed to create user account' }, 400);
+    }
+  } catch (err) {
+    return c.json({ error: 'Google authentication failed' }, 500);
+  }
+});
+
+// Apple Sign-In / Sign-Up
+app.post('/api/auth/apple', async (c) => {
+  const { idToken, user: appleProfile } = await c.req.json();
+  if (!idToken) return c.json({ error: 'Missing Apple ID token' }, 400);
+
+  try {
+    const { payload } = await jwtVerify(idToken, APPLE_JWKS, {
+      issuer: 'https://appleid.apple.com',
+      audience: c.env.APPLE_CLIENT_ID,
+    });
+
+    const email = payload.email || appleProfile?.email;
+    const client = await getDb(c.env);
+    try {
+      const dbUser = await findOrCreateOAuthUser(client, {
+        email,
+        provider: 'apple',
+        providerSub: payload.sub,
+      });
+      const token = await sign({ userId: dbUser.id, email: dbUser.email }, c.env.JWT_SECRET);
+      await client.end();
+      return c.json({
+        message: 'Apple sign-in successful',
+        token,
+        user: {
+          id: dbUser.id,
+          email: dbUser.email,
+          name: appleProfile?.name
+            ? `${appleProfile.name.firstName || ''} ${appleProfile.name.lastName || ''}`.trim()
+            : undefined,
+        },
+      });
+    } catch (dbErr) {
+      await client.end();
+      return c.json({ error: dbErr.message || 'Failed to create user account' }, 400);
+    }
+  } catch (err) {
+    return c.json({ error: 'Apple authentication failed' }, 401);
   }
 });
 
