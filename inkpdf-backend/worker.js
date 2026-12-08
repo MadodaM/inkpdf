@@ -12,7 +12,7 @@ app.use('*', async (c, next) => {
     .split(',')
     .map(s => s.trim());
   const origin = c.req.header('Origin');
-  
+
   const corsMiddleware = cors({
     origin: allowed.includes(origin) ? origin : allowed[0],
     allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
@@ -95,6 +95,32 @@ app.post('/api/auth/login', async (c) => {
   } catch (err) {
     await client.end();
     return c.json({ error: 'Internal server error' }, 500);
+  }
+});
+
+// Subscription Status
+app.get('/api/subscription', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader) return c.json({ error: 'Missing authorization header' }, 401);
+
+  try {
+    const token = authHeader.replace('Bearer ', '');
+    const payload = await verify(token, c.env.JWT_SECRET);
+
+    const client = await getDb(c.env);
+    const res = await client.query(
+      'SELECT plan_type AS plan_name, status, current_period_end FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+      [payload.userId]
+    );
+    await client.end();
+
+    if (res.rows.length === 0) {
+      return c.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
+    }
+
+    return c.json(res.rows[0]);
+  } catch (err) {
+    return c.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
   }
 });
 
