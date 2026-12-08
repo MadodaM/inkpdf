@@ -8,8 +8,8 @@ export default function AuthForm({ onLoginSuccess }) {
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Dynamically resolve API URL with empty string fallback for relative proxying
-  const API_BASE_URL = import.meta.env.VITE_API_URL ? import.meta.env.VITE_API_URL.replace(/\/$/, '') : '';
+  // Use VITE_API_URL if injected at build time, otherwise default to the live Cloudflare Worker
+  const API_BASE_URL = (import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev').replace(/\/$/, '');
 
   const handleSubmit = async (e) => {
     e.preventDefault();
