@@ -287,6 +287,102 @@ app.get('/api/usage/status', async (c) => {
   }
 });
 
+// Record & Enforce 24-Hour Usage Quota
+app.post('/api/usage/log', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return c.json({ error: 'Please sign in to track and run PDF operations.', code: 'AUTH_REQUIRED' }, 401);
+  }
+
+  let payload;
+  try {
+    const token = authHeader.replace('Bearer ', '').trim();
+    payload = await verify(token, c.env.JWT_SECRET, 'HS256');
+  } catch (err) {
+    return c.json({ error: 'Invalid or expired session. Please sign in again.', code: 'INVALID_TOKEN' }, 401);
+  }
+
+  let body = {};
+  try {
+    body = await c.req.json();
+  } catch (_) {
+    body = {};
+  }
+  const operation = typeof body.operation === 'string' && body.operation.trim()
+    ? body.operation.trim().slice(0, 64)
+    : 'pdf_operation';
+
+  const client = await getDb(c.env);
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [payload.userId]);
+
+    const subRes = await client.query(
+      `SELECT plan_type, status
+       FROM subscriptions
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [payload.userId]
+    );
+
+    const isPro =
+      subRes.rows[0]?.status === 'active' &&
+      subRes.rows[0]?.plan_type?.toLowerCase().includes('pro');
+
+    const dailyLimit = 3;
+    const usageRes = await client.query(
+      `SELECT COUNT(*)::int AS count
+       FROM usage_logs
+       WHERE user_id = $1
+         AND logged_at >= NOW() - INTERVAL '24 hours'`,
+      [payload.userId]
+    );
+    const usedToday = usageRes.rows[0].count;
+
+    if (!isPro && usedToday >= dailyLimit) {
+      await client.query('ROLLBACK');
+      await client.end();
+      return c.json(
+        {
+          error: 'Daily free quota of 3 operations in 24 hours reached. Upgrade to InkPDF Pro for unlimited operations.',
+          code: 'QUOTA_EXCEEDED',
+          isPro: false,
+          usedToday,
+          dailyLimit,
+          remaining: 0,
+        },
+        429
+      );
+    }
+
+    await client.query(
+      `INSERT INTO usage_logs (user_id, operation, logged_at)
+       VALUES ($1, $2, NOW())`,
+      [payload.userId, operation]
+    );
+
+    await client.query('COMMIT');
+    await client.end();
+
+    const nextUsed = usedToday + 1;
+    return c.json({
+      allowed: true,
+      operation,
+      isPro: !!isPro,
+      usedToday: nextUsed,
+      dailyLimit,
+      remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - nextUsed),
+    });
+  } catch (err) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (_) {}
+    await client.end();
+    return c.json({ error: 'Failed to record usage quota.' }, 500);
+  }
+});
+
 // Walletdoc Checkout Session Endpoint
 app.post('/api/create-checkout-session', async (c) => {
   const authHeader = c.req.header('Authorization');
