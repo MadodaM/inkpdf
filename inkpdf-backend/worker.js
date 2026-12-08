@@ -105,7 +105,7 @@ app.get('/api/subscription', async (c) => {
 
   try {
     const token = authHeader.replace('Bearer ', '');
-    const payload = await verify(token, c.env.JWT_SECRET);
+    const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
 
     const client = await getDb(c.env);
     const res = await client.query(
@@ -121,6 +121,45 @@ app.get('/api/subscription', async (c) => {
     return c.json(res.rows[0]);
   } catch (err) {
     return c.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
+  }
+});
+
+// 24-Hour Usage Quota Status
+app.get('/api/usage/status', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader) return c.json({ error: 'Missing authorization header' }, 401);
+
+  try {
+    const token = authHeader.replace('Bearer ', '');
+    const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
+
+    const client = await getDb(c.env);
+    const subRes = await client.query(
+      'SELECT plan_type, status FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+      [payload.userId]
+    );
+
+    const isPro =
+      subRes.rows[0]?.status === 'active' &&
+      subRes.rows[0]?.plan_type?.toLowerCase().includes('pro');
+
+    const usageRes = await client.query(
+      `SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND logged_at >= NOW() - INTERVAL '24 hours'`,
+      [payload.userId]
+    );
+    await client.end();
+
+    const usedToday = parseInt(usageRes.rows[0].count, 10);
+    const dailyLimit = 3;
+
+    return c.json({
+      isPro: !!isPro,
+      usedToday,
+      dailyLimit,
+      remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - usedToday),
+    });
+  } catch (err) {
+    return c.json({ error: 'Failed to fetch usage status.' }, 500);
   }
 });
 
