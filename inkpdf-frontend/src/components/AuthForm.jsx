@@ -9,7 +9,6 @@ export default function AuthForm({ onLoginSuccess }) {
   const [loading, setLoading] = useState(false);
   const googleBtnRef = useRef(null);
 
-  // Use VITE_API_URL if injected at build time, otherwise default to the live Cloudflare Worker
   const API_BASE_URL = (import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev').replace(/\/$/, '');
   const GOOGLE_CLIENT_ID = import.meta.env.VITE_GOOGLE_CLIENT_ID;
   const APPLE_CLIENT_ID = import.meta.env.VITE_APPLE_CLIENT_ID;
@@ -24,7 +23,6 @@ export default function AuthForm({ onLoginSuccess }) {
     }
   };
 
-  // Google Sign-In Initialization
   useEffect(() => {
     if (!GOOGLE_CLIENT_ID || !googleBtnRef.current) return;
 
@@ -79,7 +77,6 @@ export default function AuthForm({ onLoginSuccess }) {
     }
   }, [isLogin, GOOGLE_CLIENT_ID, API_BASE_URL]);
 
-  // Apple Sign-In Script Loading
   useEffect(() => {
     if (!APPLE_CLIENT_ID) return;
     if (document.getElementById('appleid-script')) return;
@@ -164,8 +161,8 @@ export default function AuthForm({ onLoginSuccess }) {
           {isLogin ? 'Welcome Back to InkPDF' : 'Create Your InkPDF Account'}
         </h2>
         <p className="text-sm text-slate-600 mt-1">
-          {isLogin 
-            ? 'Access your ZAR billing and client-side PDF tools' 
+          {isLogin
+            ? 'Access your ZAR billing and client-side PDF tools'
             : 'Join South Africa’s high-performance PDF SaaS platform'}
         </p>
       </div>
@@ -176,7 +173,6 @@ export default function AuthForm({ onLoginSuccess }) {
         </div>
       )}
 
-      {/* OAuth Buttons Section */}
       {(GOOGLE_CLIENT_ID || APPLE_CLIENT_ID) && (
         <div className="w-full space-y-3 mb-4">
           {GOOGLE_CLIENT_ID && (
@@ -240,4 +236,31 @@ export default function AuthForm({ onLoginSuccess }) {
         <button
           type="submit"
           disabled={loading}
-          className="w-full flex items-center justify-center gap-2 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold rounded-lg transition shadow-md shadow-indigo-60
+          className="w-full flex items-center justify-center gap-2 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-semibold rounded-lg transition shadow-md shadow-indigo-600/20"
+        >
+          {loading ? (
+            <span>Processing...</span>
+          ) : isLogin ? (
+            <>
+              <LogIn className="w-4 h-4" /> <span>Sign In</span>
+            </>
+          ) : (
+            <>
+              <UserPlus className="w-4 h-4" /> <span>Create Account</span>
+            </>
+          )}
+        </button>
+      </form>
+
+      <div className="mt-6 text-center text-sm text-slate-600">
+        {isLogin ? "Don't have an account? " : "Already have an account? "}
+        <button
+          onClick={() => setIsLogin(!isLogin)}
+          className="text-indigo-600 hover:underline font-semibold"
+        >
+          {isLogin ? 'Sign up' : 'Log in'}
+        </button>
+      </div>
+    </div>
+  );
+}
