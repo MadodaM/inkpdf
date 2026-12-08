@@ -2,14 +2,14 @@ import React, { useState } from 'react';
 import { Upload, Scissors, FileText, Download, CheckCircle2 } from 'lucide-react';
 import * as pdfjsLib from 'pdfjs-dist';
 import { extractPages } from '../utils/pdfEngine';
-import { trackPdfOperation } from '../utils/usageTracker'; // <-- 1. ADD THIS IMPORT
+import { trackPdfOperation } from '../utils/usageTracker';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.mjs',
   import.meta.url
 ).toString();
 
-export default function PdfSplitter({ onOperationComplete, onQuotaExceeded }) {
+export default function PdfSplitter({ onOperationComplete, onQuotaExceeded, onRequireAuth }) {
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
   const [totalPages, setTotalPages] = useState(0);
@@ -69,14 +69,12 @@ export default function PdfSplitter({ onOperationComplete, onQuotaExceeded }) {
     setSuccess(false);
 
     try {
-      // 2. CHECK & LOG DAILY QUOTA BEFORE SPLITTING/EXTRACTING
       await trackPdfOperation('split');
 
       if (splitMode === 'range') {
         const indices = parseRangeString(pageRange, totalPages);
         if (indices.length === 0) {
           alert('Please enter a valid page range.');
-          setProcessing(false);
           return;
         }
 
@@ -93,7 +91,9 @@ export default function PdfSplitter({ onOperationComplete, onQuotaExceeded }) {
       onOperationComplete?.();
     } catch (err) {
       console.error('Split error:', err);
-      if (err?.isQuotaExceeded) {
+      if (err?.isAuthRequired || err?.status === 401) {
+        onRequireAuth?.();
+      } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
       } else {
         alert(err.message || 'Failed to split/extract PDF pages.');
