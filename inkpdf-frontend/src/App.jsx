@@ -14,7 +14,7 @@ import AdBanner from './components/AdBanner';
 import LegalPage from './components/LegalPage'; // <-- 3a. IMPORT LEGAL PAGE
 import Footer from './components/Footer';       // <-- 3b. IMPORT FOOTER
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'http://localhost:5000';
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
 
 const PATH_TO_TAB = {
   '/terms': 'terms',
@@ -121,6 +121,7 @@ export default function App() {
     setUser(null);
     setIsPro(false);
     setShowUpgradeModal(false);
+    setActiveTab('viewer');
     setQuota({ loading: false, usedToday: 0, dailyLimit: 3, remaining: 3 });
   };
 
@@ -146,14 +147,18 @@ export default function App() {
       {/* 3d. RENDER LEGAL PAGE DIRECTLY IF ON /terms, /privacy, OR /refunds */}
       {isLegalTab ? (
         <LegalPage docType={activeTab} onBack={() => navigateTab('viewer')} />
-      ) : !user ? (
-        <AuthForm onLoginSuccess={(userData) => { setUser(userData); checkProStatus(); }} />
       ) : (
         <div className="w-full max-w-4xl space-y-6">
           {/* Header Bar */}
           <header className="flex flex-wrap justify-between items-center bg-white p-4 rounded-xl border border-slate-200 shadow-md gap-4">
             <div className="flex items-center gap-4">
-              <span className="font-bold text-lg text-indigo-600">InkPDF</span>
+              <button
+                type="button"
+                onClick={() => navigateTab('viewer')}
+                className="font-bold text-lg text-indigo-600"
+              >
+                InkPDF
+              </button>
               <span className="text-xs px-2.5 py-0.5 bg-indigo-50 text-indigo-600 rounded-full border border-indigo-200 font-medium">
                 POPIA Compliant • ZAR
               </span>
@@ -219,51 +224,67 @@ export default function App() {
 
             {/* 2. Daily Quota Badge + User Controls */}
             <div className="flex items-center gap-3">
-              {quota.loading ? (
-                <span className="text-xs px-2.5 py-1 rounded-full bg-slate-100 text-slate-500 font-medium">
-                  Checking quota...
-                </span>
-              ) : isPro ? (
-                <span className="text-xs px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
-                  Pro • Unlimited ops
-                </span>
-              ) : quota.remaining === 0 ? (
-                <button
-                  type="button"
-                  onClick={() => setShowUpgradeModal(true)}
-                  className="text-xs px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 font-semibold transition"
-                >
-                  0 / {quota.dailyLimit} free ops left • Upgrade
-                </button>
-              ) : (
-                <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-                  {quota.remaining} / {quota.dailyLimit} free ops left
-                </span>
+              {user && (
+                quota.loading ? (
+                  <span className="text-xs px-2.5 py-1 rounded-full bg-slate-100 text-slate-500 font-medium">
+                    Checking quota...
+                  </span>
+                ) : isPro ? (
+                  <span className="text-xs px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
+                    Pro • Unlimited ops
+                  </span>
+                ) : quota.remaining === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowUpgradeModal(true)}
+                    className="text-xs px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 font-semibold transition"
+                  >
+                    0 / {quota.dailyLimit} free ops left • Upgrade
+                  </button>
+                ) : (
+                  <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+                    {quota.remaining} / {quota.dailyLimit} free ops left
+                  </span>
+                )
               )}
 
-              <span className="text-sm text-slate-600 hidden sm:inline">
-                Signed in as <strong className="text-indigo-600">{user.email}</strong>
-              </span>
-              <button
-                onClick={handleLogout}
-                className="px-3 py-1.5 bg-red-50 border border-red-200 text-red-600 hover:bg-red-100 rounded-lg text-sm transition font-medium"
-              >
-                Sign Out
-              </button>
+              {user ? (
+                <>
+                  <span className="text-sm text-slate-600 hidden sm:inline">
+                    Signed in as <strong className="text-indigo-600">{user.email}</strong>
+                  </span>
+                  <button
+                    onClick={handleLogout}
+                    className="px-3 py-1.5 bg-red-50 border border-red-200 text-red-600 hover:bg-red-100 rounded-lg text-sm transition font-medium"
+                  >
+                    Sign Out
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => navigateTab(activeTab === 'auth' ? 'viewer' : 'auth')}
+                  className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg text-sm transition font-semibold"
+                >
+                  {activeTab === 'auth' ? 'Back to Tools' : 'Log In'}
+                </button>
+              )}
             </div>
           </header>
 
           {/* AdButler Banner - Displayed to Free Users Only */}
-          {!isPro && (
-            <AdBanner 
-              zoneId="YOUR_ADBUTLER_ZONE_ID" 
-              accountId="YOUR_ADBUTLER_ACCOUNT_ID" 
-              width="728" 
-              height="90" 
-            />
-          )}
+          {!isPro && <AdBanner width="728" height="90" />}
 
           {/* 2b. Active Workspace with Pro Gating & Quota Exceeded Trigger */}
+          {activeTab === 'auth' && (
+            <AuthForm
+              onLoginSuccess={(userData) => {
+                setUser(userData);
+                checkProStatus();
+                navigateTab('viewer');
+              }}
+            />
+          )}
           {activeTab === 'viewer' && (
             <PdfViewer onOperationComplete={refreshQuota} onQuotaExceeded={handleQuotaExceeded} />
           )}
