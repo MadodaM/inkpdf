@@ -1,5 +1,7 @@
 import React, { useState, useEffect } from 'react';
-import { CreditCard, ExternalLink, Zap, ShieldCheck } from 'lucide-react';
+import { CreditCard, ExternalLink, Zap } from 'lucide-react';
+
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
 
 export default function BillingPortal() {
   const [subscription, setSubscription] = useState(null);
@@ -14,7 +16,7 @@ export default function BillingPortal() {
   const fetchSubscription = async () => {
     try {
       const token = localStorage.getItem('inkpdf_token');
-      const res = await fetch('http://localhost:5000/api/subscription', {
+      const res = await fetch(`${API_BASE_URL}/api/subscription`, {
         headers: { 'Authorization': `Bearer ${token}` }
       });
       const data = await res.json();
@@ -22,7 +24,7 @@ export default function BillingPortal() {
       setSubscription(data);
     } catch (err) {
       console.error(err);
-      setError('Unable to connect to backend server. Ensure backend is running on port 5000.');
+      setError('Unable to load subscription details right now. Please try again.');
     } finally {
       setLoading(false);
     }
@@ -33,16 +35,16 @@ export default function BillingPortal() {
     setError('');
     try {
       const token = localStorage.getItem('inkpdf_token');
-      const res = await fetch('http://localhost:5000/api/create-checkout-session', {
+      const res = await fetch(`${API_BASE_URL}/api/create-checkout-session`, {
         method: 'POST',
         headers: { 'Authorization': `Bearer ${token}` }
       });
       const data = await res.json();
-      
+
       if (!res.ok) {
         throw new Error(data.error || 'Failed to initialize Walletdoc payment session.');
       }
-      
+
       if (data.url) {
         window.location.href = data.url;
       } else {
@@ -94,8 +96,8 @@ export default function BillingPortal() {
               <div>
                 <span className="text-slate-500 block text-xs">Renewal / Expiry Date</span>
                 <strong className="text-slate-800">
-                  {subscription?.current_period_end 
-                    ? new Date(subscription.current_period_end).toLocaleDateString() 
+                  {subscription?.current_period_end
+                    ? new Date(subscription.current_period_end).toLocaleDateString()
                     : 'N/A'}
                 </strong>
               </div>

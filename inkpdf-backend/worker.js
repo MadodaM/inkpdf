@@ -163,4 +163,81 @@ app.get('/api/usage/status', async (c) => {
   }
 });
 
+// Walletdoc Checkout Session Endpoint
+app.post('/api/create-checkout-session', async (c) => {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader) return c.json({ error: 'Missing authorization header' }, 401);
+
+  try {
+    const token = authHeader.replace('Bearer ', '');
+    const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
+
+    const client = await getDb(c.env);
+    const userRes = await client.query('SELECT email FROM users WHERE id = $1', [payload.userId]);
+    await client.end();
+
+    const email = userRes.rows[0]?.email;
+    const walletdocApiUrl =
+      c.env.WALLETDOC_API_URL || 'https://www.walletdoc.com/v1/payments';
+    const appOrigin = 'https://inkpdf.co';
+
+    const response = await fetch(walletdocApiUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${c.env.WALLETDOC_API_KEY}`,
+      },
+      body: JSON.stringify({
+        merchantId: c.env.WALLETDOC_MERCHANT_ID,
+        amount: 15000, // R150.00 in cents
+        currency: 'ZAR',
+        reference: `INKPDF-PRO-${payload.userId}-${Date.now()}`,
+        description: 'InkPDF Pro Monthly Subscription',
+        successUrl: `${appOrigin}/?payment=success`,
+        cancelUrl: `${appOrigin}/?payment=cancelled`,
+        customer: { email },
+      }),
+    });
+
+    const data = await response.json();
+    if (!response.ok) {
+      return c.json({ error: data.message || 'Failed to initialize Walletdoc payment' }, 500);
+    }
+
+    return c.json({ url: data.paymentUrl || data.url });
+  } catch (err) {
+    return c.json({ error: 'Failed to create payment session.' }, 500);
+  }
+});
+
+// Walletdoc Webhook Endpoint
+app.post('/api/webhook', async (c) => {
+  const event = await c.req.json();
+  const client = await getDb(c.env);
+
+  try {
+    if (event.status === 'successful' || event.type === 'payment.successful') {
+      const { reference, id: transactionId } = event;
+      const parts = reference ? reference.split('-') : [];
+      const userId = parts[2];
+
+      if (userId) {
+        await client.query(
+          `INSERT INTO subscriptions (user_id, walletdoc_transaction_id, plan_type, status, current_period_end)
+           VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days')
+           ON CONFLICT (walletdoc_transaction_id) DO UPDATE
+           SET status = EXCLUDED.status, current_period_end = NOW() + INTERVAL '30 days'`,
+          [userId, transactionId || reference, 'InkPDF Pro (ZAR)', 'active']
+        );
+      }
+    }
+
+    await client.end();
+    return c.json({ received: true });
+  } catch (err) {
+    await client.end();
+    return c.json({ error: 'Webhook handling failed.' }, 500);
+  }
+});
+
 export default app;
