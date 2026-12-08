@@ -2,14 +2,14 @@ import React, { useState, useEffect, useRef } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Upload, FileText, RotateCw } from 'lucide-react';
 import { rotatePage } from '../utils/pdfEngine';
-import { trackPdfOperation } from '../utils/usageTracker'; // <-- 1. ADD THIS IMPORT
+import { trackPdfOperation } from '../utils/usageTracker';
 
 pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
   'pdfjs-dist/build/pdf.worker.mjs',
   import.meta.url
 ).toString();
 
-export default function PdfViewer({ onOperationComplete, onQuotaExceeded }) {
+export default function PdfViewer({ onOperationComplete, onQuotaExceeded, onRequireAuth }) {
   const [pdfBytes, setPdfBytes] = useState(null);
   const [pdfDoc, setPdfDoc] = useState(null);
   const [pageNum, setPageNum] = useState(1);
@@ -32,7 +32,7 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded }) {
       const arrayBuffer = await file.arrayBuffer();
       setPdfBytes(new Uint8Array(arrayBuffer));
       const loadedPdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-      
+
       setPdfDoc(loadedPdf);
       setTotalPages(loadedPdf.numPages);
       setPageNum(1);
@@ -47,7 +47,6 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded }) {
   const handleRotate = async () => {
     if (!pdfBytes) return;
     try {
-      // 2. CHECK & LOG DAILY QUOTA BEFORE ROTATING/EDITING
       await trackPdfOperation('edit');
 
       const modifiedBytes = await rotatePage(pdfBytes, pageNum - 1);
@@ -57,7 +56,9 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded }) {
       onOperationComplete?.();
     } catch (err) {
       console.error('Rotation error:', err);
-      if (err?.isQuotaExceeded) {
+      if (err?.isAuthRequired || err?.status === 401) {
+        onRequireAuth?.();
+      } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
       } else {
         alert(err.message || 'Failed to rotate PDF page.');
