@@ -3,7 +3,7 @@ import { Upload, PenTool, Eraser, Download, CheckCircle2, FileText } from 'lucid
 import { signPDF } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
 
-export default function PdfSigner({ onOperationComplete, onQuotaExceeded }) {
+export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequireAuth }) {
   const [pdfFile, setPdfFile] = useState(null);
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
@@ -88,7 +88,9 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded }) {
       onOperationComplete?.();
     } catch (err) {
       console.error('Signing error:', err);
-      if (err?.isQuotaExceeded) {
+      if (err?.isAuthRequired || err?.status === 401) {
+        onRequireAuth?.();
+      } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
       } else {
         alert(err.message || 'Failed to apply signature to PDF.');
