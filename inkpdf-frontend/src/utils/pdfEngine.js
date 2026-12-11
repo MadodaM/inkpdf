@@ -1,61 +1,104 @@
-import { PDFDocument, degrees } from 'pdf-lib';
+import { PDFDocument, StandardFonts, degrees } from 'pdf-lib';
 
 /**
- * Merges multiple PDF File objects completely in the browser.
- * @param {File[]} files 
+ * Merges multiple PDF File objects (or ArrayBuffer / Uint8Array inputs) in the browser.
+ * @param {Array<File|ArrayBuffer|Uint8Array>} files
  * @returns {Promise<Uint8Array>} Merged PDF bytes
  */
 export async function mergePDFs(files) {
+  if (!Array.isArray(files) || files.length === 0) {
+    throw new Error('At least one PDF file is required to merge.');
+  }
+
   const mergedPdf = await PDFDocument.create();
 
   for (const file of files) {
-    const arrayBuffer = await file.arrayBuffer();
-    const pdf = await PDFDocument.load(arrayBuffer);
-    const copiedPages = await mergedPdf.copyPages(pdf, pdf.getPageIndices());
-    copiedPages.forEach((page) => mergedPdf.addPage(page));
+    const bytes =
+      file instanceof Uint8Array
+        ? file
+        : file instanceof ArrayBuffer
+          ? new Uint8Array(file)
+          : typeof file?.arrayBuffer === 'function'
+            ? new Uint8Array(await file.arrayBuffer())
+            : null;
+
+    if (!bytes) {
+      throw new Error('Unsupported file input provided to mergePDFs.');
+    }
+
+    const pdf = await PDFDocument.load(bytes);
+    const pageIndices = pdf.getPageIndices();
+    if (pageIndices.length === 0) continue;
+
+    const copiedPages = await mergedPdf.copyPages(pdf, pageIndices);
+    for (const page of copiedPages) {
+      mergedPdf.addPage(page);
+    }
   }
 
   return await mergedPdf.save();
 }
 
 /**
- * Rotates a specific page by 90 degrees.
- * @param {Uint8Array} pdfBytes 
- * @param {number} pageIndex 
+ * Rotates a specific page by a given angle (default: 90 degrees clockwise).
+ * @param {ArrayBuffer|Uint8Array} pdfBytes
+ * @param {number} pageIndex
+ * @param {number} [angleDelta=90]
  * @returns {Promise<Uint8Array>} Modified PDF bytes
  */
-export async function rotatePage(pdfBytes, pageIndex) {
+export async function rotatePage(pdfBytes, pageIndex, angleDelta = 90) {
   const pdfDoc = await PDFDocument.load(pdfBytes);
   const pages = pdfDoc.getPages();
-  if (pages[pageIndex]) {
-    const currentRotation = pages[pageIndex].getRotation().angle;
-    const newAngle = (currentRotation + 90) % 360;
-    pages[pageIndex].setRotation(degrees(newAngle)); // Fixed: Wrapped in degrees()
+
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pages.length) {
+    throw new RangeError(`Invalid page index ${pageIndex}. Document has ${pages.length} page(s).`);
   }
+
+  const page = pages[pageIndex];
+  const currentRotation = page.getRotation().angle;
+  const normalizedDelta = ((angleDelta % 360) + 360) % 360;
+  const newAngle = (currentRotation + normalizedDelta) % 360;
+
+  page.setRotation(degrees(newAngle));
   return await pdfDoc.save();
 }
 
 /**
- * Embeds an image signature onto a PDF page.
- * @param {Uint8Array} pdfBytes 
- * @param {Uint8Array} signatureImageBytes - PNG bytes of the signature
- * @param {number} pageIndex 
- * @param {number} x 
- * @param {number} y 
- * @param {number} width 
- * @param {number} height 
+ * Embeds an image signature (PNG or JPEG) onto a PDF page.
+ * @param {ArrayBuffer|Uint8Array} pdfBytes
+ * @param {ArrayBuffer|Uint8Array} signatureImageBytes
+ * @param {number} [pageIndex=0]
+ * @param {number} [x=100]
+ * @param {number} [y=100]
+ * @param {number} [width=150]
+ * @param {number} [height=60]
+ * @param {'png'|'jpg'|'jpeg'} [imageType='png']
  * @returns {Promise<Uint8Array>} Modified PDF bytes
  */
-export async function signPDF(pdfBytes, signatureImageBytes, pageIndex = 0, x = 100, y = 100, width = 150, height = 60) {
+export async function signPDF(
+  pdfBytes,
+  signatureImageBytes,
+  pageIndex = 0,
+  x = 100,
+  y = 100,
+  width = 150,
+  height = 60,
+  imageType = 'png'
+) {
   const pdfDoc = await PDFDocument.load(pdfBytes);
   const pages = pdfDoc.getPages();
-  const page = pages[pageIndex];
 
-  if (!page) throw new Error('Invalid page index');
+  if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pages.length) {
+    throw new RangeError(`Invalid page index ${pageIndex}. Document has ${pages.length} page(s).`);
+  }
 
-  const signatureImage = await pdfDoc.embedPng(signatureImageBytes);
+  const normalizedType = String(imageType).toLowerCase();
+  const signatureImage =
+    normalizedType === 'jpg' || normalizedType === 'jpeg'
+      ? await pdfDoc.embedJpg(signatureImageBytes)
+      : await pdfDoc.embedPng(signatureImageBytes);
 
-  page.drawImage(signatureImage, {
+  pages[pageIndex].drawImage(signatureImage, {
     x,
     y,
     width,
@@ -67,30 +110,45 @@ export async function signPDF(pdfBytes, signatureImageBytes, pageIndex = 0, x = 
 
 /**
  * Extracts specific 0-based page indices from a PDF into a new document.
- * @param {Uint8Array} pdfBytes 
+ * @param {ArrayBuffer|Uint8Array} pdfBytes
  * @param {number[]} pageIndices - Array of 0-based page numbers to extract
  * @returns {Promise<Uint8Array>} Extracted PDF bytes
  */
 export async function extractPages(pdfBytes, pageIndices) {
+  if (!Array.isArray(pageIndices) || pageIndices.length === 0) {
+    throw new Error('At least one page index must be provided to extractPages.');
+  }
+
   const sourcePdf = await PDFDocument.load(pdfBytes);
+  const totalPages = sourcePdf.getPageCount();
+
+  for (const index of pageIndices) {
+    if (!Number.isInteger(index) || index < 0 || index >= totalPages) {
+      throw new RangeError(`Invalid page index ${index}. Document has ${totalPages} page(s).`);
+    }
+  }
+
   const newPdf = await PDFDocument.create();
-  
   const copiedPages = await newPdf.copyPages(sourcePdf, pageIndices);
-  copiedPages.forEach((page) => newPdf.addPage(page));
+
+  for (const page of copiedPages) {
+    newPdf.addPage(page);
+  }
 
   return await newPdf.save();
 }
 
 /**
  * Compresses and optimizes a PDF document client-side.
- * @param {Uint8Array} pdfBytes 
- * @param {Object} options - { stripMetadata: boolean }
+ * @param {ArrayBuffer|Uint8Array} pdfBytes
+ * @param {{ stripMetadata?: boolean, useObjectStreams?: boolean }} [options]
  * @returns {Promise<Uint8Array>} Optimized PDF bytes
  */
-export async function compressPDF(pdfBytes, options = { stripMetadata: true }) {
+export async function compressPDF(pdfBytes, options = {}) {
+  const { stripMetadata = true, useObjectStreams = true } = options;
   const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
 
-  if (options.stripMetadata) {
+  if (stripMetadata) {
     pdfDoc.setTitle('');
     pdfDoc.setAuthor('');
     pdfDoc.setSubject('');
@@ -99,62 +157,43 @@ export async function compressPDF(pdfBytes, options = { stripMetadata: true }) {
     pdfDoc.setCreator('');
   }
 
-  // Save with useObjectStreams enabled to pack objects into compressed object streams
-  return await pdfDoc.save({ useObjectStreams: true });
+  return await pdfDoc.save({ useObjectStreams });
 }
 
-// --- ADDITIONS FOR PASSWORD PROTECTION & ENCRYPTION ---
+// --- PASSWORD PROTECTION & ENCRYPTION ---
 
 /**
- * Encrypts a PDF Uint8Array with user and owner passwords.
- * @param {Uint8Array} pdfBytes - Raw PDF bytes
- * @param {Object} options - { userPassword, ownerPassword }
- * @returns {Promise<Uint8Array>} Encrypted PDF bytes
+ * Placeholder for PDF encryption.
+ * Note: pdf-lib does not natively encrypt PDFs on save.
+ * @param {ArrayBuffer|Uint8Array} _pdfBytes
+ * @param {{ userPassword?: string, ownerPassword?: string|null }} [_options]
+ * @returns {Promise<Uint8Array>}
  */
-export async function encryptPDF(pdfBytes, { userPassword, ownerPassword = null }) {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
-  
-  const encryptedBytes = await pdfDoc.save({
-    userPassword: userPassword,
-    ownerPassword: ownerPassword || userPassword,
-    permissions: {
-      printing: 'highResolution',
-      modifying: false,
-      copying: false,
-      annotating: true,
-    },
-  });
-
-  return encryptedBytes;
+export async function encryptPDF(_pdfBytes, _options = {}) {
+  throw new Error(
+    'encryptPDF is not supported by pdf-lib natively. Implement PDF encryption via Web Crypto / PDF security handler or use a library/service that supports PDF encryption.'
+  );
 }
 
 /**
- * Loads and decrypts a password-protected PDF document.
- * @param {ArrayBuffer|Uint8Array} pdfBytes - Raw encrypted PDF bytes
- * @param {string} password - Password to unlock the PDF
- * @returns {Promise<PDFDocument>} Loaded pdf-lib PDFDocument instance
+ * Placeholder for decrypting/loading password-protected PDFs.
+ * Note: pdf-lib does not natively decrypt password-protected PDFs.
+ * @param {ArrayBuffer|Uint8Array} _pdfBytes
+ * @param {string} _password
+ * @returns {Promise<PDFDocument>}
  */
-export async function loadEncryptedPDF(pdfBytes, password) {
-  try {
-    const pdfDoc = await PDFDocument.load(pdfBytes, {
-      password: password,
-      ignoreEncryption: false,
-    });
-    return pdfDoc;
-  } catch (err) {
-    if (err.message?.includes('password') || err.name === 'PasswordRequirementError') {
-      throw new Error('Incorrect password. Failed to decrypt PDF.');
-    }
-    throw err;
-  }
+export async function loadEncryptedPDF(_pdfBytes, _password) {
+  throw new Error(
+    'loadEncryptedPDF is not supported by pdf-lib natively. Decrypt the PDF first before loading it with pdf-lib.'
+  );
 }
 
-// --- ADDITIONS FOR INTERACTIVE FORM FILLING (ACROFORMS) ---
+// --- INTERACTIVE FORM FILLING (ACROFORMS) ---
 
 /**
  * Extracts form field definitions from a PDF.
- * @param {Uint8Array} pdfBytes 
- * @returns {Promise<Array<{ name: string, type: string, value: string|boolean, options?: string[] }>>}
+ * @param {ArrayBuffer|Uint8Array} pdfBytes
+ * @returns {Promise<Array<{ name: string, type: string, value: string|boolean|string[], options?: string[] }>>}
  */
 export async function getPdfFormFields(pdfBytes) {
   const pdfDoc = await PDFDocument.load(pdfBytes);
@@ -163,59 +202,88 @@ export async function getPdfFormFields(pdfBytes) {
 
   return fields.map((field) => {
     const name = field.getName();
-    const type = field.constructor.name; // e.g. PDFTextField, PDFCheckBox, PDFDropdown, PDFRadioGroup
+    const type = field.constructor.name;
 
     let value = '';
-    let options = [];
+    let options;
 
-    if (type === 'PDFTextField') {
-      value = field.getText() || '';
-    } else if (type === 'PDFCheckBox') {
-      value = field.isChecked();
-    } else if (type === 'PDFDropdown') {
-      value = field.getSelected()[0] || '';
-      options = field.getOptions();
-    } else if (type === 'PDFRadioGroup') {
-      value = field.getSelected() || '';
-      options = field.getOptions();
+    switch (type) {
+      case 'PDFTextField':
+        value = field.getText() ?? '';
+        break;
+      case 'PDFCheckBox':
+        value = field.isChecked();
+        break;
+      case 'PDFDropdown':
+        value = field.getSelected() ?? [];
+        options = field.getOptions();
+        break;
+      case 'PDFRadioGroup':
+        value = field.getSelected() ?? '';
+        options = field.getOptions();
+        break;
+      case 'PDFOptionList':
+        value = field.getSelected() ?? [];
+        options = field.getOptions();
+        break;
+      default:
+        value = '';
+        break;
     }
 
-    return { name, type, value, options };
+    return options !== undefined ? { name, type, value, options } : { name, type, value };
   });
 }
 
 /**
- * Fills PDF form fields with new values and exports the modified PDF.
- * @param {Uint8Array} pdfBytes 
- * @param {Object} fieldData - Key-value map of field names to values
- * @param {boolean} flatten - If true, bakes inputs directly into document pages
+ * Fills PDF form fields with new values, updates appearances, and optionally flattens.
+ * @param {ArrayBuffer|Uint8Array} pdfBytes
+ * @param {Record<string, string|boolean|string[]>} fieldData
+ * @param {boolean} [flatten=false]
  * @returns {Promise<Uint8Array>}
  */
-export async function fillAndSaveForm(pdfBytes, fieldData, flatten = false) {
+export async function fillAndSaveForm(pdfBytes, fieldData = {}, flatten = false) {
   const pdfDoc = await PDFDocument.load(pdfBytes);
   const form = pdfDoc.getForm();
+  const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
 
   for (const [name, value] of Object.entries(fieldData)) {
     try {
       const field = form.getField(name);
       const type = field.constructor.name;
 
-      if (type === 'PDFTextField') {
-        field.setText(String(value));
-      } else if (type === 'PDFCheckBox') {
-        if (value) field.check();
-        else field.uncheck();
-      } else if (type === 'PDFDropdown') {
-        field.select(String(value));
-      } else if (type === 'PDFRadioGroup') {
-        field.select(String(value));
+      switch (type) {
+        case 'PDFTextField':
+          field.setText(value == null ? '' : String(value));
+          break;
+        case 'PDFCheckBox':
+          if (Boolean(value)) field.check();
+          else field.uncheck();
+          break;
+        case 'PDFDropdown':
+        case 'PDFOptionList':
+          if (Array.isArray(value)) {
+            field.select(value.map(String));
+          } else if (value !== undefined && value !== null && String(value) !== '') {
+            field.select(String(value));
+          }
+          break;
+        case 'PDFRadioGroup':
+          if (value !== undefined && value !== null && String(value) !== '') {
+            field.select(String(value));
+          }
+          break;
+        default:
+          break;
       }
     } catch (err) {
-      console.warn(`Could not set field "${name}":`, err.message);
+      console.warn(`Could not set field "${name}":`, err?.message ?? err);
     }
   }
 
-  // Flattening renders form inputs permanently onto the page
+  // Ensure appearance streams are generated cleanly before saving or flattening
+  form.updateFieldAppearances(helveticaFont);
+
   if (flatten) {
     form.flatten();
   }

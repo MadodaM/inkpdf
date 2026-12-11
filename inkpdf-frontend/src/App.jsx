@@ -477,11 +477,12 @@ export default function App() {
               )}
               {activeTab === 'viewer' && (
                 <PdfViewer
-                  user={user}
-                  onRequireAuth={() => handleRequireAuth('viewer')}
-                  onOperationComplete={refreshQuota}
-                  onQuotaExceeded={handleQuotaExceeded}
-                />
+				  user={user}
+				  isPro={isPro}
+				  onRequireAuth={() => handleRequireAuth('viewer')}
+				  onOperationComplete={refreshQuota}
+				  onQuotaExceeded={handleQuotaExceeded}
+				/>
               )}
               {activeTab === 'merger' && (
                 <ProGate featureName="PDF Merging" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
