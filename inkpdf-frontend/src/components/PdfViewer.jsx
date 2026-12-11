@@ -1,6 +1,15 @@
 import React, { useState, useEffect, useRef } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
-import { ChevronLeft, ChevronRight, ZoomIn, ZoomOut, Upload, FileText, RotateCw } from 'lucide-react';
+import {
+  ChevronLeft,
+  ChevronRight,
+  ZoomIn,
+  ZoomOut,
+  Upload,
+  FileText,
+  RotateCw,
+  Download,
+} from 'lucide-react';
 import { rotatePage } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
 
@@ -16,6 +25,7 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded, onRequ
   const [totalPages, setTotalPages] = useState(0);
   const [scale, setScale] = useState(1.2);
   const [loading, setLoading] = useState(false);
+  const [rotating, setRotating] = useState(false);
   const [fileName, setFileName] = useState('');
 
   const canvasRef = useRef(null);
@@ -45,7 +55,8 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded, onRequ
   };
 
   const handleRotate = async () => {
-    if (!pdfBytes) return;
+    if (!pdfBytes || rotating) return;
+    setRotating(true);
     try {
       await trackPdfOperation('edit');
 
@@ -63,7 +74,22 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded, onRequ
       } else {
         alert(err.message || 'Failed to rotate PDF page.');
       }
+    } finally {
+      setRotating(false);
     }
+  };
+
+  const handleDownload = () => {
+    if (!pdfBytes) return;
+    const blob = new Blob([pdfBytes], { type: 'application/pdf' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName ? fileName.replace(/\.pdf$/i, '-edited.pdf') : 'edited.pdf';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
   };
 
   useEffect(() => {
@@ -129,17 +155,32 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded, onRequ
               <span className="truncate">{fileName}</span>
             </div>
 
-            <button
-              onClick={handleRotate}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg text-sm transition font-medium"
-              title="Rotate Page 90°"
-            >
-              <RotateCw className="w-4 h-4 text-indigo-600" />
-              <span>Rotate</span>
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={rotating}
+                onClick={handleRotate}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 border border-slate-200 rounded-lg text-sm transition font-medium"
+                title="Rotate Page 90°"
+              >
+                <RotateCw className={`w-4 h-4 text-indigo-600 ${rotating ? 'animate-spin' : ''}`} />
+                <span>{rotating ? 'Rotating...' : 'Rotate'}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleDownload}
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-lg text-sm transition font-medium"
+                title="Download PDF"
+              >
+                <Download className="w-4 h-4" />
+                <span>Download</span>
+              </button>
+            </div>
 
             <div className="flex items-center gap-2">
               <button
+                type="button"
                 disabled={pageNum <= 1}
                 onClick={() => setPageNum((prev) => prev - 1)}
                 className="p-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 text-slate-700 border border-slate-200 rounded-lg transition"
@@ -150,6 +191,7 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded, onRequ
                 {pageNum} / {totalPages}
               </span>
               <button
+                type="button"
                 disabled={pageNum >= totalPages}
                 onClick={() => setPageNum((prev) => prev + 1)}
                 className="p-1.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-40 text-slate-700 border border-slate-200 rounded-lg transition"
@@ -160,6 +202,7 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded, onRequ
 
             <div className="flex items-center gap-1">
               <button
+                type="button"
                 onClick={() => setScale((s) => Math.max(0.5, s - 0.2))}
                 className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg transition"
                 title="Zoom Out"
@@ -168,6 +211,7 @@ export default function PdfViewer({ onOperationComplete, onQuotaExceeded, onRequ
               </button>
               <span className="text-xs font-mono px-2 text-slate-600">{Math.round(scale * 100)}%</span>
               <button
+                type="button"
                 onClick={() => setScale((s) => Math.min(3.0, s + 0.2))}
                 className="p-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg transition"
                 title="Zoom In"

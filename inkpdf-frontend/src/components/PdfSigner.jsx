@@ -8,13 +8,14 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
   const [isDrawing, setIsDrawing] = useState(false);
+  const [hasSignature, setHasSignature] = useState(false);
   const [signing, setSigning] = useState(false);
   const [success, setSuccess] = useState(false);
 
   const sigCanvasRef = useRef(null);
 
   const handleFileUpload = async (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (!file || file.type !== 'application/pdf') return;
 
     setFileName(file.name);
@@ -24,39 +25,67 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
     setSuccess(false);
   };
 
-  const startDrawing = (e) => {
-    setIsDrawing(true);
-    const canvas = sigCanvasRef.current;
-    const ctx = canvas.getContext('2d');
+  const getCanvasPoint = (e, canvas) => {
     const rect = canvas.getBoundingClientRect();
+    const scaleX = canvas.width / (rect.width || 1);
+    const scaleY = canvas.height / (rect.height || 1);
+    return {
+      x: (e.clientX - rect.left) * scaleX,
+      y: (e.clientY - rect.top) * scaleY,
+    };
+  };
+
+  const startDrawing = (e) => {
+    const canvas = sigCanvasRef.current;
+    if (!canvas) return;
+    canvas.setPointerCapture?.(e.pointerId);
+
+    const ctx = canvas.getContext('2d');
+    const { x, y } = getCanvasPoint(e, canvas);
     ctx.beginPath();
-    ctx.moveTo(e.clientX - rect.left, e.clientY - rect.top);
+    ctx.moveTo(x, y);
+    setIsDrawing(true);
+    setSuccess(false);
   };
 
   const draw = (e) => {
-    if (!isDrawing) return;
+    if (!isDrawing || !sigCanvasRef.current) return;
     const canvas = sigCanvasRef.current;
     const ctx = canvas.getContext('2d');
-    const rect = canvas.getBoundingClientRect();
-    ctx.lineTo(e.clientX - rect.left, e.clientY - rect.top);
+    const { x, y } = getCanvasPoint(e, canvas);
+
+    ctx.lineTo(x, y);
     ctx.strokeStyle = '#1e1b4b'; // Dark indigo ink
     ctx.lineWidth = 2.5;
     ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
     ctx.stroke();
+    setHasSignature(true);
   };
 
-  const stopDrawing = () => {
+  const stopDrawing = (e) => {
+    if (!isDrawing) return;
     setIsDrawing(false);
+    if (e?.pointerId != null && sigCanvasRef.current?.hasPointerCapture?.(e.pointerId)) {
+      sigCanvasRef.current.releasePointerCapture(e.pointerId);
+    }
   };
 
   const clearSignature = () => {
     const canvas = sigCanvasRef.current;
+    if (!canvas) return;
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
+    setHasSignature(false);
+    setSuccess(false);
   };
 
   const handleApplySignature = async () => {
-    if (!pdfBytes || !sigCanvasRef.current) return;
+    if (!pdfBytes || !sigCanvasRef.current || signing) return;
+    if (!hasSignature) {
+      alert('Please draw your signature in the box first.');
+      return;
+    }
 
     setSigning(true);
     setSuccess(false);
@@ -81,7 +110,7 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
       link.download = `Signed-${fileName}`;
       document.body.appendChild(link);
       link.click();
-      document.body.removeChild(link);
+      link.remove();
       URL.revokeObjectURL(url);
 
       setSuccess(true);
@@ -102,7 +131,7 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
 
   return (
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
-      <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200">
+      <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200 gap-4 flex-wrap">
         <div>
           <h2 className="text-xl font-bold text-indigo-600">Electronic Signature Studio</h2>
           <p className="text-sm text-slate-600">Draw and legally stamp your signature securely in the browser.</p>
@@ -122,12 +151,12 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
         </div>
       ) : (
         <div className="w-full space-y-6">
-          <div className="flex items-center justify-between p-3 bg-white border border-slate-200 rounded-xl shadow-sm">
+          <div className="flex items-center justify-between p-3 bg-white border border-slate-200 rounded-xl shadow-sm gap-2">
             <div className="flex items-center gap-2 text-sm font-medium text-slate-700 truncate">
               <FileText className="w-4 h-4 text-indigo-600 flex-shrink-0" />
               <span className="truncate">{fileName}</span>
             </div>
-            <span className="text-xs px-2.5 py-1 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-lg font-medium">
+            <span className="text-xs px-2.5 py-1 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-lg font-medium shrink-0">
               Ready for Signature
             </span>
           </div>
@@ -138,6 +167,7 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
                 <PenTool className="w-4 h-4 text-indigo-600" /> Draw Your Signature Below
               </label>
               <button
+                type="button"
                 onClick={clearSignature}
                 className="flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg text-xs transition font-medium"
               >
@@ -149,16 +179,16 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
                 ref={sigCanvasRef}
                 width={500}
                 height={160}
-                onMouseDown={startDrawing}
-                onMouseMove={draw}
-                onMouseUp={stopDrawing}
-                onMouseLeave={stopDrawing}
-                className="cursor-crosshair bg-white w-full max-w-[500px] h-[160px]"
+                onPointerDown={startDrawing}
+                onPointerMove={draw}
+                onPointerUp={stopDrawing}
+                onPointerCancel={stopDrawing}
+                className="cursor-crosshair bg-white w-full max-w-[500px] h-[160px] touch-none"
               />
             </div>
           </div>
 
-          <div className="flex items-center justify-between pt-4 border-t border-slate-200">
+          <div className="flex items-center justify-between pt-4 border-t border-slate-200 gap-4 flex-wrap">
             {success ? (
               <div className="flex items-center gap-2 text-emerald-600 text-sm font-medium">
                 <CheckCircle2 className="w-4 h-4" />
@@ -169,6 +199,7 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
             )}
 
             <button
+              type="button"
               disabled={signing}
               onClick={handleApplySignature}
               className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-semibold rounded-lg transition shadow-md shadow-indigo-600/20"
