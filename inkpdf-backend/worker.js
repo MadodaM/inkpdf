@@ -427,6 +427,10 @@ app.post('/api/create-checkout-session', async (c) => {
   }
 
   try {
+    if (!c.env.PAYSTACK_SECRET_KEY) {
+      throw new Error('PAYSTACK_SECRET_KEY is not configured on Worker');
+    }
+
     const token = authHeader.replace('Bearer ', '').trim();
     const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
 
@@ -470,7 +474,13 @@ app.post('/api/create-checkout-session', async (c) => {
 
     const data = await response.json();
     if (!response.ok || !data.status || !data.data?.authorization_url) {
-      return c.json({ error: data.message || 'Failed to initialize Paystack payment' }, 500);
+      return c.json(
+        {
+          error: data.message || 'Failed to initialize Paystack payment',
+          debugError: data.message || `Paystack HTTP ${response.status}`,
+        },
+        500
+      );
     }
 
     return c.json({
@@ -478,7 +488,14 @@ app.post('/api/create-checkout-session', async (c) => {
       reference: data.data.reference,
     });
   } catch (err) {
-    return c.json({ error: 'Failed to create payment session.' }, 500);
+    console.error('Checkout session error:', err);
+    return c.json(
+      {
+        error: 'Failed to create payment session.',
+        debugError: err?.message || String(err),
+      },
+      500
+    );
   }
 });
 
