@@ -5,6 +5,7 @@
     "tailwindcss": "^4.3.4"
   },
   "devDependencies": {
-    "oxlint": "^1.91.0"
+    "oxlint": "^1.91.0",
+    "wrangler": "^4.173.1"
   }
 }

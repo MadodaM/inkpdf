@@ -8,11 +8,47 @@ import { Client } from 'pg';
 const app = new Hono();
 const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
 
+// Constant-time string comparison for HMAC verification
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
+    return false;
+  }
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+// Verify Paystack webhook HMAC-SHA512 signature using Web Crypto
+async function verifyPaystackSignature(rawBody, signatureHeader, secretKey) {
+  if (!rawBody || !signatureHeader || !secretKey) return false;
+
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secretKey),
+    { name: 'HMAC', hash: 'SHA-512' },
+    false,
+    ['sign']
+  );
+
+  const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody));
+  const computedHex = Array.from(new Uint8Array(sigBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  return timingSafeEqual(computedHex.toLowerCase(), signatureHeader.trim().toLowerCase());
+}
+
 // CORS Middleware
 app.use('*', async (c, next) => {
-  const allowed = (c.env.ALLOWED_ORIGINS || 'https://inkpdf.madoda.workers.dev,https://inkpdf.co,https://www.inkpdf.co')
+  const allowed = (
+    c.env.ALLOWED_ORIGINS ||
+    'https://inkpdf.madoda.workers.dev,https://inkpdf.co,https://www.inkpdf.co'
+  )
     .split(',')
-    .map(s => s.trim());
+    .map((s) => s.trim());
   const origin = c.req.header('Origin');
 
   const corsMiddleware = cors({
@@ -383,13 +419,15 @@ app.post('/api/usage/log', async (c) => {
   }
 });
 
-// Walletdoc Checkout Session Endpoint
+// Paystack Checkout Session Endpoint (R150.00 ZAR / month)
 app.post('/api/create-checkout-session', async (c) => {
   const authHeader = c.req.header('Authorization');
-  if (!authHeader) return c.json({ error: 'Missing authorization header' }, 401);
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return c.json({ error: 'Missing authorization header' }, 401);
+  }
 
   try {
-    const token = authHeader.replace('Bearer ', '');
+    const token = authHeader.replace('Bearer ', '').trim();
     const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
 
     const client = await getDb(c.env);
@@ -397,57 +435,104 @@ app.post('/api/create-checkout-session', async (c) => {
     await client.end();
 
     const email = userRes.rows[0]?.email;
-    const walletdocApiUrl =
-      c.env.WALLETDOC_API_URL || 'https://www.walletdoc.com/v1/payments';
-    const appOrigin = 'https://inkpdf.co';
+    if (!email) {
+      return c.json({ error: 'Account email not found for checkout' }, 400);
+    }
 
-    const response = await fetch(walletdocApiUrl, {
+    const appOrigin = c.env.APP_URL || 'https://inkpdf.co';
+    const reference = `INKPDF-PRO-${payload.userId}-${Date.now()}`;
+
+    const checkoutPayload = {
+      email,
+      amount: 15000, // R150.00 in ZAR cents
+      currency: 'ZAR',
+      reference,
+      callback_url: `${appOrigin}/?payment=success`,
+      metadata: {
+        userId: String(payload.userId),
+        plan: 'InkPDF Pro (ZAR)',
+        cancel_action: `${appOrigin}/?payment=cancelled`,
+      },
+    };
+
+    if (c.env.PAYSTACK_PLAN_CODE) {
+      checkoutPayload.plan = c.env.PAYSTACK_PLAN_CODE;
+    }
+
+    const response = await fetch('https://api.paystack.co/transaction/initialize', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${c.env.WALLETDOC_API_KEY}`,
+        Authorization: `Bearer ${c.env.PAYSTACK_SECRET_KEY}`,
       },
-      body: JSON.stringify({
-        merchantId: c.env.WALLETDOC_MERCHANT_ID,
-        amount: 15000, // R150.00 in cents
-        currency: 'ZAR',
-        reference: `INKPDF-PRO-${payload.userId}-${Date.now()}`,
-        description: 'InkPDF Pro Monthly Subscription',
-        successUrl: `${appOrigin}/?payment=success`,
-        cancelUrl: `${appOrigin}/?payment=cancelled`,
-        customer: { email },
-      }),
+      body: JSON.stringify(checkoutPayload),
     });
 
     const data = await response.json();
-    if (!response.ok) {
-      return c.json({ error: data.message || 'Failed to initialize Walletdoc payment' }, 500);
+    if (!response.ok || !data.status || !data.data?.authorization_url) {
+      return c.json({ error: data.message || 'Failed to initialize Paystack payment' }, 500);
     }
 
-    return c.json({ url: data.paymentUrl || data.url });
+    return c.json({
+      url: data.data.authorization_url,
+      reference: data.data.reference,
+    });
   } catch (err) {
     return c.json({ error: 'Failed to create payment session.' }, 500);
   }
 });
 
-// Walletdoc Webhook Endpoint
+// Paystack Webhook Endpoint (HMAC-SHA512 verified)
 app.post('/api/webhook', async (c) => {
-  const event = await c.req.json();
+  const rawBody = await c.req.text();
+  const signature = c.req.header('x-paystack-signature');
+
+  const isValid = await verifyPaystackSignature(
+    rawBody,
+    signature,
+    c.env.PAYSTACK_SECRET_KEY
+  );
+  if (!isValid) {
+    return c.json({ error: 'Invalid webhook signature' }, 401);
+  }
+
+  let event;
+  try {
+    event = JSON.parse(rawBody);
+  } catch (_) {
+    return c.json({ error: 'Invalid JSON payload' }, 400);
+  }
+
   const client = await getDb(c.env);
 
   try {
-    if (event.status === 'successful' || event.type === 'payment.successful') {
-      const { reference, id: transactionId } = event;
-      const parts = reference ? reference.split('-') : [];
-      const userId = parts[2];
+    if (event.event === 'charge.success') {
+      const txData = event.data || {};
+      const reference = txData.reference;
+      const txId = txData.id ? String(txData.id) : reference;
+      const parts = reference ? String(reference).split('-') : [];
+      const userId = txData.metadata?.userId || parts[2];
 
-      if (userId) {
+      if (userId && txData.currency === 'ZAR') {
         await client.query(
           `INSERT INTO subscriptions (user_id, walletdoc_transaction_id, plan_type, status, current_period_end)
            VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days')
            ON CONFLICT (walletdoc_transaction_id) DO UPDATE
            SET status = EXCLUDED.status, current_period_end = NOW() + INTERVAL '30 days'`,
-          [userId, transactionId || reference, 'InkPDF Pro (ZAR)', 'active']
+          [userId, txId, 'InkPDF Pro (ZAR)', 'active']
+        );
+      }
+    } else if (event.event === 'subscription.disable' || event.event === 'invoice.payment_failed') {
+      const subData = event.data || {};
+      const customerEmail = subData.customer?.email?.toLowerCase().trim();
+      if (customerEmail) {
+        await client.query(
+          `UPDATE subscriptions s
+           SET status = 'inactive'
+           FROM users u
+           WHERE s.user_id = u.id
+             AND LOWER(u.email) = $1`,
+          [customerEmail]
         );
       }
     }

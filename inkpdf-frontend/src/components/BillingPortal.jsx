@@ -3,21 +3,38 @@ import { CreditCard, ExternalLink, Zap } from 'lucide-react';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
 
-export default function BillingPortal() {
+export default function BillingPortal({ onRequireAuth }) {
   const [subscription, setSubscription] = useState(null);
   const [loading, setLoading] = useState(true);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
 
   useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const paymentStatus = params.get('payment');
+
+    if (paymentStatus === 'success') {
+      setNotice('Payment completed! Checking your InkPDF Pro subscription status...');
+      window.history.replaceState({}, '', window.location.pathname);
+    } else if (paymentStatus === 'cancelled') {
+      setError('Checkout was cancelled. No charge was made.');
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+
     fetchSubscription();
   }, []);
 
   const fetchSubscription = async () => {
     try {
       const token = localStorage.getItem('inkpdf_token');
+      if (!token) {
+        setSubscription({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
+        return;
+      }
+
       const res = await fetch(`${API_BASE_URL}/api/subscription`, {
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to fetch subscription');
@@ -33,38 +50,62 @@ export default function BillingPortal() {
   const handleUpgradeCheckout = async () => {
     setCheckoutLoading(true);
     setError('');
+    setNotice('');
+
     try {
       const token = localStorage.getItem('inkpdf_token');
+      if (!token) {
+        setCheckoutLoading(false);
+        if (typeof onRequireAuth === 'function') {
+          onRequireAuth();
+          return;
+        }
+        setError('Please sign in first to upgrade to InkPDF Pro.');
+        return;
+      }
+
       const res = await fetch(`${API_BASE_URL}/api/create-checkout-session`, {
         method: 'POST',
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json();
 
       if (!res.ok) {
-        throw new Error(data.error || 'Failed to initialize Walletdoc payment session.');
+        throw new Error(data.error || 'Failed to initialize Paystack payment session.');
       }
 
       if (data.url) {
         window.location.href = data.url;
       } else {
-        throw new Error('No payment URL returned from gateway.');
+        throw new Error('No checkout URL returned from Paystack.');
       }
     } catch (err) {
       console.error(err);
-      setError(err.message || 'Could not redirect to Walletdoc checkout.');
+      setError(err.message || 'Could not redirect to Paystack checkout.');
       setCheckoutLoading(false);
     }
   };
+
+  const isProActive =
+    subscription?.status?.toLowerCase() === 'active' &&
+    subscription?.plan_name?.toLowerCase().includes('pro');
 
   return (
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
       <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200">
         <div>
           <h2 className="text-xl font-bold text-indigo-600">Billing & ZAR Subscriptions</h2>
-          <p className="text-sm text-slate-600">Manage your South African Rand (ZAR) plan and local payment methods via Walletdoc.</p>
+          <p className="text-sm text-slate-600">
+            Manage your South African Rand (ZAR) plan and local payment methods via Paystack.
+          </p>
         </div>
       </div>
+
+      {notice && (
+        <div className="w-full mb-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 font-medium">
+          {notice}
+        </div>
+      )}
 
       {loading ? (
         <div className="py-12 text-sm text-slate-500">Loading subscription details...</div>
@@ -91,7 +132,7 @@ export default function BillingPortal() {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-4 border-t border-slate-100 text-sm">
               <div>
                 <span className="text-slate-500 block text-xs">Gateway Processor</span>
-                <strong className="text-slate-800">Walletdoc (Secure ZAR)</strong>
+                <strong className="text-slate-800">Paystack (Secure ZAR)</strong>
               </div>
               <div>
                 <span className="text-slate-500 block text-xs">Renewal / Expiry Date</span>
@@ -107,10 +148,10 @@ export default function BillingPortal() {
           <div className="p-6 bg-white border border-slate-200 rounded-xl shadow-sm space-y-4">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
               <CreditCard className="w-5 h-5 text-indigo-600" />
-              <span>Walletdoc Secure Checkout</span>
+              <span>Paystack Secure Checkout</span>
             </div>
             <p className="text-xs text-slate-600 leading-relaxed">
-              Upgrade to InkPDF Pro for R150/month using local South African payment methods (Capitec Pay, Nedbank EFT, Visa/Mastercard).
+              Upgrade to InkPDF Pro for R150/month using local South African payment methods (Capitec Pay, EFT, Visa/Mastercard).
             </p>
 
             {error && (
@@ -126,7 +167,13 @@ export default function BillingPortal() {
                 className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-semibold rounded-lg transition shadow-md shadow-indigo-600/20 text-sm"
               >
                 <ExternalLink className="w-4 h-4" />
-                <span>{checkoutLoading ? 'Redirecting to Walletdoc...' : 'Upgrade to Pro (R150/mo)'}</span>
+                <span>
+                  {checkoutLoading
+                    ? 'Redirecting to Paystack...'
+                    : isProActive
+                      ? 'Manage / Renew Pro (R150/mo)'
+                      : 'Upgrade to Pro (R150/mo)'}
+                </span>
               </button>
             </div>
           </div>

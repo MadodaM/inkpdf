@@ -1,5 +1,7 @@
 import React, { useState } from 'react';
-import { UserX, AlertTriangle, ShieldAlert, CheckCircle2 } from 'lucide-react';
+import { UserX, AlertTriangle, ShieldAlert } from 'lucide-react';
+
+const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
 
 export default function AccountSettings({ user, onAccountDeleted }) {
   const [confirmText, setConfirmText] = useState('');
@@ -14,7 +16,7 @@ export default function AccountSettings({ user, onAccountDeleted }) {
 
     try {
       const token = localStorage.getItem('inkpdf_token');
-      const res = await fetch('http://localhost:5000/api/account', {
+      const res = await fetch(`${API_BASE_URL}/api/account`, {
         method: 'DELETE',
         headers: {
           'Authorization': `Bearer ${token}`,
