@@ -1,4 +1,14 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
+import {
+  FileText,
+  Files,
+  PenTool,
+  Scissors,
+  Minimize2,
+  ShieldCheck,
+  Sparkles,
+  ArrowRight,
+} from 'lucide-react';
 import AuthForm from './components/AuthForm';
 import PdfViewer from './components/PdfViewer';
 import PdfMerger from './components/PdfMerger';
@@ -11,8 +21,8 @@ import AccountSettings from './components/AccountSettings';
 import BillingPortal from './components/BillingPortal';
 import ProGate from './components/ProGate';
 import AdBanner from './components/AdBanner';
-import LegalPage from './components/LegalPage'; // <-- 3a. IMPORT LEGAL PAGE
-import Footer from './components/Footer';       // <-- 3b. IMPORT FOOTER
+import LegalPage from './components/LegalPage';
+import Footer from './components/Footer';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
 
@@ -28,13 +38,61 @@ const TAB_TO_PATH = {
   refunds: '/refunds',
 };
 
+const TOOL_CARDS = [
+  {
+    id: 'viewer',
+    title: 'View & Edit',
+    badge: 'Free • 3/day',
+    badgeStyle: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    description: 'Inspect pages, navigate multi-page PDFs, and prepare edits fast in your browser.',
+    Icon: FileText,
+    pro: false,
+  },
+  {
+    id: 'merger',
+    title: 'Merge PDF',
+    badge: 'Pro • R150/mo',
+    badgeStyle: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    description: 'Combine multiple PDF documents into a single clean file in your preferred order.',
+    Icon: Files,
+    pro: true,
+  },
+  {
+    id: 'signer',
+    title: 'Sign PDF',
+    badge: 'Free • 3/day',
+    badgeStyle: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    description: 'Apply your signature cleanly to contracts, forms, and agreements without printing.',
+    Icon: PenTool,
+    pro: false,
+  },
+  {
+    id: 'splitter',
+    title: 'Split & Extract',
+    badge: 'Pro • R150/mo',
+    badgeStyle: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    description: 'Separate specific pages or extract key sections into standalone PDF files.',
+    Icon: Scissors,
+    pro: true,
+  },
+  {
+    id: 'compressor',
+    title: 'Compress PDF',
+    badge: 'Pro • R150/mo',
+    badgeStyle: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    description: 'Shrink heavy PDF files for effortless email, portal uploads, and sharing.',
+    Icon: Minimize2,
+    pro: true,
+  },
+];
+
 export default function App() {
   const [user, setUser] = useState(null);
   const [activeTab, setActiveTab] = useState(() => PATH_TO_TAB[window.location.pathname] || 'viewer');
   const [isPro, setIsPro] = useState(false);
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+  const pendingTabRef = useRef('viewer');
 
-  // 1. Track daily 24-hour quota status for the header badge
   const [quota, setQuota] = useState({
     loading: false,
     usedToday: 0,
@@ -42,7 +100,6 @@ export default function App() {
     remaining: 3,
   });
 
-  // 3c. SYNC TAB WITH URL PATH & BROWSER BACK/FORWARD
   const navigateTab = useCallback((nextTab) => {
     setActiveTab(nextTab);
     const targetPath = TAB_TO_PATH[nextTab] || '/';
@@ -50,6 +107,14 @@ export default function App() {
       window.history.pushState({}, '', targetPath);
     }
   }, []);
+
+  const handleRequireAuth = useCallback(
+    (returnTab = 'viewer') => {
+      pendingTabRef.current = returnTab;
+      navigateTab('auth');
+    },
+    [navigateTab]
+  );
 
   useEffect(() => {
     const handlePopState = () => {
@@ -91,7 +156,7 @@ export default function App() {
       const token = localStorage.getItem('inkpdf_token');
       if (!token) return;
       const res = await fetch(`${API_BASE_URL}/api/subscription`, {
-        headers: { 'Authorization': `Bearer ${token}` }
+        headers: { Authorization: `Bearer ${token}` },
       });
       const data = await res.json();
       if (res.ok && data.status === 'active' && data.plan_name?.toLowerCase().includes('pro')) {
@@ -125,33 +190,38 @@ export default function App() {
     setQuota({ loading: false, usedToday: 0, dailyLimit: 3, remaining: 3 });
   };
 
-  const handleQuotaExceeded = () => {
+  const handleQuotaExceeded = useCallback(() => {
     refreshQuota();
     setShowUpgradeModal(true);
+  }, [refreshQuota]);
+
+  const scrollToWorkspace = () => {
+    const el = document.getElementById('pdf-workspace');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
 
   const isLegalTab = activeTab === 'terms' || activeTab === 'privacy' || activeTab === 'refunds';
 
   return (
-    <div className="min-h-screen bg-[#fdfbf7] text-slate-900 flex flex-col items-center justify-center p-6 relative">
+    <div className="min-h-screen bg-[#fdfbf7] text-slate-900 flex flex-col items-center justify-between px-4 py-6 sm:px-6 relative">
       <PrivacyModal />
 
       <UpgradeModal
         isOpen={showUpgradeModal}
         onClose={() => setShowUpgradeModal(false)}
         onGoToBilling={() => navigateTab('billing')}
+        onRequireAuth={() => handleRequireAuth('billing')}
         usedToday={quota.usedToday}
         dailyLimit={quota.dailyLimit}
       />
 
-      {/* 3d. RENDER LEGAL PAGE DIRECTLY IF ON /terms, /privacy, OR /refunds */}
       {isLegalTab ? (
         <LegalPage docType={activeTab} onBack={() => navigateTab('viewer')} />
       ) : (
-        <div className="w-full max-w-4xl space-y-6">
+        <div className="w-full max-w-6xl space-y-6">
           {/* Header Bar */}
-          <header className="flex flex-wrap justify-between items-center bg-white p-4 rounded-xl border border-slate-200 shadow-md gap-4">
-            <div className="flex items-center gap-4">
+          <header className="flex flex-wrap justify-between items-center bg-white p-4 rounded-xl border border-slate-200 shadow-sm gap-4">
+            <div className="flex items-center gap-3 sm:gap-4 flex-wrap">
               <button
                 type="button"
                 onClick={() => navigateTab('viewer')}
@@ -167,7 +237,7 @@ export default function App() {
               <span className="text-xs px-2.5 py-0.5 bg-indigo-50 text-indigo-600 rounded-full border border-indigo-200 font-medium">
                 POPIA Compliant • ZAR
               </span>
-              <div className="flex bg-slate-100 p-1 rounded-lg border border-slate-200 overflow-x-auto">
+              <nav className="flex bg-slate-100 p-1 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
                 <button
                   onClick={() => navigateTab('viewer')}
                   className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
@@ -224,10 +294,10 @@ export default function App() {
                 >
                   Settings
                 </button>
-              </div>
+              </nav>
             </div>
 
-            {/* 2. Daily Quota Badge + User Controls */}
+            {/* Daily Quota Badge + User Controls */}
             <div className="flex items-center gap-3">
               {user && (
                 quota.loading ? (
@@ -255,7 +325,7 @@ export default function App() {
 
               {user ? (
                 <>
-                  <span className="text-sm text-slate-600 hidden sm:inline">
+                  <span className="text-sm text-slate-600 hidden md:inline">
                     Signed in as <strong className="text-indigo-600">{user.email}</strong>
                   </span>
                   <button
@@ -277,46 +347,169 @@ export default function App() {
             </div>
           </header>
 
+          {/* Attractive Home Showcase on Primary View */}
+          {activeTab === 'viewer' && (
+            <section className="space-y-6">
+              <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-sm">
+                <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
+                  <div className="space-y-3 max-w-2xl">
+                    <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-700 text-xs font-semibold">
+                      <ShieldCheck className="w-4 h-4" />
+                      <span>Built for Privacy • POPIA-Aligned • ZAR Billing</span>
+                    </div>
+                    <h1 className="text-2xl sm:text-4xl font-bold tracking-tight text-slate-900">
+                      Every PDF tool you need, <span className="text-indigo-600">fast and private.</span>
+                    </h1>
+                    <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
+                      View, sign, merge, split, and compress PDFs in your browser with zero clutter. Start free with{' '}
+                      <strong className="text-slate-800">3 operations every 24 hours</strong>, or unlock unlimited Pro tools for{' '}
+                      <strong className="text-indigo-600">R150/month</strong>.
+                    </p>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 shrink-0">
+                    <button
+                      type="button"
+                      onClick={scrollToWorkspace}
+                      className="inline-flex items-center gap-2 px-5 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-sm shadow-md shadow-indigo-600/20 transition"
+                    >
+                      <span>Open PDF Workspace</span>
+                      <ArrowRight className="w-4 h-4" />
+                    </button>
+                    {!isPro && (
+                      <button
+                        type="button"
+                        onClick={() => navigateTab('billing')}
+                        className="inline-flex items-center gap-2 px-4 py-3 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 font-semibold rounded-xl text-sm transition"
+                      >
+                        <Sparkles className="w-4 h-4" />
+                        <span>Pro — R150/mo</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Tool Cards Grid */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mt-8 pt-6 border-t border-slate-100">
+                  {TOOL_CARDS.map(({ id, title, badge, badgeStyle, description, Icon }) => {
+                    const isSelected = activeTab === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          navigateTab(id);
+                          setTimeout(scrollToWorkspace, 50);
+                        }}
+                        className={`text-left p-4 rounded-xl border transition flex flex-col justify-between gap-3 group ${
+                          isSelected
+                            ? 'bg-indigo-50/50 border-indigo-300 shadow-sm'
+                            : 'bg-[#fdfbf7] border-slate-200 hover:border-indigo-300 hover:bg-white'
+                        }`}
+                      >
+                        <div className="space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="p-2 rounded-lg bg-white border border-slate-200 text-indigo-600 group-hover:bg-indigo-600 group-hover:text-white transition">
+                              <Icon className="w-4 h-4" />
+                            </div>
+                            <span className={`text-[11px] px-2 py-0.5 rounded-full border font-semibold ${badgeStyle}`}>
+                              {badge}
+                            </span>
+                          </div>
+                          <div className="font-bold text-sm text-slate-900">{title}</div>
+                          <p className="text-xs text-slate-600 leading-relaxed">{description}</p>
+                        </div>
+                        <span className="text-xs font-semibold text-indigo-600 inline-flex items-center gap-1">
+                          Use tool <ArrowRight className="w-3.5 h-3.5" />
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </section>
+          )}
+
           {/* AdButler Banner - Displayed to Free Users Only */}
           {!isPro && <AdBanner width="728" height="90" />}
 
-          {/* 2b. Active Workspace with Pro Gating & Quota Exceeded Trigger */}
-          {activeTab === 'auth' && (
-            <AuthForm
-              onLoginSuccess={(userData) => {
-                setUser(userData);
-                checkProStatus();
-                navigateTab('viewer');
-              }}
-            />
-          )}
-          {activeTab === 'viewer' && (
-            <PdfViewer onOperationComplete={refreshQuota} onQuotaExceeded={handleQuotaExceeded} />
-          )}
-          {activeTab === 'merger' && (
-            <ProGate featureName="PDF Merging">
-              <PdfMerger onOperationComplete={refreshQuota} onQuotaExceeded={handleQuotaExceeded} />
-            </ProGate>
-          )}
-          {activeTab === 'signer' && (
-            <PdfSigner onOperationComplete={refreshQuota} onQuotaExceeded={handleQuotaExceeded} />
-          )}
-          {activeTab === 'splitter' && (
-            <ProGate featureName="PDF Splitter & Extractor">
-              <PdfSplitter onOperationComplete={refreshQuota} onQuotaExceeded={handleQuotaExceeded} />
-            </ProGate>
-          )}
-          {activeTab === 'compressor' && (
-            <ProGate featureName="PDF Compression & Optimization">
-              <PdfCompressor onOperationComplete={refreshQuota} onQuotaExceeded={handleQuotaExceeded} />
-            </ProGate>
-          )}
-          {activeTab === 'billing' && <BillingPortal onSubscriptionUpdated={checkProStatus} />}
-          {activeTab === 'settings' && <AccountSettings user={user} onAccountDeleted={() => { handleLogout(); }} />}
+          {/* Active Workspace */}
+          <div id="pdf-workspace" className="w-full">
+            {activeTab === 'auth' && (
+              <AuthForm
+                onLoginSuccess={(userData) => {
+                  setUser(userData);
+                  checkProStatus();
+                  const next = pendingTabRef.current || 'viewer';
+                  pendingTabRef.current = 'viewer';
+                  navigateTab(next);
+                }}
+              />
+            )}
+            {activeTab === 'viewer' && (
+              <PdfViewer
+                user={user}
+                onRequireAuth={() => handleRequireAuth('viewer')}
+                onOperationComplete={refreshQuota}
+                onQuotaExceeded={handleQuotaExceeded}
+              />
+            )}
+            {activeTab === 'merger' && (
+              <ProGate featureName="PDF Merging" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
+                <PdfMerger
+                  user={user}
+                  onRequireAuth={() => handleRequireAuth('merger')}
+                  onOperationComplete={refreshQuota}
+                  onQuotaExceeded={handleQuotaExceeded}
+                />
+              </ProGate>
+            )}
+            {activeTab === 'signer' && (
+              <PdfSigner
+                user={user}
+                onRequireAuth={() => handleRequireAuth('signer')}
+                onOperationComplete={refreshQuota}
+                onQuotaExceeded={handleQuotaExceeded}
+              />
+            )}
+            {activeTab === 'splitter' && (
+              <ProGate featureName="PDF Splitter & Extractor" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
+                <PdfSplitter
+                  user={user}
+                  onRequireAuth={() => handleRequireAuth('splitter')}
+                  onOperationComplete={refreshQuota}
+                  onQuotaExceeded={handleQuotaExceeded}
+                />
+              </ProGate>
+            )}
+            {activeTab === 'compressor' && (
+              <ProGate featureName="PDF Compression & Optimization" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
+                <PdfCompressor
+                  user={user}
+                  onRequireAuth={() => handleRequireAuth('compressor')}
+                  onOperationComplete={refreshQuota}
+                  onQuotaExceeded={handleQuotaExceeded}
+                />
+              </ProGate>
+            )}
+            {activeTab === 'billing' && (
+              <BillingPortal
+                user={user}
+                onRequireAuth={() => handleRequireAuth('billing')}
+                onSubscriptionUpdated={checkProStatus}
+              />
+            )}
+            {activeTab === 'settings' && (
+              <AccountSettings
+                user={user}
+                onRequireAuth={() => handleRequireAuth('settings')}
+                onAccountDeleted={handleLogout}
+              />
+            )}
+          </div>
         </div>
       )}
 
-      {/* 3e. RENDER FOOTER AT BOTTOM OF PAGE */}
       <Footer onNavigateLegal={(docType) => navigateTab(docType)} />
     </div>
   );
