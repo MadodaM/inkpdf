@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 function isPdfFile(file) {
   if (!file) return false;
@@ -17,6 +17,24 @@ export default function PdfViewer({
   const dragDepthRef = useRef(0);
   const [isDragging, setIsDragging] = useState(false);
   const [dropError, setDropError] = useState("");
+
+  useEffect(() => {
+    const onWindowDragOver = (e) => {
+      e.preventDefault();
+    };
+    const onWindowDrop = (e) => {
+      e.preventDefault();
+      dragDepthRef.current = 0;
+      setIsDragging(false);
+    };
+
+    window.addEventListener("dragover", onWindowDragOver);
+    window.addEventListener("drop", onWindowDrop);
+    return () => {
+      window.removeEventListener("dragover", onWindowDragOver);
+      window.removeEventListener("drop", onWindowDrop);
+    };
+  }, []);
 
   const handleIncomingFile = (file) => {
     setDropError("");
@@ -39,9 +57,6 @@ export default function PdfViewer({
   const handleDragEnter = (e) => {
     e.preventDefault();
     e.stopPropagation();
-
-    const hasFiles = Array.from(e.dataTransfer?.types || []).includes("Files");
-    if (!hasFiles) return;
 
     dragDepthRef.current += 1;
     setIsDragging(true);
@@ -76,7 +91,10 @@ export default function PdfViewer({
     setIsDragging(false);
 
     const droppedFiles = Array.from(e.dataTransfer?.files || []);
-    if (droppedFiles.length === 0) return;
+    if (droppedFiles.length === 0) {
+      setDropError("No file detected in drop event.");
+      return;
+    }
 
     if (droppedFiles.length > 1) {
       setDropError("Please drop a single PDF file at a time.");
