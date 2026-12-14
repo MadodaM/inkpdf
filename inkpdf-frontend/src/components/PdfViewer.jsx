@@ -1,6 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
 import { PDFDocument } from "pdf-lib";
+import {
+  embedStandardsAnnotations,
+  importAnnotationsFromPdfJs,
+} from "./pdfAnnotationsCodec";
 
 // Configure worker if your bundler doesn't inline it automatically
 if (
@@ -20,7 +24,6 @@ const HIGHLIGHT_COLORS = [
     swatchClass: "bg-amber-300 border-amber-500",
     overlayClass: "bg-amber-300/45",
     draftClass: "border-amber-500 bg-amber-300/35",
-    pdfRgb: { r: 0.98, g: 0.8, b: 0.08 },
   },
   {
     id: "green",
@@ -28,7 +31,6 @@ const HIGHLIGHT_COLORS = [
     swatchClass: "bg-emerald-300 border-emerald-500",
     overlayClass: "bg-emerald-300/45",
     draftClass: "border-emerald-500 bg-emerald-300/35",
-    pdfRgb: { r: 0.2, g: 0.83, b: 0.6 },
   },
   {
     id: "pink",
@@ -36,7 +38,6 @@ const HIGHLIGHT_COLORS = [
     swatchClass: "bg-pink-300 border-pink-500",
     overlayClass: "bg-pink-300/45",
     draftClass: "border-pink-500 bg-pink-300/35",
-    pdfRgb: { r: 0.96, g: 0.45, b: 0.71 },
   },
 ];
 
@@ -89,44 +90,6 @@ function mergeHorizontalBoxes(boxes, stageRect) {
       w: Math.min(1, (b.right - b.left) / stageRect.width),
       h: Math.min(1, (b.bottom - b.top) / stageRect.height),
     }));
-}
-
-function mapNormalizedToPdfRect(hl, pageWidth, pageHeight, pageRotationDeg) {
-  const normRot = ((pageRotationDeg % 360) + 360) % 360;
-
-  if (normRot === 90) {
-    return {
-      x: hl.y * pageWidth,
-      y: hl.x * pageHeight,
-      width: hl.h * pageWidth,
-      height: hl.w * pageHeight,
-    };
-  }
-
-  if (normRot === 180) {
-    return {
-      x: (1 - hl.x - hl.w) * pageWidth,
-      y: hl.y * pageHeight,
-      width: hl.w * pageWidth,
-      height: hl.h * pageHeight,
-    };
-  }
-
-  if (normRot === 270) {
-    return {
-      x: (1 - hl.y - hl.h) * pageWidth,
-      y: (1 - hl.x - hl.w) * pageHeight,
-      width: hl.h * pageWidth,
-      height: hl.w * pageHeight,
-    };
-  }
-
-  return {
-    x: hl.x * pageWidth,
-    y: (1 - hl.y - hl.h) * pageHeight,
-    width: hl.w * pageWidth,
-    height: hl.h * pageHeight,
-  };
 }
 
 function renderFormattedText(text) {
@@ -307,13 +270,15 @@ export default function PdfViewer({
       const loadingTask = pdfjsLib.getDocument(pdfJsInput);
       const doc = await loadingTask.promise;
 
+      const imported = await importAnnotationsFromPdfJs(doc);
+
       setSourceBytes(bytesForPdfLib);
       setPdfDoc(doc);
       setNumPages(doc.numPages);
       setPageNum(1);
       setRotation(0);
-      setHighlightsByPage({});
-      setNotesByPage({});
+      setHighlightsByPage(imported.highlightsByPage || {});
+      setNotesByPage(imported.notesByPage || {});
       setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
       setNoteDraftText("");
       setDraftBox(null);
@@ -674,39 +639,11 @@ export default function PdfViewer({
     setIsExporting(true);
     try {
       const pdfLibDoc = await PDFDocument.load(new Uint8Array(sourceBytes));
-      const pages = pdfLibDoc.getPages();
-
-      for (const [pageKey, pageHighlights] of Object.entries(
-        highlightsByPage
-      )) {
-        const idx = Number(pageKey) - 1;
-        if (idx < 0 || idx >= pages.length || !Array.isArray(pageHighlights)) {
-          continue;
-        }
-
-        const pdfPage = pages[idx];
-        const { width, height } = pdfPage.getSize();
-        const pageRot = pdfPage.getRotation()?.angle || 0;
-
-        for (const hl of pageHighlights) {
-          const colorDef = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
-          const rect = mapNormalizedToPdfRect(hl, width, height, pageRot);
-
-          pdfPage.drawRectangle({
-            x: rect.x,
-            y: rect.y,
-            width: rect.width,
-            height: rect.height,
-            color: {
-              type: "RGB",
-              red: colorDef.pdfRgb.r,
-              green: colorDef.pdfRgb.g,
-              blue: colorDef.pdfRgb.b,
-            },
-            opacity: 0.35,
-          });
-        }
-      }
+      embedStandardsAnnotations(pdfLibDoc, {
+        highlightsByPage,
+        notesByPage,
+        author: "InkPDF",
+      });
 
       const exportedBytes = await pdfLibDoc.save();
       const blob = new Blob([exportedBytes], { type: "application/pdf" });
@@ -715,7 +652,7 @@ export default function PdfViewer({
       const baseName = (fileName || "document.pdf").replace(/\.pdf$/i, "");
       const link = document.createElement("a");
       link.href = blobUrl;
-      link.download = `${baseName}-highlighted.pdf`;
+      link.download = `${baseName}-annotated.pdf`;
       document.body.appendChild(link);
       link.click();
       link.remove();
@@ -723,14 +660,14 @@ export default function PdfViewer({
       setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
 
       onPdfExported?.({
-        fileName: `${baseName}-highlighted.pdf`,
+        fileName: `${baseName}-annotated.pdf`,
         totalHighlightsCount,
         totalNotesCount,
       });
     } catch (err) {
       setError(
         err?.message ||
-          "Failed to export PDF with highlights. Encrypted files may not be editable."
+          "Failed to export PDF with annotations. Encrypted files may not be editable."
       );
     } finally {
       setIsExporting(false);
