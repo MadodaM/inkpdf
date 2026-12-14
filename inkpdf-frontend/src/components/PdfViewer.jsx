@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
-import { PDFDocument, rgb } from "pdf-lib";
+import { PDFDocument } from "pdf-lib";
 
 // Configure worker if your bundler doesn't inline it automatically
 if (
@@ -20,7 +20,7 @@ const HIGHLIGHT_COLORS = [
     swatchClass: "bg-amber-300 border-amber-500",
     overlayClass: "bg-amber-300/45",
     draftClass: "border-amber-500 bg-amber-300/35",
-    pdfRgb: rgb(0.98, 0.8, 0.08),
+    pdfRgb: { r: 0.98, g: 0.8, b: 0.08 },
   },
   {
     id: "green",
@@ -28,7 +28,7 @@ const HIGHLIGHT_COLORS = [
     swatchClass: "bg-emerald-300 border-emerald-500",
     overlayClass: "bg-emerald-300/45",
     draftClass: "border-emerald-500 bg-emerald-300/35",
-    pdfRgb: rgb(0.2, 0.83, 0.6),
+    pdfRgb: { r: 0.2, g: 0.83, b: 0.6 },
   },
   {
     id: "pink",
@@ -36,13 +36,18 @@ const HIGHLIGHT_COLORS = [
     swatchClass: "bg-pink-300 border-pink-500",
     overlayClass: "bg-pink-300/45",
     draftClass: "border-pink-500 bg-pink-300/35",
-    pdfRgb: rgb(0.96, 0.45, 0.71),
+    pdfRgb: { r: 0.96, g: 0.45, b: 0.71 },
   },
 ];
 
 const COLOR_MAP = Object.fromEntries(
   HIGHLIGHT_COLORS.map((c) => [c.id, c])
 );
+
+const DEFAULT_FREE_QUOTAS = {
+  maxNotes: 5,
+  maxPdfExports: 2,
+};
 
 function isPdfFile(file) {
   if (!file) return false;
@@ -177,6 +182,11 @@ export default function PdfViewer({
   onFileSelect,
   isPro = false,
   maxSizeBytes = 25 * 1024 * 1024,
+  freeLimits = DEFAULT_FREE_QUOTAS,
+  usedPdfExportsCount = 0,
+  onQuotaExceeded,
+  onNoteCreated,
+  onPdfExported,
 }) {
   const fileInputRef = useRef(null);
   const dragDepthRef = useRef(0);
@@ -205,7 +215,6 @@ export default function PdfViewer({
   const [draftBox, setDraftBox] = useState(null);
 
   // Tier 1 Note-Taking & Comments state
-  // notesByPage: { [pageNum]: [{ id, targetType: 'page' | 'highlight', highlightId?: string, text: string, updatedAt: string }] }
   const [notesPanelOpen, setNotesPanelOpen] = useState(true);
   const [notesByPage, setNotesByPage] = useState({});
   const [activeNoteTarget, setActiveNoteTarget] = useState({
@@ -215,9 +224,42 @@ export default function PdfViewer({
   });
   const [noteDraftText, setNoteDraftText] = useState("");
 
+  const maxNotes = freeLimits?.maxNotes ?? DEFAULT_FREE_QUOTAS.maxNotes;
+  const maxPdfExports =
+    freeLimits?.maxPdfExports ?? DEFAULT_FREE_QUOTAS.maxPdfExports;
+
   const currentPageHighlights = highlightsByPage[pageNum] || [];
   const currentPageNotes = notesByPage[pageNum] || [];
   const activeColorStyle = COLOR_MAP[highlightColor] || HIGHLIGHT_COLORS[0];
+
+  const totalHighlightsCount = Object.values(highlightsByPage).reduce(
+    (acc, arr) => acc + (arr?.length || 0),
+    0
+  );
+
+  const totalNotesCount = Object.values(notesByPage).reduce(
+    (acc, arr) => acc + (arr?.length || 0),
+    0
+  );
+
+  const isEditingExistingNote = Boolean(activeNoteTarget.noteId);
+  const noteQuotaExceeded =
+    !isPro && !isEditingExistingNote && totalNotesCount >= maxNotes;
+  const exportQuotaExceeded = !isPro && usedPdfExportsCount >= maxPdfExports;
+
+  const triggerQuotaExceeded = useCallback(
+    (action, currentCount, limit) => {
+      onQuotaExceeded?.({
+        action,
+        tier: isPro ? "pro" : "free",
+        currentCount,
+        limit,
+        fileName,
+        pageNum,
+      });
+    },
+    [onQuotaExceeded, isPro, fileName, pageNum]
+  );
 
   useEffect(() => {
     const onWindowDragOver = (e) => {
@@ -502,6 +544,9 @@ export default function PdfViewer({
         noteId: existingNote.id,
       });
       setNoteDraftText(existingNote.text);
+    } else if (noteQuotaExceeded) {
+      triggerQuotaExceeded("create_note", totalNotesCount, maxNotes);
+      return;
     } else {
       setActiveNoteTarget({
         type: "highlight",
@@ -513,6 +558,10 @@ export default function PdfViewer({
   };
 
   const handleStartNewPageNote = () => {
+    if (noteQuotaExceeded) {
+      triggerQuotaExceeded("create_note", totalNotesCount, maxNotes);
+      return;
+    }
     setNotesPanelOpen(true);
     setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
     setNoteDraftText("");
@@ -533,22 +582,27 @@ export default function PdfViewer({
     const trimmed = noteDraftText.trim();
     if (!trimmed) return;
 
+    if (noteQuotaExceeded) {
+      triggerQuotaExceeded("create_note", totalNotesCount, maxNotes);
+      return;
+    }
+
     const nowLabel = new Date().toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
     });
 
-    setNotesByPage((prev) => {
-      const list = prev[pageNum] || [];
-      if (activeNoteTarget.noteId) {
+    if (activeNoteTarget.noteId) {
+      setNotesByPage((prev) => {
+        const list = prev[pageNum] || [];
         const updated = list.map((n) =>
           n.id === activeNoteTarget.noteId
             ? { ...n, text: trimmed, updatedAt: nowLabel }
             : n
         );
         return { ...prev, [pageNum]: updated };
-      }
-
+      });
+    } else {
       const newNote = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         targetType: activeNoteTarget.type || "page",
@@ -559,8 +613,19 @@ export default function PdfViewer({
         text: trimmed,
         updatedAt: nowLabel,
       };
-      return { ...prev, [pageNum]: [...list, newNote] };
-    });
+
+      setNotesByPage((prev) => {
+        const list = prev[pageNum] || [];
+        return { ...prev, [pageNum]: [...list, newNote] };
+      });
+
+      onNoteCreated?.({
+        note: newNote,
+        pageNum,
+        fileName,
+        totalNotesCount: totalNotesCount + 1,
+      });
+    }
 
     setNoteDraftText("");
     setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
@@ -583,6 +648,10 @@ export default function PdfViewer({
   };
 
   const applyFormatSnippet = (prefix, suffix = "") => {
+    if (noteQuotaExceeded) {
+      triggerQuotaExceeded("create_note", totalNotesCount, maxNotes);
+      return;
+    }
     setNoteDraftText((prev) => {
       if (!prev) return `${prefix}text${suffix}`;
       return `${prev}${prev.endsWith("\n") || prev.endsWith(" ") ? "" : " "}${prefix}text${suffix}`;
@@ -591,6 +660,12 @@ export default function PdfViewer({
 
   const handleDownloadHighlightedPdf = async () => {
     setError("");
+
+    if (exportQuotaExceeded) {
+      triggerQuotaExceeded("export_pdf", usedPdfExportsCount, maxPdfExports);
+      return;
+    }
+
     if (!sourceBytes) {
       setError("Original PDF bytes are unavailable for export.");
       return;
@@ -622,7 +697,12 @@ export default function PdfViewer({
             y: rect.y,
             width: rect.width,
             height: rect.height,
-            color: colorDef.pdfRgb,
+            color: {
+              type: "RGB",
+              red: colorDef.pdfRgb.r,
+              green: colorDef.pdfRgb.g,
+              blue: colorDef.pdfRgb.b,
+            },
             opacity: 0.35,
           });
         }
@@ -641,6 +721,12 @@ export default function PdfViewer({
       link.remove();
 
       setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+
+      onPdfExported?.({
+        fileName: `${baseName}-highlighted.pdf`,
+        totalHighlightsCount,
+        totalNotesCount,
+      });
     } catch (err) {
       setError(
         err?.message ||
@@ -812,17 +898,7 @@ export default function PdfViewer({
     fileInputRef.current?.click();
   };
 
-  const totalHighlightsCount = Object.values(highlightsByPage).reduce(
-    (acc, arr) => acc + (arr?.length || 0),
-    0
-  );
-
-  const totalNotesCount = Object.values(notesByPage).reduce(
-    (acc, arr) => acc + (arr?.length || 0),
-    0
-  );
-
-  const highlightNoteCountMap = Object.fromEntries(
+  const highlightNoteMap = Object.fromEntries(
     currentPageNotes
       .filter((n) => n.targetType === "highlight" && n.highlightId)
       .map((n) => [n.highlightId, n])
@@ -870,9 +946,14 @@ export default function PdfViewer({
               <span className="font-semibold text-slate-800 truncate">
                 {fileName}
               </span>
-              {isPro && (
+              {isPro ? (
                 <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
                   Pro
+                </span>
+              ) : (
+                <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                  Free · Notes {totalNotesCount}/{maxNotes} · Exports{" "}
+                  {usedPdfExportsCount}/{maxPdfExports}
                 </span>
               )}
             </div>
@@ -947,10 +1028,19 @@ export default function PdfViewer({
               <button
                 type="button"
                 disabled={!sourceBytes || isExporting}
+                aria-disabled={exportQuotaExceeded}
                 onClick={handleDownloadHighlightedPdf}
-                className="rounded bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+                className={`rounded px-3 py-1 font-semibold text-white disabled:opacity-40 ${
+                  exportQuotaExceeded
+                    ? "bg-amber-600 hover:bg-amber-700"
+                    : "bg-indigo-600 hover:bg-indigo-700"
+                }`}
               >
-                {isExporting ? "Exporting..." : "Download PDF"}
+                {isExporting
+                  ? "Exporting..."
+                  : exportQuotaExceeded
+                  ? "Upgrade to Export"
+                  : "Download PDF"}
               </button>
             </div>
           </div>
@@ -1030,17 +1120,23 @@ export default function PdfViewer({
                 type="button"
                 disabled={totalHighlightsCount === 0}
                 onClick={handleClearAllHighlights}
-                className="rounded border border-red-200 bg-red-50 px-2.5 py-1 font-medium text-red-700 hover:bg-red-100 disabled:opacity-40"
+                className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
               >
                 Clear All
               </button>
             </div>
           </div>
 
-          {/* Main Workspace: Canvas Stage + Tier 1 Notes & Comments Drawer */}
+          {error && (
+            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+              {error}
+            </div>
+          )}
+
+          {/* Main Canvas + Notes Side Panel */}
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
             <div
-              className={`flex justify-center overflow-auto rounded-lg bg-slate-100 p-4 ${
+              className={`overflow-auto rounded-lg border border-slate-200 bg-slate-100 p-4 ${
                 notesPanelOpen ? "lg:col-span-8" : "lg:col-span-12"
               }`}
             >
@@ -1049,43 +1145,31 @@ export default function PdfViewer({
                 onPointerDown={handleStagePointerDown}
                 onPointerMove={handleStagePointerMove}
                 onPointerUp={handleStagePointerUp}
-                className={`relative inline-block ${
+                className={`relative mx-auto w-fit select-text ${
                   highlightMode ? "cursor-crosshair" : "cursor-default"
                 }`}
               >
-                <canvas
-                  ref={canvasRef}
-                  className="block rounded bg-white shadow-sm"
-                />
-
+                <canvas ref={canvasRef} className="block bg-white shadow-sm" />
                 <div
                   ref={textLayerRef}
-                  className={`absolute left-0 top-0 z-10 overflow-hidden ${
-                    highlightMode
-                      ? "select-text"
-                      : "pointer-events-none select-none"
-                  }`}
+                  className="pointer-events-auto absolute inset-0"
                 />
 
-                {currentPageHighlights.map((hl, idx) => {
-                  const styleObj = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
-                  const linkedNote = highlightNoteCountMap[hl.id];
-                  const isSelectedTarget =
-                    activeNoteTarget.type === "highlight" &&
-                    activeNoteTarget.highlightId === hl.id;
-
+                {currentPageHighlights.map((hl) => {
+                  const styleDef = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
+                  const linkedNote = highlightNoteMap[hl.id];
                   return (
-                    <div
+                    <button
                       key={hl.id}
+                      type="button"
                       onClick={(e) => {
-                        if (draftBox) return;
                         e.stopPropagation();
                         handleSelectHighlightForNote(hl);
                       }}
                       title={
                         linkedNote
-                          ? `Highlight #${idx + 1} (has note) — click to edit note`
-                          : `Highlight #${idx + 1} — click to attach a note`
+                          ? "Click to view/edit linked note"
+                          : "Click to add note to highlight"
                       }
                       style={{
                         left: `${hl.x * 100}%`,
@@ -1093,20 +1177,8 @@ export default function PdfViewer({
                         width: `${hl.w * 100}%`,
                         height: `${hl.h * 100}%`,
                       }}
-                      className={`absolute z-20 cursor-pointer rounded-xs mix-blend-multiply transition ${
-                        styleObj.overlayClass
-                      } ${
-                        isSelectedTarget
-                          ? "ring-2 ring-indigo-600"
-                          : "hover:ring-1 hover:ring-slate-700/60"
-                      }`}
-                    >
-                      {linkedNote && (
-                        <span className="pointer-events-none absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-amber-400 text-[10px] font-bold text-slate-900 shadow-2xs">
-                          N
-                        </span>
-                      )}
-                    </div>
+                      className={`absolute transition hover:ring-2 hover:ring-indigo-500 ${styleDef.overlayClass}`}
+                    />
                   );
                 })}
 
@@ -1118,102 +1190,80 @@ export default function PdfViewer({
                       width: `${draftBox.w}px`,
                       height: `${draftBox.h}px`,
                     }}
-                    className={`pointer-events-none z-20 rounded-xs border ${activeColorStyle.draftClass}`}
+                    className={`pointer-events-none absolute border ${activeColorStyle.draftClass}`}
                   />
                 )}
               </div>
             </div>
 
             {notesPanelOpen && (
-              <aside
-                aria-label="Notes and comments"
-                className="flex flex-col justify-between space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs lg:col-span-4"
-              >
+              <aside className="flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs lg:col-span-4">
                 <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
-                    <div>
-                      <h3 className="font-semibold text-slate-800">
-                        Notes &amp; Comments (Page {pageNum})
-                      </h3>
-                      <p className="text-[11px] text-slate-500">
-                        Attach to page or click a highlight
-                      </p>
-                    </div>
+                  <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                    <span className="font-semibold text-slate-800">
+                      Page {pageNum} Notes ({currentPageNotes.length})
+                    </span>
                     <button
                       type="button"
                       onClick={handleStartNewPageNote}
-                      className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                      aria-disabled={noteQuotaExceeded}
+                      className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:bg-slate-100"
                     >
                       + Page Note
                     </button>
                   </div>
 
-                  {/* Highlight quick-attach chips for current page */}
-                  {currentPageHighlights.length > 0 && (
-                    <div className="space-y-1">
-                      <span className="block text-[11px] font-medium text-slate-600">
-                        Attach to highlight on page {pageNum}:
+                  {noteQuotaExceeded && (
+                    <div className="flex items-center justify-between gap-2 rounded border border-amber-300 bg-amber-50 p-2 text-amber-900">
+                      <span>
+                        Free note limit ({totalNotesCount}/{maxNotes}) reached.
                       </span>
-                      <div className="flex flex-wrap gap-1.5">
-                        {currentPageHighlights.map((hl, idx) => {
-                          const hasNote = Boolean(highlightNoteCountMap[hl.id]);
-                          const isTarget =
-                            activeNoteTarget.type === "highlight" &&
-                            activeNoteTarget.highlightId === hl.id;
-                          return (
-                            <button
-                              key={hl.id}
-                              type="button"
-                              onClick={() => handleSelectHighlightForNote(hl)}
-                              className={`rounded border px-2 py-0.5 text-[11px] font-medium transition ${
-                                isTarget
-                                  ? "border-indigo-600 bg-indigo-50 text-indigo-800"
-                                  : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
-                              }`}
-                            >
-                              HL #{idx + 1}
-                              {hasNote ? " • Note" : ""}
-                            </button>
-                          );
-                        })}
-                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          triggerQuotaExceeded(
+                            "create_note",
+                            totalNotesCount,
+                            maxNotes
+                          )
+                        }
+                        className="shrink-0 rounded bg-amber-600 px-2 py-0.5 font-semibold text-white hover:bg-amber-700"
+                      >
+                        Upgrade
+                      </button>
                     </div>
                   )}
 
-                  {/* Note composer with lightweight formatting helpers */}
                   <form onSubmit={handleSaveNote} className="space-y-2">
-                    <div className="flex items-center justify-between gap-1 text-[11px]">
-                      <span className="font-medium text-indigo-700">
-                        {activeNoteTarget.noteId
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span>
+                        {isEditingExistingNote
                           ? "Editing note"
                           : activeNoteTarget.type === "highlight"
-                          ? "New note on selected highlight"
-                          : `New note on Page ${pageNum}`}
+                          ? "New highlight note"
+                          : `New note on page ${pageNum}`}
                       </span>
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
                           onClick={() => applyFormatSnippet("**", "**")}
-                          title="Bold"
-                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-bold text-slate-700 hover:bg-slate-100"
+                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5 font-bold"
                         >
                           B
                         </button>
                         <button
                           type="button"
                           onClick={() => applyFormatSnippet("*", "*")}
-                          title="Italic"
-                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 italic text-slate-700 hover:bg-slate-100"
+                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5 italic"
                         >
                           I
                         </button>
                         <button
                           type="button"
-                          onClick={() => applyFormatSnippet("\n- ")}
-                          title="Bullet item"
-                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-medium text-slate-700 hover:bg-slate-100"
+                          onClick={() => applyFormatSnippet("- ")}
+                          className="rounded border border-slate-200 bg-white px-1.5 py-0.5"
                         >
-                          • List
+                          •
                         </button>
                       </div>
                     </div>
@@ -1222,121 +1272,104 @@ export default function PdfViewer({
                       rows={3}
                       value={noteDraftText}
                       onChange={(e) => setNoteDraftText(e.target.value)}
-                      placeholder="Write a note or comment (**bold**, *italic*, - bullet)..."
-                      className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
+                      placeholder={
+                        noteQuotaExceeded
+                          ? "Upgrade to Pro to add more notes..."
+                          : "Write a note (supports **bold**, *italic*, - bullets)..."
+                      }
+                      className="w-full rounded border border-slate-300 bg-white p-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
                     />
 
                     <div className="flex items-center justify-end gap-2">
-                      {(activeNoteTarget.noteId || noteDraftText) && (
+                      {(noteDraftText || isEditingExistingNote) && (
                         <button
                           type="button"
                           onClick={() => {
+                            setNoteDraftText("");
                             setActiveNoteTarget({
                               type: "page",
                               highlightId: null,
                               noteId: null,
                             });
-                            setNoteDraftText("");
                           }}
-                          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-slate-600"
                         >
                           Cancel
                         </button>
                       )}
                       <button
                         type="submit"
-                        disabled={!noteDraftText.trim()}
-                        className="rounded bg-indigo-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+                        aria-disabled={noteQuotaExceeded}
+                        className="rounded bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
                       >
-                        {activeNoteTarget.noteId ? "Update Note" : "Save Note"}
+                        {isEditingExistingNote ? "Update Note" : "Save Note"}
                       </button>
                     </div>
                   </form>
 
-                  {/* Saved notes list for current page */}
                   <div className="max-h-72 space-y-2 overflow-y-auto pt-1">
                     {currentPageNotes.length === 0 ? (
-                      <p className="rounded border border-dashed border-slate-200 bg-white p-3 text-center text-[11px] text-slate-500">
-                        No notes on Page {pageNum} yet.
+                      <p className="py-4 text-center text-slate-400">
+                        No notes on this page yet.
                       </p>
                     ) : (
-                      currentPageNotes.map((note) => {
-                        const hlIndex =
-                          note.targetType === "highlight"
-                            ? currentPageHighlights.findIndex(
-                                (h) => h.id === note.highlightId
-                              )
-                            : -1;
-                        return (
-                          <div
-                            key={note.id}
-                            className="space-y-1.5 rounded-md border border-amber-200 bg-amber-50/70 p-2.5"
-                          >
-                            <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
-                              <span className="font-semibold text-amber-900">
-                                {note.targetType === "highlight"
-                                  ? hlIndex >= 0
-                                    ? `Highlight #${hlIndex + 1}`
-                                    : "Highlight Note"
-                                  : `Page ${pageNum} Note`}
-                              </span>
-                              <span>{note.updatedAt}</span>
-                            </div>
-
-                            {renderFormattedText(note.text)}
-
-                            <div className="flex items-center justify-end gap-2 pt-1 text-[11px]">
+                      currentPageNotes.map((note) => (
+                        <div
+                          key={note.id}
+                          className="space-y-1.5 rounded border border-slate-200 bg-white p-2.5"
+                        >
+                          <div className="flex items-center justify-between text-[11px] text-slate-400">
+                            <span>
+                              {note.targetType === "highlight"
+                                ? "Highlight Note"
+                                : "Page Note"}{" "}
+                              • {note.updatedAt}
+                            </span>
+                            <div className="flex items-center gap-2">
                               <button
                                 type="button"
                                 onClick={() => handleEditNote(note)}
-                                className="font-medium text-indigo-700 hover:underline"
+                                className="text-indigo-600 hover:underline"
                               >
                                 Edit
                               </button>
                               <button
                                 type="button"
                                 onClick={() => handleDeleteNote(note.id)}
-                                className="font-medium text-red-600 hover:underline"
+                                className="text-rose-600 hover:underline"
                               >
                                 Delete
                               </button>
                             </div>
                           </div>
-                        );
-                      })
+                          {renderFormattedText(note.text)}
+                        </div>
+                      ))
                     )}
                   </div>
                 </div>
               </aside>
             )}
           </div>
+
+          {isLoading && (
+            <p className="text-xs text-slate-500">Loading PDF document...</p>
+          )}
         </div>
       ) : (
-        <div className="flex min-h-[420px] flex-col items-center justify-center p-6 text-center">
-          <p className="text-sm font-medium text-slate-800">
-            {isLoading ? "Loading PDF..." : "Drag and drop a PDF here"}
-          </p>
-          <p className="mt-1 text-xs text-slate-500">
-            or choose a file from your device
+        <div className="flex min-h-[420px] flex-col items-center justify-center gap-3 p-6 text-center">
+          <p className="text-sm font-medium text-slate-700">
+            Drag and drop a PDF here, or choose a file to view
           </p>
           <button
             type="button"
-            disabled={isLoading}
             onClick={openFilePicker}
-            className="mt-4 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
           >
             Select PDF
           </button>
+          {error && <p className="text-xs text-red-600">{error}</p>}
         </div>
-      )}
-
-      {error && (
-        <p
-          role="alert"
-          className="mt-2 px-4 pb-3 text-xs font-medium text-red-600"
-        >
-          {error}
-        </p>
       )}
     </div>
   );
