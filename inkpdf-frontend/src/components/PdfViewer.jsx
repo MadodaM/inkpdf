@@ -89,7 +89,6 @@ function mergeHorizontalBoxes(boxes, stageRect) {
 function mapNormalizedToPdfRect(hl, pageWidth, pageHeight, pageRotationDeg) {
   const normRot = ((pageRotationDeg % 360) + 360) % 360;
 
-  // Convert top-left normalized stage box into PDF bottom-left origin coordinates
   if (normRot === 90) {
     return {
       x: hl.y * pageWidth,
@@ -117,13 +116,60 @@ function mapNormalizedToPdfRect(hl, pageWidth, pageHeight, pageRotationDeg) {
     };
   }
 
-  // 0 degrees default
   return {
     x: hl.x * pageWidth,
     y: (1 - hl.y - hl.h) * pageHeight,
     width: hl.w * pageWidth,
     height: hl.h * pageHeight,
   };
+}
+
+function renderFormattedText(text) {
+  if (!text) return null;
+  const lines = text.split("\n");
+
+  return (
+    <div className="space-y-1 text-slate-700">
+      {lines.map((line, lineIdx) => {
+        const isBullet = /^\s*[-*]\s+/.test(line);
+        const cleanLine = line.replace(/^\s*[-*]\s+/, "");
+        const parts = cleanLine.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/g);
+
+        const renderedInline = parts.map((part, i) => {
+          if (/^\*\*[^*]+\*\*$/.test(part)) {
+            return (
+              <strong key={i} className="font-semibold text-slate-900">
+                {part.slice(2, -2)}
+              </strong>
+            );
+          }
+          if (/^\*[^*]+\*$/.test(part)) {
+            return (
+              <em key={i} className="italic">
+                {part.slice(1, -1)}
+              </em>
+            );
+          }
+          return <React.Fragment key={i}>{part}</React.Fragment>;
+        });
+
+        if (isBullet) {
+          return (
+            <div key={lineIdx} className="flex items-start gap-1.5 pl-1">
+              <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-slate-500" />
+              <span>{renderedInline}</span>
+            </div>
+          );
+        }
+
+        return (
+          <p key={lineIdx} className="wrap-break-word">
+            {renderedInline || "\u00A0"}
+          </p>
+        );
+      })}
+    </div>
+  );
 }
 
 export default function PdfViewer({
@@ -158,7 +204,19 @@ export default function PdfViewer({
   const [highlightsByPage, setHighlightsByPage] = useState({});
   const [draftBox, setDraftBox] = useState(null);
 
+  // Tier 1 Note-Taking & Comments state
+  // notesByPage: { [pageNum]: [{ id, targetType: 'page' | 'highlight', highlightId?: string, text: string, updatedAt: string }] }
+  const [notesPanelOpen, setNotesPanelOpen] = useState(true);
+  const [notesByPage, setNotesByPage] = useState({});
+  const [activeNoteTarget, setActiveNoteTarget] = useState({
+    type: "page",
+    highlightId: null,
+    noteId: null,
+  });
+  const [noteDraftText, setNoteDraftText] = useState("");
+
   const currentPageHighlights = highlightsByPage[pageNum] || [];
+  const currentPageNotes = notesByPage[pageNum] || [];
   const activeColorStyle = COLOR_MAP[highlightColor] || HIGHLIGHT_COLORS[0];
 
   useEffect(() => {
@@ -213,6 +271,9 @@ export default function PdfViewer({
       setPageNum(1);
       setRotation(0);
       setHighlightsByPage({});
+      setNotesByPage({});
+      setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
+      setNoteDraftText("");
       setDraftBox(null);
       setFileName(label);
     } catch (err) {
@@ -373,28 +434,159 @@ export default function PdfViewer({
     [highlightColor, pageNum]
   );
 
-  const handleUndoHighlight = () => {
-    setHighlightsByPage((prev) => {
-      const list = prev[pageNum] || [];
-      if (list.length === 0) return prev;
-      return {
-        ...prev,
-        [pageNum]: list.slice(0, -1),
-      };
-    });
-  };
-
-  const handleClearPageHighlights = () => {
-    setHighlightsByPage((prev) => {
-      if (!prev[pageNum]?.length) return prev;
+  const removeNotesForHighlightIds = (targetPage, removedIds) => {
+    if (!removedIds || removedIds.length === 0) return;
+    const removedSet = new Set(removedIds);
+    setNotesByPage((prev) => {
+      const list = prev[targetPage] || [];
+      const filtered = list.filter(
+        (n) => !(n.targetType === "highlight" && removedSet.has(n.highlightId))
+      );
+      if (filtered.length === list.length) return prev;
       const next = { ...prev };
-      delete next[pageNum];
+      if (filtered.length === 0) delete next[targetPage];
+      else next[targetPage] = filtered;
       return next;
     });
   };
 
+  const handleUndoHighlight = () => {
+    const list = currentPageHighlights;
+    if (list.length === 0) return;
+    const removed = list[list.length - 1];
+
+    setHighlightsByPage((prev) => ({
+      ...prev,
+      [pageNum]: list.slice(0, -1),
+    }));
+    removeNotesForHighlightIds(pageNum, [removed.id]);
+  };
+
+  const handleClearPageHighlights = () => {
+    if (currentPageHighlights.length === 0) return;
+    const removedIds = currentPageHighlights.map((h) => h.id);
+
+    setHighlightsByPage((prev) => {
+      const next = { ...prev };
+      delete next[pageNum];
+      return next;
+    });
+    removeNotesForHighlightIds(pageNum, removedIds);
+  };
+
   const handleClearAllHighlights = () => {
     setHighlightsByPage({});
+    setNotesByPage((prev) => {
+      const next = {};
+      for (const [k, list] of Object.entries(prev)) {
+        const pageOnlyNotes = (list || []).filter(
+          (n) => n.targetType === "page"
+        );
+        if (pageOnlyNotes.length > 0) {
+          next[k] = pageOnlyNotes;
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleSelectHighlightForNote = (hl) => {
+    setNotesPanelOpen(true);
+    const existingNote = currentPageNotes.find(
+      (n) => n.targetType === "highlight" && n.highlightId === hl.id
+    );
+    if (existingNote) {
+      setActiveNoteTarget({
+        type: "highlight",
+        highlightId: hl.id,
+        noteId: existingNote.id,
+      });
+      setNoteDraftText(existingNote.text);
+    } else {
+      setActiveNoteTarget({
+        type: "highlight",
+        highlightId: hl.id,
+        noteId: null,
+      });
+      setNoteDraftText("");
+    }
+  };
+
+  const handleStartNewPageNote = () => {
+    setNotesPanelOpen(true);
+    setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
+    setNoteDraftText("");
+  };
+
+  const handleEditNote = (note) => {
+    setNotesPanelOpen(true);
+    setActiveNoteTarget({
+      type: note.targetType,
+      highlightId: note.highlightId || null,
+      noteId: note.id,
+    });
+    setNoteDraftText(note.text);
+  };
+
+  const handleSaveNote = (e) => {
+    e?.preventDefault();
+    const trimmed = noteDraftText.trim();
+    if (!trimmed) return;
+
+    const nowLabel = new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+
+    setNotesByPage((prev) => {
+      const list = prev[pageNum] || [];
+      if (activeNoteTarget.noteId) {
+        const updated = list.map((n) =>
+          n.id === activeNoteTarget.noteId
+            ? { ...n, text: trimmed, updatedAt: nowLabel }
+            : n
+        );
+        return { ...prev, [pageNum]: updated };
+      }
+
+      const newNote = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        targetType: activeNoteTarget.type || "page",
+        highlightId:
+          activeNoteTarget.type === "highlight"
+            ? activeNoteTarget.highlightId
+            : null,
+        text: trimmed,
+        updatedAt: nowLabel,
+      };
+      return { ...prev, [pageNum]: [...list, newNote] };
+    });
+
+    setNoteDraftText("");
+    setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
+  };
+
+  const handleDeleteNote = (noteId) => {
+    setNotesByPage((prev) => {
+      const list = prev[pageNum] || [];
+      const filtered = list.filter((n) => n.id !== noteId);
+      const next = { ...prev };
+      if (filtered.length === 0) delete next[pageNum];
+      else next[pageNum] = filtered;
+      return next;
+    });
+
+    if (activeNoteTarget.noteId === noteId) {
+      setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
+      setNoteDraftText("");
+    }
+  };
+
+  const applyFormatSnippet = (prefix, suffix = "") => {
+    setNoteDraftText((prev) => {
+      if (!prev) return `${prefix}text${suffix}`;
+      return `${prev}${prev.endsWith("\n") || prev.endsWith(" ") ? "" : " "}${prefix}text${suffix}`;
+    });
   };
 
   const handleDownloadHighlightedPdf = async () => {
@@ -625,6 +817,17 @@ export default function PdfViewer({
     0
   );
 
+  const totalNotesCount = Object.values(notesByPage).reduce(
+    (acc, arr) => acc + (arr?.length || 0),
+    0
+  );
+
+  const highlightNoteCountMap = Object.fromEntries(
+    currentPageNotes
+      .filter((n) => n.targetType === "highlight" && n.highlightId)
+      .map((n) => [n.highlightId, n])
+  );
+
   return (
     <div
       onDragEnter={handleDragEnter}
@@ -721,6 +924,16 @@ export default function PdfViewer({
                 className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700"
               >
                 Rotate
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setNotesPanelOpen((o) => !o)}
+                className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
+              >
+                {notesPanelOpen
+                  ? `Hide Notes (${totalNotesCount})`
+                  : `Notes (${totalNotesCount})`}
               </button>
 
               <button
@@ -824,59 +1037,278 @@ export default function PdfViewer({
             </div>
           </div>
 
-          {/* Page Stage: Canvas + Text Selection Layer + Highlight Rectangles */}
-          <div className="flex justify-center overflow-auto rounded-lg bg-slate-100 p-4">
+          {/* Main Workspace: Canvas Stage + Tier 1 Notes & Comments Drawer */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
             <div
-              ref={pageStageRef}
-              onPointerDown={handleStagePointerDown}
-              onPointerMove={handleStagePointerMove}
-              onPointerUp={handleStagePointerUp}
-              className={`relative inline-block ${
-                highlightMode ? "cursor-crosshair" : "cursor-default"
+              className={`flex justify-center overflow-auto rounded-lg bg-slate-100 p-4 ${
+                notesPanelOpen ? "lg:col-span-8" : "lg:col-span-12"
               }`}
             >
-              <canvas
-                ref={canvasRef}
-                className="block rounded bg-white shadow-sm"
-              />
-
               <div
-                ref={textLayerRef}
-                className={`absolute left-0 top-0 z-10 overflow-hidden ${
-                  highlightMode
-                    ? "select-text"
-                    : "pointer-events-none select-none"
+                ref={pageStageRef}
+                onPointerDown={handleStagePointerDown}
+                onPointerMove={handleStagePointerMove}
+                onPointerUp={handleStagePointerUp}
+                className={`relative inline-block ${
+                  highlightMode ? "cursor-crosshair" : "cursor-default"
                 }`}
-              />
-
-              {currentPageHighlights.map((hl) => {
-                const styleObj = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
-                return (
-                  <div
-                    key={hl.id}
-                    style={{
-                      left: `${hl.x * 100}%`,
-                      top: `${hl.y * 100}%`,
-                      width: `${hl.w * 100}%`,
-                      height: `${hl.h * 100}%`,
-                    }}
-                    className={`pointer-events-none absolute z-20 rounded-xs mix-blend-multiply ${styleObj.overlayClass}`}
-                  />
-                );
-              })}
-
-              {draftBox && draftBox.w > 0 && draftBox.h > 0 && (
-                <div
-                  style={{
-                    left: `${draftBox.x}px`,
-                    top: `${draftBox.y}px`,
-                    width: `${draftBox.w}px`,
-                    height: `${draftBox.h}px`,
-                  }}
-                  className={`pointer-events-none z-20 rounded-xs border ${activeColorStyle.draftClass}`}
+              >
+                <canvas
+                  ref={canvasRef}
+                  className="block rounded bg-white shadow-sm"
                 />
-              )}
+
+                <div
+                  ref={textLayerRef}
+                  className={`absolute left-0 top-0 z-10 overflow-hidden ${
+                    highlightMode
+                      ? "select-text"
+                      : "pointer-events-none select-none"
+                  }`}
+                />
+
+                {currentPageHighlights.map((hl, idx) => {
+                  const styleObj = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
+                  const linkedNote = highlightNoteCountMap[hl.id];
+                  const isSelectedTarget =
+                    activeNoteTarget.type === "highlight" &&
+                    activeNoteTarget.highlightId === hl.id;
+
+                  return (
+                    <div
+                      key={hl.id}
+                      onClick={(e) => {
+                        if (draftBox) return;
+                        e.stopPropagation();
+                        handleSelectHighlightForNote(hl);
+                      }}
+                      title={
+                        linkedNote
+                          ? `Highlight #${idx + 1} (has note) — click to edit note`
+                          : `Highlight #${idx + 1} — click to attach a note`
+                      }
+                      style={{
+                        left: `${hl.x * 100}%`,
+                        top: `${hl.y * 100}%`,
+                        width: `${hl.w * 100}%`,
+                        height: `${hl.h * 100}%`,
+                      }}
+                      className={`absolute z-20 cursor-pointer rounded-xs mix-blend-multiply transition ${
+                        styleObj.overlayClass
+                      } ${
+                        isSelectedTarget
+                          ? "ring-2 ring-indigo-600"
+                          : "hover:ring-1 hover:ring-slate-700/60"
+                      }`}
+                    >
+                      {linkedNote && (
+                        <span className="pointer-events-none absolute -right-1.5 -top-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-amber-400 text-[10px] font-bold text-slate-900 shadow-2xs">
+                          N
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+
+                {draftBox && draftBox.w > 0 && draftBox.h > 0 && (
+                  <div
+                    style={{
+                      left: `${draftBox.x}px`,
+                      top: `${draftBox.y}px`,
+                      width: `${draftBox.w}px`,
+                      height: `${draftBox.h}px`,
+                    }}
+                    className={`pointer-events-none z-20 rounded-xs border ${activeColorStyle.draftClass}`}
+                  />
+                )}
+              </div>
             </div>
+
+            {notesPanelOpen && (
+              <aside
+                aria-label="Notes and comments"
+                className="flex flex-col justify-between space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs lg:col-span-4"
+              >
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
+                    <div>
+                      <h3 className="font-semibold text-slate-800">
+                        Notes &amp; Comments (Page {pageNum})
+                      </h3>
+                      <p className="text-[11px] text-slate-500">
+                        Attach to page or click a highlight
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleStartNewPageNote}
+                      className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100"
+                    >
+                      + Page Note
+                    </button>
+                  </div>
+
+                  {/* Highlight quick-attach chips for current page */}
+                  {currentPageHighlights.length > 0 && (
+                    <div className="space-y-1">
+                      <span className="block text-[11px] font-medium text-slate-600">
+                        Attach to highlight on page {pageNum}:
+                      </span>
+                      <div className="flex flex-wrap gap-1.5">
+                        {currentPageHighlights.map((hl, idx) => {
+                          const hasNote = Boolean(highlightNoteCountMap[hl.id]);
+                          const isTarget =
+                            activeNoteTarget.type === "highlight" &&
+                            activeNoteTarget.highlightId === hl.id;
+                          return (
+                            <button
+                              key={hl.id}
+                              type="button"
+                              onClick={() => handleSelectHighlightForNote(hl)}
+                              className={`rounded border px-2 py-0.5 text-[11px] font-medium transition ${
+                                isTarget
+                                  ? "border-indigo-600 bg-indigo-50 text-indigo-800"
+                                  : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                              }`}
+                            >
+                              HL #{idx + 1}
+                              {hasNote ? " • Note" : ""}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Note composer with lightweight formatting helpers */}
+                  <form onSubmit={handleSaveNote} className="space-y-2">
+                    <div className="flex items-center justify-between gap-1 text-[11px]">
+                      <span className="font-medium text-indigo-700">
+                        {activeNoteTarget.noteId
+                          ? "Editing note"
+                          : activeNoteTarget.type === "highlight"
+                          ? "New note on selected highlight"
+                          : `New note on Page ${pageNum}`}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => applyFormatSnippet("**", "**")}
+                          title="Bold"
+                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-bold text-slate-700 hover:bg-slate-100"
+                        >
+                          B
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyFormatSnippet("*", "*")}
+                          title="Italic"
+                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 italic text-slate-700 hover:bg-slate-100"
+                        >
+                          I
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyFormatSnippet("\n- ")}
+                          title="Bullet item"
+                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-medium text-slate-700 hover:bg-slate-100"
+                        >
+                          • List
+                        </button>
+                      </div>
+                    </div>
+
+                    <textarea
+                      rows={3}
+                      value={noteDraftText}
+                      onChange={(e) => setNoteDraftText(e.target.value)}
+                      placeholder="Write a note or comment (**bold**, *italic*, - bullet)..."
+                      className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs text-slate-800 placeholder:text-slate-400 focus:border-indigo-500 focus:outline-none"
+                    />
+
+                    <div className="flex items-center justify-end gap-2">
+                      {(activeNoteTarget.noteId || noteDraftText) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveNoteTarget({
+                              type: "page",
+                              highlightId: null,
+                              noteId: null,
+                            });
+                            setNoteDraftText("");
+                          }}
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-600 hover:bg-slate-100"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={!noteDraftText.trim()}
+                        className="rounded bg-indigo-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+                      >
+                        {activeNoteTarget.noteId ? "Update Note" : "Save Note"}
+                      </button>
+                    </div>
+                  </form>
+
+                  {/* Saved notes list for current page */}
+                  <div className="max-h-72 space-y-2 overflow-y-auto pt-1">
+                    {currentPageNotes.length === 0 ? (
+                      <p className="rounded border border-dashed border-slate-200 bg-white p-3 text-center text-[11px] text-slate-500">
+                        No notes on Page {pageNum} yet.
+                      </p>
+                    ) : (
+                      currentPageNotes.map((note) => {
+                        const hlIndex =
+                          note.targetType === "highlight"
+                            ? currentPageHighlights.findIndex(
+                                (h) => h.id === note.highlightId
+                              )
+                            : -1;
+                        return (
+                          <div
+                            key={note.id}
+                            className="space-y-1.5 rounded-md border border-amber-200 bg-amber-50/70 p-2.5"
+                          >
+                            <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                              <span className="font-semibold text-amber-900">
+                                {note.targetType === "highlight"
+                                  ? hlIndex >= 0
+                                    ? `Highlight #${hlIndex + 1}`
+                                    : "Highlight Note"
+                                  : `Page ${pageNum} Note`}
+                              </span>
+                              <span>{note.updatedAt}</span>
+                            </div>
+
+                            {renderFormattedText(note.text)}
+
+                            <div className="flex items-center justify-end gap-2 pt-1 text-[11px]">
+                              <button
+                                type="button"
+                                onClick={() => handleEditNote(note)}
+                                className="font-medium text-indigo-700 hover:underline"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteNote(note.id)}
+                                className="font-medium text-red-600 hover:underline"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              </aside>
+            )}
           </div>
         </div>
       ) : (
