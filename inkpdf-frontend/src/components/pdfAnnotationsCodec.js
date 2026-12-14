@@ -139,6 +139,31 @@ function inferColorFromPdfRgb(colorArr) {
  * Reads Highlight and Text annotations from a pdfjs-dist PDFDocument
  * and converts them into normalized page coordinates for InkPDF.
  */
+function toViewportRectFromPdfRect(rect, viewport) {
+  const [x1, y1, x2, y2] = rect;
+
+  if (typeof viewport.convertToViewportRectangle === "function") {
+    const res = viewport.convertToViewportRectangle(rect);
+    return Array.isArray(res) ? res : null;
+  }
+
+  if (typeof viewport.convertToViewportPoint === "function") {
+    const p1 = viewport.convertToViewportPoint(x1, y1);
+    const p2 = viewport.convertToViewportPoint(x2, y2);
+    if (Array.isArray(p1) && Array.isArray(p2) && p1.length >= 2 && p2.length >= 2) {
+      return [p1[0], p1[1], p2[0], p2[1]];
+    }
+  }
+
+  // Fallback using viewport.transform [a, b, c, d, e, f]
+  const [a, b, c, d, e, f] = viewport.transform || [1, 0, 0, -1, 0, viewport.height];
+  const vx1 = a * x1 + c * y1 + e;
+  const vy1 = b * x1 + d * y1 + f;
+  const vx2 = a * x2 + c * y2 + e;
+  const vy2 = b * x2 + d * y2 + f;
+  return [vx1, vy1, vx2, vy2];
+}
+
 export async function importAnnotationsFromPdfJs(pdfDoc) {
   const highlightsByPage = {};
   const notesByPage = {};
@@ -158,9 +183,10 @@ export async function importAnnotationsFromPdfJs(pdfDoc) {
     for (const annot of rawAnnots || []) {
       if (!Array.isArray(annot.rect) || annot.rect.length < 4) continue;
 
-      const [vx1, vy1, vx2, vy2] = viewport.convertToViewportRectangle(
-        annot.rect
-      );
+      const converted = toViewportRectFromPdfRect(annot.rect, viewport);
+      if (!converted) continue;
+
+      const [vx1, vy1, vx2, vy2] = converted;
       const left = Math.min(vx1, vx2);
       const right = Math.max(vx1, vx2);
       const top = Math.min(vy1, vy2);
