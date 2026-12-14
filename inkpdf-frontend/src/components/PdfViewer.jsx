@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import * as pdfjsLib from "pdfjs-dist";
+import { PDFDocument, rgb } from "pdf-lib";
 
 // Configure worker if your bundler doesn't inline it automatically
 if (
@@ -19,6 +20,7 @@ const HIGHLIGHT_COLORS = [
     swatchClass: "bg-amber-300 border-amber-500",
     overlayClass: "bg-amber-300/45",
     draftClass: "border-amber-500 bg-amber-300/35",
+    pdfRgb: rgb(0.98, 0.8, 0.08),
   },
   {
     id: "green",
@@ -26,6 +28,7 @@ const HIGHLIGHT_COLORS = [
     swatchClass: "bg-emerald-300 border-emerald-500",
     overlayClass: "bg-emerald-300/45",
     draftClass: "border-emerald-500 bg-emerald-300/35",
+    pdfRgb: rgb(0.2, 0.83, 0.6),
   },
   {
     id: "pink",
@@ -33,6 +36,7 @@ const HIGHLIGHT_COLORS = [
     swatchClass: "bg-pink-300 border-pink-500",
     overlayClass: "bg-pink-300/45",
     draftClass: "border-pink-500 bg-pink-300/35",
+    pdfRgb: rgb(0.96, 0.45, 0.71),
   },
 ];
 
@@ -48,7 +52,6 @@ function isPdfFile(file) {
 }
 
 function mergeHorizontalBoxes(boxes, stageRect) {
-  // Group overlapping or adjacent line boxes into clean highlight rectangles
   const sorted = [...boxes].sort((a, b) =>
     Math.abs(a.top - b.top) > 6 ? a.top - b.top : a.left - b.left
   );
@@ -58,7 +61,8 @@ function mergeHorizontalBoxes(boxes, stageRect) {
     const prev = merged[merged.length - 1];
     const sameLine =
       prev &&
-      Math.abs(prev.top - box.top) <= Math.max(8, Math.min(prev.height, box.height) * 0.6);
+      Math.abs(prev.top - box.top) <=
+        Math.max(8, Math.min(prev.height, box.height) * 0.6);
     const closeHorizontally = prev && box.left <= prev.right + 10;
 
     if (sameLine && closeHorizontally) {
@@ -82,6 +86,46 @@ function mergeHorizontalBoxes(boxes, stageRect) {
     }));
 }
 
+function mapNormalizedToPdfRect(hl, pageWidth, pageHeight, pageRotationDeg) {
+  const normRot = ((pageRotationDeg % 360) + 360) % 360;
+
+  // Convert top-left normalized stage box into PDF bottom-left origin coordinates
+  if (normRot === 90) {
+    return {
+      x: hl.y * pageWidth,
+      y: hl.x * pageHeight,
+      width: hl.h * pageWidth,
+      height: hl.w * pageHeight,
+    };
+  }
+
+  if (normRot === 180) {
+    return {
+      x: (1 - hl.x - hl.w) * pageWidth,
+      y: hl.y * pageHeight,
+      width: hl.w * pageWidth,
+      height: hl.h * pageHeight,
+    };
+  }
+
+  if (normRot === 270) {
+    return {
+      x: (1 - hl.y - hl.h) * pageWidth,
+      y: (1 - hl.x - hl.w) * pageHeight,
+      width: hl.h * pageWidth,
+      height: hl.w * pageHeight,
+    };
+  }
+
+  // 0 degrees default
+  return {
+    x: hl.x * pageWidth,
+    y: (1 - hl.y - hl.h) * pageHeight,
+    width: hl.w * pageWidth,
+    height: hl.h * pageHeight,
+  };
+}
+
 export default function PdfViewer({
   fileUrl,
   onFileSelect,
@@ -97,19 +141,21 @@ export default function PdfViewer({
   const renderSeqRef = useRef(0);
 
   const [pdfDoc, setPdfDoc] = useState(null);
+  const [sourceBytes, setSourceBytes] = useState(null);
   const [fileName, setFileName] = useState("");
   const [pageNum, setPageNum] = useState(1);
   const [numPages, setNumPages] = useState(0);
   const [scale, setScale] = useState(1.2);
   const [rotation, setRotation] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState("");
 
   // Highlighting state
   const [highlightMode, setHighlightMode] = useState(false);
   const [highlightColor, setHighlightColor] = useState("yellow");
-  const [highlightsByPage, setHighlightsByPage] = useState({}); // { [pageNum]: [{ id, color, x, y, w, h }] }
+  const [highlightsByPage, setHighlightsByPage] = useState({});
   const [draftBox, setDraftBox] = useState(null);
 
   const currentPageHighlights = highlightsByPage[pageNum] || [];
@@ -142,12 +188,26 @@ export default function PdfViewer({
         renderTaskRef.current = null;
       }
 
-      const loadingTask =
-        source instanceof Uint8Array
-          ? pdfjsLib.getDocument({ data: source })
-          : pdfjsLib.getDocument(source);
+      let bytesForPdfLib = null;
+      let pdfJsInput = source;
 
+      if (source instanceof Uint8Array) {
+        bytesForPdfLib = new Uint8Array(source);
+        pdfJsInput = { data: new Uint8Array(source) };
+      } else if (typeof source === "string") {
+        const res = await fetch(source);
+        if (!res.ok) {
+          throw new Error(`Failed to fetch PDF (${res.status}).`);
+        }
+        const buf = await res.arrayBuffer();
+        bytesForPdfLib = new Uint8Array(buf);
+        pdfJsInput = { data: new Uint8Array(bytesForPdfLib) };
+      }
+
+      const loadingTask = pdfjsLib.getDocument(pdfJsInput);
       const doc = await loadingTask.promise;
+
+      setSourceBytes(bytesForPdfLib);
       setPdfDoc(doc);
       setNumPages(doc.numPages);
       setPageNum(1);
@@ -158,7 +218,8 @@ export default function PdfViewer({
     } catch (err) {
       if (err?.name !== "RenderingCancelledException") {
         setError(
-          err?.message || "Unable to load PDF. The file may be corrupted or encrypted."
+          err?.message ||
+            "Unable to load PDF. The file may be corrupted or encrypted."
         );
       }
     } finally {
@@ -230,7 +291,6 @@ export default function PdfViewer({
         canvas.style.width = `${displayWidth}px`;
         canvas.style.height = `${displayHeight}px`;
 
-        // Clear and size native text selection layer
         const textLayerEl = textLayerRef.current;
         if (textLayerEl) {
           textLayerEl.innerHTML = "";
@@ -253,14 +313,16 @@ export default function PdfViewer({
         if (cancelled || seq !== renderSeqRef.current) return;
         renderTaskRef.current = null;
 
-        // Populate selectable text spans for native text highlighting
         if (textLayerEl && typeof page.getTextContent === "function") {
           const textContent = await page.getTextContent();
           if (cancelled || seq !== renderSeqRef.current) return;
 
           for (const item of textContent.items || []) {
             if (!("str" in item) || !item.str) continue;
-            const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
+            const tx = pdfjsLib.Util.transform(
+              viewport.transform,
+              item.transform
+            );
             const fontHeight = Math.hypot(tx[2], tx[3]) || 12;
             const span = document.createElement("span");
             span.textContent = item.str;
@@ -335,6 +397,68 @@ export default function PdfViewer({
     setHighlightsByPage({});
   };
 
+  const handleDownloadHighlightedPdf = async () => {
+    setError("");
+    if (!sourceBytes) {
+      setError("Original PDF bytes are unavailable for export.");
+      return;
+    }
+
+    setIsExporting(true);
+    try {
+      const pdfLibDoc = await PDFDocument.load(new Uint8Array(sourceBytes));
+      const pages = pdfLibDoc.getPages();
+
+      for (const [pageKey, pageHighlights] of Object.entries(
+        highlightsByPage
+      )) {
+        const idx = Number(pageKey) - 1;
+        if (idx < 0 || idx >= pages.length || !Array.isArray(pageHighlights)) {
+          continue;
+        }
+
+        const pdfPage = pages[idx];
+        const { width, height } = pdfPage.getSize();
+        const pageRot = pdfPage.getRotation()?.angle || 0;
+
+        for (const hl of pageHighlights) {
+          const colorDef = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
+          const rect = mapNormalizedToPdfRect(hl, width, height, pageRot);
+
+          pdfPage.drawRectangle({
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            color: colorDef.pdfRgb,
+            opacity: 0.35,
+          });
+        }
+      }
+
+      const exportedBytes = await pdfLibDoc.save();
+      const blob = new Blob([exportedBytes], { type: "application/pdf" });
+      const blobUrl = URL.createObjectURL(blob);
+
+      const baseName = (fileName || "document.pdf").replace(/\.pdf$/i, "");
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = `${baseName}-highlighted.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+    } catch (err) {
+      setError(
+        err?.message ||
+          "Failed to export PDF with highlights. Encrypted files may not be editable."
+      );
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const getRelativePoint = (e) => {
     const rect = pageStageRef.current?.getBoundingClientRect();
     if (!rect || rect.width === 0 || rect.height === 0) return null;
@@ -348,7 +472,6 @@ export default function PdfViewer({
 
   const handleStagePointerDown = (e) => {
     if (!highlightMode || e.button !== 0) return;
-    // If user is starting a native text selection on a text span, let browser selection run
     if (e.target && e.target.tagName === "SPAN") {
       return;
     }
@@ -386,7 +509,13 @@ export default function PdfViewer({
         e.currentTarget.releasePointerCapture(e.pointerId);
       }
       const rect = pageStageRef.current?.getBoundingClientRect();
-      if (rect && rect.width > 0 && rect.height > 0 && draftBox.w > 6 && draftBox.h > 4) {
+      if (
+        rect &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        draftBox.w > 6 &&
+        draftBox.h > 4
+      ) {
         addHighlightsToCurrentPage([
           {
             x: draftBox.x / rect.width,
@@ -400,7 +529,6 @@ export default function PdfViewer({
       return;
     }
 
-    // Check if the user selected native text on the current page
     const selection = window.getSelection?.();
     const stageEl = pageStageRef.current;
     if (!selection || selection.isCollapsed || !stageEl) return;
@@ -533,7 +661,7 @@ export default function PdfViewer({
 
       {pdfDoc ? (
         <div className="space-y-4 p-4">
-          {/* Navigation & Zoom Toolbar */}
+          {/* Navigation, Zoom & Download Toolbar */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
             <div className="flex items-center gap-2 truncate">
               <span className="font-semibold text-slate-800 truncate">
@@ -569,7 +697,9 @@ export default function PdfViewer({
 
               <button
                 type="button"
-                onClick={() => setScale((s) => Math.max(0.6, +(s - 0.2).toFixed(1)))}
+                onClick={() =>
+                  setScale((s) => Math.max(0.6, +(s - 0.2).toFixed(1)))
+                }
                 className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700"
               >
                 -
@@ -577,7 +707,9 @@ export default function PdfViewer({
               <span className="text-slate-600">{Math.round(scale * 100)}%</span>
               <button
                 type="button"
-                onClick={() => setScale((s) => Math.min(2.5, +(s + 0.2).toFixed(1)))}
+                onClick={() =>
+                  setScale((s) => Math.min(2.5, +(s + 0.2).toFixed(1)))
+                }
                 className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700"
               >
                 +
@@ -598,6 +730,15 @@ export default function PdfViewer({
               >
                 Replace PDF
               </button>
+
+              <button
+                type="button"
+                disabled={!sourceBytes || isExporting}
+                onClick={handleDownloadHighlightedPdf}
+                className="rounded bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+              >
+                {isExporting ? "Exporting..." : "Download PDF"}
+              </button>
             </div>
           </div>
 
@@ -617,10 +758,16 @@ export default function PdfViewer({
                     : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
                 }`}
               >
-                {highlightMode ? "Highlight Mode: ON" : "Highlight Mode: OFF"}
+                {highlightMode
+                  ? "Highlight Mode: ON"
+                  : "Highlight Mode: OFF"}
               </button>
 
-              <div className="flex items-center gap-1.5 pl-1" role="group" aria-label="Highlight color">
+              <div
+                className="flex items-center gap-1.5 pl-1"
+                role="group"
+                aria-label="Highlight color"
+              >
                 <span className="text-slate-500">Color:</span>
                 {HIGHLIGHT_COLORS.map((c) => {
                   const selected = highlightColor === c.id;
@@ -632,8 +779,12 @@ export default function PdfViewer({
                       aria-label={`${c.label} highlight`}
                       aria-pressed={selected}
                       onClick={() => setHighlightColor(c.id)}
-                      className={`h-5 w-5 rounded-full border-2 transition ${c.swatchClass} ${
-                        selected ? "scale-110 ring-2 ring-indigo-500 ring-offset-1" : "opacity-80 hover:opacity-100"
+                      className={`h-5 w-5 rounded-full border-2 transition ${
+                        c.swatchClass
+                      } ${
+                        selected
+                          ? "scale-110 ring-2 ring-indigo-500 ring-offset-1"
+                          : "opacity-80 hover:opacity-100"
                       }`}
                     />
                   );
@@ -689,15 +840,15 @@ export default function PdfViewer({
                 className="block rounded bg-white shadow-sm"
               />
 
-              {/* Native text selection layer */}
               <div
                 ref={textLayerRef}
                 className={`absolute left-0 top-0 z-10 overflow-hidden ${
-                  highlightMode ? "select-text" : "pointer-events-none select-none"
+                  highlightMode
+                    ? "select-text"
+                    : "pointer-events-none select-none"
                 }`}
               />
 
-              {/* Saved highlights for current page */}
               {currentPageHighlights.map((hl) => {
                 const styleObj = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
                 return (
@@ -714,7 +865,6 @@ export default function PdfViewer({
                 );
               })}
 
-              {/* Live drag-to-highlight rectangle preview */}
               {draftBox && draftBox.w > 0 && draftBox.h > 0 && (
                 <div
                   style={{
