@@ -1,4 +1,24 @@
-import { PDFDocument, StandardFonts, degrees } from 'pdf-lib';
+import { PDFDocument, StandardFonts, degrees, rgb } from 'pdf-lib';
+
+function isByteView(value) {
+  return ArrayBuffer.isView(value) && !(value instanceof DataView);
+}
+
+async function toUint8Array(input) {
+  if (input instanceof Uint8Array) {
+    return input;
+  }
+  if (isByteView(input)) {
+    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+  }
+  if (input instanceof ArrayBuffer) {
+    return new Uint8Array(input);
+  }
+  if (typeof input?.arrayBuffer === 'function') {
+    return new Uint8Array(await input.arrayBuffer());
+  }
+  return null;
+}
 
 /**
  * Merges multiple PDF File objects (or ArrayBuffer / Uint8Array inputs) in the browser.
@@ -13,15 +33,7 @@ export async function mergePDFs(files) {
   const mergedPdf = await PDFDocument.create();
 
   for (const file of files) {
-    const bytes =
-      file instanceof Uint8Array
-        ? file
-        : file instanceof ArrayBuffer
-          ? new Uint8Array(file)
-          : typeof file?.arrayBuffer === 'function'
-            ? new Uint8Array(await file.arrayBuffer())
-            : null;
-
+    const bytes = await toUint8Array(file);
     if (!bytes) {
       throw new Error('Unsupported file input provided to mergePDFs.');
     }
@@ -47,7 +59,12 @@ export async function mergePDFs(files) {
  * @returns {Promise<Uint8Array>} Modified PDF bytes
  */
 export async function rotatePage(pdfBytes, pageIndex, angleDelta = 90) {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const bytes = await toUint8Array(pdfBytes);
+  if (!bytes) {
+    throw new Error('Unsupported PDF bytes provided to rotatePage.');
+  }
+
+  const pdfDoc = await PDFDocument.load(bytes);
   const pages = pdfDoc.getPages();
 
   if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pages.length) {
@@ -64,7 +81,8 @@ export async function rotatePage(pdfBytes, pageIndex, angleDelta = 90) {
 }
 
 /**
- * Embeds an image signature (PNG or JPEG) onto a PDF page.
+ * Embeds an image signature (PNG or JPEG) and optional filled text/form fields onto a PDF page.
+ * Note: x and y are in PDF bottom-up user space (0,0 at bottom-left).
  * @param {ArrayBuffer|Uint8Array} pdfBytes
  * @param {ArrayBuffer|Uint8Array} signatureImageBytes
  * @param {number} [pageIndex=0]
@@ -73,6 +91,7 @@ export async function rotatePage(pdfBytes, pageIndex, angleDelta = 90) {
  * @param {number} [width=150]
  * @param {number} [height=60]
  * @param {'png'|'jpg'|'jpeg'} [imageType='png']
+ * @param {Array<{ label?: string, value?: string, x?: number, y?: number, fontSize?: number }>} [formFields=[]]
  * @returns {Promise<Uint8Array>} Modified PDF bytes
  */
 export async function signPDF(
@@ -83,27 +102,82 @@ export async function signPDF(
   y = 100,
   width = 150,
   height = 60,
-  imageType = 'png'
+  imageType = 'png',
+  formFields = []
 ) {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const bytes = await toUint8Array(pdfBytes);
+  const sigBytes = await toUint8Array(signatureImageBytes);
+
+  if (!bytes) {
+    throw new Error('Unsupported PDF bytes provided to signPDF.');
+  }
+  if (!sigBytes) {
+    throw new Error('Unsupported signature image bytes provided to signPDF.');
+  }
+
+  const pdfDoc = await PDFDocument.load(bytes);
   const pages = pdfDoc.getPages();
 
   if (!Number.isInteger(pageIndex) || pageIndex < 0 || pageIndex >= pages.length) {
     throw new RangeError(`Invalid page index ${pageIndex}. Document has ${pages.length} page(s).`);
   }
 
-  const normalizedType = String(imageType).toLowerCase();
+  const page = pages[pageIndex];
+  const { height: pageHeight } = page.getSize();
+
+  const normalizedType = String(imageType || 'png').toLowerCase();
   const signatureImage =
     normalizedType === 'jpg' || normalizedType === 'jpeg'
-      ? await pdfDoc.embedJpg(signatureImageBytes)
-      : await pdfDoc.embedPng(signatureImageBytes);
+      ? await pdfDoc.embedJpg(sigBytes)
+      : await pdfDoc.embedPng(sigBytes);
 
-  pages[pageIndex].drawImage(signatureImage, {
-    x,
-    y,
-    width,
-    height,
+  page.drawImage(signatureImage, {
+    x: Number(x) || 100,
+    y: Number(y) || 100,
+    width: Math.max(1, Number(width) || 150),
+    height: Math.max(1, Number(height) || 60),
   });
+
+  if (Array.isArray(formFields) && formFields.length > 0) {
+    const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+
+    try {
+      const form = pdfDoc.getForm();
+      for (const field of formFields) {
+        const text = field?.value == null ? '' : String(field.value).trim();
+        if (!field?.label || !text) continue;
+        try {
+          const textField = form.getTextField(field.label);
+          textField.setText(text);
+        } catch {
+          // Not a matching AcroForm text field; will draw at coordinates below
+        }
+      }
+      form.updateFieldAppearances(font);
+    } catch {
+      // PDF does not contain an AcroForm
+    }
+
+    for (const field of formFields) {
+      const text = field?.value == null ? '' : String(field.value).trim();
+      if (!text) continue;
+
+      const fontSize = Number(field.fontSize) || 11;
+      const fx = Number(field.x) || 100;
+      const fy =
+        field.y != null
+          ? Number(field.y)
+          : Math.max(12, pageHeight - 180 - fontSize);
+
+      page.drawText(text, {
+        x: fx,
+        y: fy,
+        size: fontSize,
+        font,
+        color: rgb(0.11, 0.11, 0.28),
+      });
+    }
+  }
 
   return await pdfDoc.save();
 }
@@ -119,7 +193,12 @@ export async function extractPages(pdfBytes, pageIndices) {
     throw new Error('At least one page index must be provided to extractPages.');
   }
 
-  const sourcePdf = await PDFDocument.load(pdfBytes);
+  const bytes = await toUint8Array(pdfBytes);
+  if (!bytes) {
+    throw new Error('Unsupported PDF bytes provided to extractPages.');
+  }
+
+  const sourcePdf = await PDFDocument.load(bytes);
   const totalPages = sourcePdf.getPageCount();
 
   for (const index of pageIndices) {
@@ -146,7 +225,12 @@ export async function extractPages(pdfBytes, pageIndices) {
  */
 export async function compressPDF(pdfBytes, options = {}) {
   const { stripMetadata = true, useObjectStreams = true } = options;
-  const pdfDoc = await PDFDocument.load(pdfBytes, { ignoreEncryption: true });
+  const bytes = await toUint8Array(pdfBytes);
+  if (!bytes) {
+    throw new Error('Unsupported PDF bytes provided to compressPDF.');
+  }
+
+  const pdfDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
 
   if (stripMetadata) {
     pdfDoc.setTitle('');
@@ -196,7 +280,12 @@ export async function loadEncryptedPDF(_pdfBytes, _password) {
  * @returns {Promise<Array<{ name: string, type: string, value: string|boolean|string[], options?: string[] }>>}
  */
 export async function getPdfFormFields(pdfBytes) {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const bytes = await toUint8Array(pdfBytes);
+  if (!bytes) {
+    throw new Error('Unsupported PDF bytes provided to getPdfFormFields.');
+  }
+
+  const pdfDoc = await PDFDocument.load(bytes);
   const form = pdfDoc.getForm();
   const fields = form.getFields();
 
@@ -243,7 +332,12 @@ export async function getPdfFormFields(pdfBytes) {
  * @returns {Promise<Uint8Array>}
  */
 export async function fillAndSaveForm(pdfBytes, fieldData = {}, flatten = false) {
-  const pdfDoc = await PDFDocument.load(pdfBytes);
+  const bytes = await toUint8Array(pdfBytes);
+  if (!bytes) {
+    throw new Error('Unsupported PDF bytes provided to fillAndSaveForm.');
+  }
+
+  const pdfDoc = await PDFDocument.load(bytes);
   const form = pdfDoc.getForm();
   const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
 
@@ -281,7 +375,6 @@ export async function fillAndSaveForm(pdfBytes, fieldData = {}, flatten = false)
     }
   }
 
-  // Ensure appearance streams are generated cleanly before saving or flattening
   form.updateFieldAppearances(helveticaFont);
 
   if (flatten) {

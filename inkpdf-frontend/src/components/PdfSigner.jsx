@@ -1,18 +1,135 @@
-import React, { useState, useRef } from 'react';
-import { Upload, PenTool, Eraser, Download, CheckCircle2, FileText } from 'lucide-react';
+import React, { useState, useRef, useEffect } from 'react';
+import {
+  Upload,
+  PenTool,
+  Type,
+  Image as ImageIcon,
+  Eraser,
+  Download,
+  CheckCircle2,
+  FileText,
+  Plus,
+  Trash2,
+  Lock,
+} from 'lucide-react';
 import { signPDF } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
 
-export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequireAuth }) {
+const TYPED_FONTS = [
+  { id: 'cursive-1', label: 'Classic Script', css: 'italic Georgia, "Times New Roman", serif' },
+  { id: 'cursive-2', label: 'Modern Brush', css: 'italic "Trebuchet MS", cursive, sans-serif' },
+  { id: 'clean-1', label: 'Formal Serif', css: '"Palatino Linotype", "Book Antiqua", serif' },
+];
+
+function renderTypedSignatureToPng(text, fontCss, inkColor = '#1e1b4b') {
+  const canvas = document.createElement('canvas');
+  canvas.width = 500;
+  canvas.height = 160;
+  const ctx = canvas.getContext('2d');
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  const cleanText = (text || '').trim();
+  if (!cleanText) return null;
+
+  ctx.fillStyle = inkColor;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = `600 44px ${fontCss}`;
+  ctx.fillText(cleanText, canvas.width / 2, canvas.height / 2 + 4, canvas.width - 40);
+
+  return canvas.toDataURL('image/png');
+}
+
+function loadImageToPng(dataUrl, inkColor = '#1e1b4b') {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      const canvas = document.createElement('canvas');
+      canvas.width = 500;
+      canvas.height = 160;
+      const ctx = canvas.getContext('2d');
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      const pad = 12;
+      const maxW = canvas.width - pad * 2;
+      const maxH = canvas.height - pad * 2;
+      const scale = Math.min(maxW / (img.width || 1), maxH / (img.height || 1));
+      const drawW = (img.width || 1) * scale;
+      const drawH = (img.height || 1) * scale;
+      const dx = (canvas.width - drawW) / 2;
+      const dy = (canvas.height - drawH) / 2;
+
+      ctx.drawImage(img, dx, dy, drawW, drawH);
+
+      // Optional subtle tint if needed; keep original colors intact by default
+      if (!inkColor) {
+        // no-op
+      }
+      resolve(canvas.toDataURL('image/png'));
+    };
+    img.onerror = () => reject(new Error('Could not load signature image.'));
+    img.src = dataUrl;
+  });
+}
+
+async function dataUrlToUint8Array(dataUrl) {
+  const res = await fetch(dataUrl);
+  const blob = await res.blob();
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+export default function PdfSigner({
+  onOperationComplete,
+  onQuotaExceeded,
+  onRequireAuth,
+  tier = 'pro', // 'free' | 'pro' — pass your user tier from parent state
+}) {
   const [pdfFile, setPdfFile] = useState(null);
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
+
+  // Signature creation mode: 'draw' | 'type' | 'upload'
+  const [sigMode, setSigMode] = useState('draw');
   const [isDrawing, setIsDrawing] = useState(false);
-  const [hasSignature, setHasSignature] = useState(false);
+  const [hasDrawnSignature, setHasDrawnSignature] = useState(false);
+
+  // Typed signature state
+  const [typedName, setTypedName] = useState('');
+  const [selectedFontId, setSelectedFontId] = useState(TYPED_FONTS[0].id);
+
+  // Uploaded signature image state
+  const [uploadedSigDataUrl, setUploadedSigDataUrl] = useState('');
+  const [uploadedSigName, setUploadedSigName] = useState('');
+
+  // Placement & Fill & Sign fields
+  const [pageIndex, setPageIndex] = useState(0);
+  const [sigX, setSigX] = useState(100);
+  const [sigY, setSigY] = useState(100);
+  const [sigWidth, setSigWidth] = useState(160);
+  const [sigHeight, setSigHeight] = useState(70);
+
+  // Fillable form / text fields (e.g., Full Name, ID/Reg No, Date, Initials)
+  const [formFields, setFormFields] = useState([
+    {
+      id: 'field-date',
+      label: 'Date',
+      value: new Date().toISOString().slice(0, 10),
+      x: 100,
+      y: 185,
+      fontSize: 11,
+    },
+  ]);
+  const [newFieldLabel, setNewFieldLabel] = useState('');
+  const [newFieldValue, setNewFieldValue] = useState('');
+
   const [signing, setSigning] = useState(false);
   const [success, setSuccess] = useState(false);
 
   const sigCanvasRef = useRef(null);
+
+  useEffect(() => {
+    setSuccess(false);
+  }, [sigMode, typedName, selectedFontId, uploadedSigDataUrl, formFields, pageIndex, sigX, sigY]);
 
   const handleFileUpload = async (e) => {
     const file = e.target.files?.[0];
@@ -22,7 +139,21 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
     setPdfFile(file);
     const buffer = await file.arrayBuffer();
     setPdfBytes(new Uint8Array(buffer));
+    setPageIndex(0);
     setSuccess(false);
+  };
+
+  const handleSignatureImageUpload = (e) => {
+    const file = e.target.files?.[0];
+    if (!file || !file.type.startsWith('image/')) return;
+    setUploadedSigName(file.name);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setUploadedSigDataUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
   };
 
   const getCanvasPoint = (e, canvas) => {
@@ -55,12 +186,12 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
     const { x, y } = getCanvasPoint(e, canvas);
 
     ctx.lineTo(x, y);
-    ctx.strokeStyle = '#1e1b4b'; // Dark indigo ink
+    ctx.strokeStyle = '#1e1b4b';
     ctx.lineWidth = 2.5;
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     ctx.stroke();
-    setHasSignature(true);
+    setHasDrawnSignature(true);
   };
 
   const stopDrawing = (e) => {
@@ -71,19 +202,75 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
     }
   };
 
-  const clearSignature = () => {
+  const clearDrawnSignature = () => {
     const canvas = sigCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    setHasSignature(false);
+    setHasDrawnSignature(false);
     setSuccess(false);
   };
 
+  const addFormField = () => {
+    const val = newFieldValue.trim();
+    if (!val) return;
+    const nextIdx = formFields.length;
+    setFormFields((prev) => [
+      ...prev,
+      {
+        id: `field-${Date.now()}-${nextIdx}`,
+        label: newFieldLabel.trim() || `Field ${nextIdx + 1}`,
+        value: val,
+        x: 100,
+        y: Math.max(40, 220 + nextIdx * 28),
+        fontSize: 11,
+      },
+    ]);
+    setNewFieldLabel('');
+    setNewFieldValue('');
+  };
+
+  const updateFormField = (id, patch) => {
+    setFormFields((prev) =>
+      prev.map((f) => (f.id === id ? { ...f, ...patch } : f))
+    );
+  };
+
+  const removeFormField = (id) => {
+    setFormFields((prev) => prev.filter((f) => f.id !== id));
+  };
+
+  const resolveSignaturePngDataUrl = async () => {
+    if (sigMode === 'draw') {
+      if (!hasDrawnSignature || !sigCanvasRef.current) return null;
+      return sigCanvasRef.current.toDataURL('image/png');
+    }
+
+    if (sigMode === 'type') {
+      const fontObj = TYPED_FONTS.find((f) => f.id === selectedFontId) || TYPED_FONTS[0];
+      return renderTypedSignatureToPng(typedName, fontObj.css, '#1e1b4b');
+    }
+
+    if (sigMode === 'upload') {
+      if (!uploadedSigDataUrl) return null;
+      return loadImageToPng(uploadedSigDataUrl);
+    }
+
+    return null;
+  };
+
   const handleApplySignature = async () => {
-    if (!pdfBytes || !sigCanvasRef.current || signing) return;
-    if (!hasSignature) {
-      alert('Please draw your signature in the box first.');
+    if (!pdfBytes || signing) return;
+
+    const sigDataUrl = await resolveSignaturePngDataUrl();
+    if (!sigDataUrl) {
+      alert(
+        sigMode === 'draw'
+          ? 'Please draw your signature in the box first.'
+          : sigMode === 'type'
+          ? 'Please type your name to generate a signature.'
+          : 'Please upload a signature image first.'
+      );
       return;
     }
 
@@ -93,16 +280,21 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
     try {
       await trackPdfOperation('sign');
 
-      const canvas = sigCanvasRef.current;
-      const dataUrl = canvas.toDataURL('image/png');
-      const res = await fetch(dataUrl);
-      const blob = await res.blob();
-      const sigBytes = new Uint8Array(await blob.arrayBuffer());
+      const sigBytes = await dataUrlToUint8Array(sigDataUrl);
+      const activeFields = formFields.filter((f) => String(f.value || '').trim());
 
-      // Stamp signature on page 0 at coordinates x=100, y=100
-      const signedPdfBytes = await signPDF(pdfBytes, sigBytes, 0, 100, 100, 160, 70);
+      // Pass optional formFields to signPDF; if signPDF only accepts 7 args, extra args are safely ignored
+      const signedPdfBytes = await signPDF(
+        pdfBytes,
+        sigBytes,
+        Number(pageIndex) || 0,
+        Number(sigX) || 100,
+        Number(sigY) || 100,
+        Number(sigWidth) || 160,
+        Number(sigHeight) || 70,
+        activeFields
+      );
 
-      // Trigger download
       const resultBlob = new Blob([signedPdfBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(resultBlob);
       const link = document.createElement('a');
@@ -129,13 +321,24 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
     }
   };
 
+  const activeTypedFont = TYPED_FONTS.find((f) => f.id === selectedFontId) || TYPED_FONTS[0];
+
   return (
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
+      {/* Header */}
       <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200 gap-4 flex-wrap">
         <div>
-          <h2 className="text-xl font-bold text-indigo-600">Electronic Signature Studio</h2>
-          <p className="text-sm text-slate-600">Draw and legally stamp your signature securely in the browser.</p>
+          <div className="flex items-center gap-2">
+            <h2 className="text-xl font-bold text-indigo-600">Fill &amp; Sign Studio</h2>
+            <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
+              Tier 2 E-Signature
+            </span>
+          </div>
+          <p className="text-sm text-slate-600">
+            Draw, type, or upload a signature and fill form fields securely in the browser.
+          </p>
         </div>
+
         <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
           <Upload className="w-4 h-4" />
           <span>Upload PDF</span>
@@ -147,55 +350,304 @@ export default function PdfSigner({ onOperationComplete, onQuotaExceeded, onRequ
         <div className="flex flex-col items-center justify-center w-full h-48 border-2 border-dashed border-slate-300 rounded-xl bg-slate-50 text-slate-400 p-6 text-center">
           <FileText className="w-10 h-10 mb-2 text-indigo-400" />
           <p className="text-sm font-medium text-slate-700">No PDF document loaded</p>
-          <p className="text-xs text-slate-500 mt-1">Upload a PDF above to attach your signature</p>
+          <p className="text-xs text-slate-500 mt-1">
+            Upload a PDF above to fill fields and attach your signature
+          </p>
         </div>
       ) : (
         <div className="w-full space-y-6">
-          <div className="flex items-center justify-between p-3 bg-white border border-slate-200 rounded-xl shadow-sm gap-2">
+          {/* File Status Bar */}
+          <div className="flex items-center justify-between p-3 bg-white border border-slate-200 rounded-xl shadow-sm gap-2 flex-wrap">
             <div className="flex items-center gap-2 text-sm font-medium text-slate-700 truncate">
               <FileText className="w-4 h-4 text-indigo-600 flex-shrink-0" />
               <span className="truncate">{fileName}</span>
             </div>
-            <span className="text-xs px-2.5 py-1 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-lg font-medium shrink-0">
-              Ready for Signature
-            </span>
+            <div className="flex items-center gap-2">
+              <label className="text-xs text-slate-600 flex items-center gap-1.5">
+                Page index:
+                <input
+                  type="number"
+                  min={0}
+                  value={pageIndex}
+                  onChange={(e) => setPageIndex(Math.max(0, Number(e.target.value) || 0))}
+                  className="w-16 px-2 py-1 border border-slate-300 rounded-md text-xs text-slate-800 bg-white"
+                />
+              </label>
+              <span className="text-xs px-2.5 py-1 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-lg font-medium shrink-0">
+                Ready for Fill &amp; Sign
+              </span>
+            </div>
           </div>
 
-          <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-semibold uppercase tracking-wider text-slate-500 flex items-center gap-1.5">
-                <PenTool className="w-4 h-4 text-indigo-600" /> Draw Your Signature Below
+          {/* Signature Mode Selector (Draw / Type / Upload) */}
+          <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-4">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+              <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200">
+                <button
+                  type="button"
+                  onClick={() => setSigMode('draw')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                    sigMode === 'draw'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <PenTool className="w-3.5 h-3.5" /> Draw
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSigMode('type')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                    sigMode === 'type'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Type className="w-3.5 h-3.5" /> Type
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSigMode('upload')}
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
+                    sigMode === 'upload'
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <ImageIcon className="w-3.5 h-3.5" /> Upload
+                </button>
+              </div>
+
+              {sigMode === 'draw' && (
+                <button
+                  type="button"
+                  onClick={clearDrawnSignature}
+                  className="flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg text-xs transition font-medium"
+                >
+                  <Eraser className="w-3.5 h-3.5" /> Clear
+                </button>
+              )}
+            </div>
+
+            {sigMode === 'draw' && (
+              <div className="flex justify-center border border-slate-300 rounded-xl bg-slate-50 overflow-hidden">
+                <canvas
+                  ref={sigCanvasRef}
+                  width={500}
+                  height={160}
+                  onPointerDown={startDrawing}
+                  onPointerMove={draw}
+                  onPointerUp={stopDrawing}
+                  onPointerCancel={stopDrawing}
+                  className="cursor-crosshair bg-white w-full max-w-[500px] h-[160px] touch-none"
+                />
+              </div>
+            )}
+
+            {sigMode === 'type' && (
+              <div className="space-y-3">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <input
+                    type="text"
+                    value={typedName}
+                    onChange={(e) => setTypedName(e.target.value)}
+                    placeholder="Type full name or initials..."
+                    className="px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-800 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                  <select
+                    value={selectedFontId}
+                    onChange={(e) => setSelectedFontId(e.target.value)}
+                    className="px-3 py-2 border border-slate-300 rounded-lg text-sm text-slate-800 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    {TYPED_FONTS.map((f) => (
+                      <option key={f.id} value={f.id}>
+                        Style: {f.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="flex items-center justify-center h-[120px] border border-slate-300 rounded-xl bg-slate-50 px-4">
+                  <span
+                    style={{ fontFamily: activeTypedFont.css }}
+                    className="text-4xl font-semibold text-indigo-950 select-none"
+                  >
+                    {typedName.trim() || 'Your Signature Preview'}
+                  </span>
+                </div>
+              </div>
+            )}
+
+            {sigMode === 'upload' && (
+              <div className="space-y-3">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <label className="inline-flex items-center gap-2 px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-semibold cursor-pointer border border-slate-300 transition">
+                    <ImageIcon className="w-4 h-4 text-indigo-600" />
+                    <span>Choose PNG / JPG Signature</span>
+                    <input
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp"
+                      onChange={handleSignatureImageUpload}
+                      className="hidden"
+                    />
+                  </label>
+                  {uploadedSigName && (
+                    <span className="text-xs text-slate-600 truncate">{uploadedSigName}</span>
+                  )}
+                </div>
+                <div className="flex items-center justify-center h-[120px] border border-slate-300 rounded-xl bg-slate-50 p-3">
+                  {uploadedSigDataUrl ? (
+                    <img
+                      src={uploadedSigDataUrl}
+                      alt="Uploaded signature preview"
+                      className="max-h-full max-w-full object-contain"
+                    />
+                  ) : (
+                    <span className="text-xs text-slate-400">
+                      Upload a transparent PNG or scanned signature image
+                    </span>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Placement Controls */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100 text-xs">
+              <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                X Position
+                <input
+                  type="number"
+                  value={sigX}
+                  onChange={(e) => setSigX(Number(e.target.value) || 0)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
+                />
               </label>
+              <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                Y Position
+                <input
+                  type="number"
+                  value={sigY}
+                  onChange={(e) => setSigY(Number(e.target.value) || 0)}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                Width
+                <input
+                  type="number"
+                  min={40}
+                  value={sigWidth}
+                  onChange={(e) => setSigWidth(Math.max(40, Number(e.target.value) || 160))}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                Height
+                <input
+                  type="number"
+                  min={24}
+                  value={sigHeight}
+                  onChange={(e) => setSigHeight(Math.max(24, Number(e.target.value) || 70))}
+                  className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
+                />
+              </label>
+            </div>
+          </div>
+
+          {/* Fillable Form / Text Fields Section */}
+          <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                Fill Form &amp; Text Fields
+              </h3>
+              {tier === 'free' && (
+                <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full font-medium">
+                  <Lock className="w-3 h-3" /> Pro unlocks multi-field &amp; audit trail
+                </span>
+              )}
+            </div>
+
+            <div className="space-y-2.5">
+              {formFields.map((field) => (
+                <div
+                  key={field.id}
+                  className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-lg bg-slate-50 border border-slate-200"
+                >
+                  <input
+                    type="text"
+                    value={field.label}
+                    onChange={(e) => updateFormField(field.id, { label: e.target.value })}
+                    placeholder="Label"
+                    className="sm:col-span-3 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                  />
+                  <input
+                    type="text"
+                    value={field.value}
+                    onChange={(e) => updateFormField(field.id, { value: e.target.value })}
+                    placeholder="Field value..."
+                    className="sm:col-span-5 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                  />
+                  <input
+                    type="number"
+                    value={field.x}
+                    onChange={(e) => updateFormField(field.id, { x: Number(e.target.value) || 0 })}
+                    title="X coordinate"
+                    className="sm:col-span-1 px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                  />
+                  <input
+                    type="number"
+                    value={field.y}
+                    onChange={(e) => updateFormField(field.id, { y: Number(e.target.value) || 0 })}
+                    title="Y coordinate"
+                    className="sm:col-span-2 px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => removeFormField(field.id)}
+                    aria-label="Remove field"
+                    className="sm:col-span-1 flex items-center justify-center p-1.5 text-slate-500 hover:text-rose-600 rounded-md transition"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-2 border-t border-slate-100">
+              <input
+                type="text"
+                value={newFieldLabel}
+                onChange={(e) => setNewFieldLabel(e.target.value)}
+                placeholder="Field name (e.g. Full Name, Reg No)"
+                className="sm:col-span-4 px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-800"
+              />
+              <input
+                type="text"
+                value={newFieldValue}
+                onChange={(e) => setNewFieldValue(e.target.value)}
+                placeholder="Value to stamp onto PDF..."
+                className="sm:col-span-6 px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-800"
+              />
               <button
                 type="button"
-                onClick={clearSignature}
-                className="flex items-center gap-1 px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-lg text-xs transition font-medium"
+                onClick={addFormField}
+                className="sm:col-span-2 flex items-center justify-center gap-1 px-3 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-semibold transition"
               >
-                <Eraser className="w-3.5 h-3.5" /> Clear
+                <Plus className="w-3.5 h-3.5" /> Add Field
               </button>
-            </div>
-            <div className="flex justify-center border border-slate-300 rounded-xl bg-slate-50 overflow-hidden">
-              <canvas
-                ref={sigCanvasRef}
-                width={500}
-                height={160}
-                onPointerDown={startDrawing}
-                onPointerMove={draw}
-                onPointerUp={stopDrawing}
-                onPointerCancel={stopDrawing}
-                className="cursor-crosshair bg-white w-full max-w-[500px] h-[160px] touch-none"
-              />
             </div>
           </div>
 
+          {/* Footer Action */}
           <div className="flex items-center justify-between pt-4 border-t border-slate-200 gap-4 flex-wrap">
             {success ? (
               <div className="flex items-center gap-2 text-emerald-600 text-sm font-medium">
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Signed PDF downloaded successfully!</span>
+                <span>Signed &amp; filled PDF downloaded successfully!</span>
               </div>
             ) : (
-              <span className="text-xs text-slate-500">Signature will be placed on the first page.</span>
+              <span className="text-xs text-slate-500">
+                Signature and {formFields.filter((f) => f.value.trim()).length} filled field(s) will be embedded on page {pageIndex + 1}.
+              </span>
             )}
 
             <button
