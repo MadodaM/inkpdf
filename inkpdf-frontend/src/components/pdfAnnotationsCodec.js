@@ -135,16 +135,12 @@ function inferColorFromPdfRgb(colorArr) {
   return "yellow";
 }
 
-/**
- * Reads Highlight and Text annotations from a pdfjs-dist PDFDocument
- * and converts them into normalized page coordinates for InkPDF.
- */
 function toViewportRectFromPdfRect(rect, viewport) {
   const [x1, y1, x2, y2] = rect;
 
   if (typeof viewport.convertToViewportRectangle === "function") {
     const res = viewport.convertToViewportRectangle(rect);
-    return Array.isArray(res) ? res : null;
+    return Array.isArray(res) && res.length >= 4 ? res : null;
   }
 
   if (typeof viewport.convertToViewportPoint === "function") {
@@ -164,6 +160,10 @@ function toViewportRectFromPdfRect(rect, viewport) {
   return [vx1, vy1, vx2, vy2];
 }
 
+/**
+ * Reads Highlight and Text annotations from a pdfjs-dist PDFDocument
+ * and converts them into normalized page coordinates for InkPDF.
+ */
 export async function importAnnotationsFromPdfJs(pdfDoc) {
   const highlightsByPage = {};
   const notesByPage = {};
