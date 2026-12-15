@@ -191,6 +191,28 @@ function inferColorFromPdfRgb(colorArr) {
   return "yellow";
 }
 
+function extractAnnotationText(annot) {
+  if (!annot) return "";
+
+  if (typeof annot.contents === "string" && annot.contents.trim()) {
+    return annot.contents.trim();
+  }
+
+  if (Array.isArray(annot.textContent) && annot.textContent.length > 0) {
+    const joined = annot.textContent
+      .map((item) => (typeof item === "string" ? item : item?.str || ""))
+      .join("\n")
+      .trim();
+    if (joined) return joined;
+  }
+
+  if (typeof annot.textContent === "string" && annot.textContent.trim()) {
+    return annot.textContent.trim();
+  }
+
+  return "";
+}
+
 function toViewportRectFromPdfRect(rect, viewport) {
   const [x1, y1, x2, y2] = rect;
 
@@ -267,7 +289,13 @@ export async function importAnnotationsFromPdfJs(pdfDoc) {
         h: Math.max(0.005, Math.min(1, (bottom - top) / viewport.height)),
       };
 
-      if (annot.subtype === "Highlight") {
+      const annotText = extractAnnotationText(annot);
+      const isHighlight =
+        annot.subtype === "Highlight" || annot.annotationType === 9;
+      const isTextNote =
+        annot.subtype === "Text" || annot.annotationType === 1;
+
+      if (isHighlight) {
         const hlId = `imp-hl-${pageNum}-${pageHighlights.length}-${Math.random()
           .toString(36)
           .slice(2, 7)}`;
@@ -278,24 +306,24 @@ export async function importAnnotationsFromPdfJs(pdfDoc) {
           ...normBox,
         });
 
-        if (annot.contents && String(annot.contents).trim()) {
+        if (annotText) {
           pageNotes.push({
             id: `imp-note-${hlId}`,
             targetType: "highlight",
             highlightId: hlId,
-            text: String(annot.contents).trim(),
+            text: annotText,
             updatedAt: annot.title || "Imported",
           });
         }
-      } else if (annot.subtype === "Text") {
-        if (annot.contents && String(annot.contents).trim()) {
+      } else if (isTextNote) {
+        if (annotText) {
           pageNotes.push({
             id: `imp-page-note-${pageNum}-${pageNotes.length}-${Math.random()
               .toString(36)
               .slice(2, 7)}`,
             targetType: "page",
             highlightId: null,
-            text: String(annot.contents).trim(),
+            text: annotText,
             updatedAt: annot.title || "Imported",
           });
         }
