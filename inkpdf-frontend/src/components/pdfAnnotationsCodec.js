@@ -12,18 +12,55 @@ function rgbArrayFromColor(colorId) {
 
 /**
  * Converts a normalized top-left box { x, y, w, h } (0..1) on a pdf-lib PDFPage
- * into PDF bottom-left user-space [x1, y1, x2, y2] and counter-clockwise QuadPoints.
+ * (accounting for page rotation of 0, 90, 180, or 270 degrees) into PDF
+ * bottom-left user-space [x1, y1, x2, y2] and counter-clockwise QuadPoints.
  */
-function toPdfRectAndQuads(box, pageWidth, pageHeight) {
-  const x1 = Math.max(0, Math.min(pageWidth, box.x * pageWidth));
-  const x2 = Math.max(x1 + 1, Math.min(pageWidth, (box.x + box.w) * pageWidth));
+function toPdfRectAndQuads(box, pageWidth, pageHeight, pageRotationDeg = 0) {
+  const rot = ((pageRotationDeg % 360) + 360) % 360;
+  const nx = Math.max(0, Math.min(1, box.x ?? 0));
+  const ny = Math.max(0, Math.min(1, box.y ?? 0));
+  const nw = Math.max(0.005, Math.min(1 - nx, box.w ?? 0));
+  const nh = Math.max(0.005, Math.min(1 - ny, box.h ?? 0));
 
-  // Top-left normalized y -> bottom-left PDF y
-  const yTop = Math.max(0, Math.min(pageHeight, box.y * pageHeight));
-  const yBottom = Math.max(0, Math.min(pageHeight, (box.y + box.h) * pageHeight));
+  let rawX1;
+  let rawX2;
+  let yTop;
+  let yBottom;
 
-  const pdfY1 = pageHeight - yBottom;
-  const pdfY2 = pageHeight - yTop;
+  if (rot === 90) {
+    rawX1 = ny * pageWidth;
+    rawX2 = (ny + nh) * pageWidth;
+    yTop = nx * pageHeight;
+    yBottom = (nx + nw) * pageHeight;
+  } else if (rot === 180) {
+    rawX1 = (1 - nx - nw) * pageWidth;
+    rawX2 = (1 - nx) * pageWidth;
+    yTop = (1 - ny - nh) * pageHeight;
+    yBottom = (1 - ny) * pageHeight;
+  } else if (rot === 270) {
+    rawX1 = (1 - ny - nh) * pageWidth;
+    rawX2 = (1 - ny) * pageWidth;
+    yTop = (1 - nx - nw) * pageHeight;
+    yBottom = (1 - nx) * pageHeight;
+  } else {
+    rawX1 = nx * pageWidth;
+    rawX2 = (nx + nw) * pageWidth;
+    yTop = ny * pageHeight;
+    yBottom = (ny + nh) * pageHeight;
+  }
+
+  const x1 = Math.max(0, Math.min(pageWidth, Math.min(rawX1, rawX2)));
+  const x2 = Math.max(x1 + 1, Math.min(pageWidth, Math.max(rawX1, rawX2)));
+
+  const clampedTop = Math.max(0, Math.min(pageHeight, Math.min(yTop, yBottom)));
+  const clampedBottom = Math.max(
+    clampedTop + 1,
+    Math.min(pageHeight, Math.max(yTop, yBottom))
+  );
+
+  // Convert top-down y to bottom-up PDF user space y
+  const pdfY1 = pageHeight - clampedBottom;
+  const pdfY2 = pageHeight - clampedTop;
 
   // PDF spec 12.5.6.10: QuadPoints order is BL, BR, TR, TL
   const quadPoints = [
@@ -66,6 +103,8 @@ export function embedStandardsAnnotations(
     const pageNum = pageIndex + 1;
     const pdfPage = pages[pageIndex];
     const { width, height } = pdfPage.getSize();
+    const pageRot = pdfPage.getRotation()?.angle || 0;
+    const normRot = ((pageRot % 360) + 360) % 360;
     const pageHighlights = highlightsByPage[pageNum] || [];
     const pageNotes = notesByPage[pageNum] || [];
 
@@ -81,7 +120,7 @@ export function embedStandardsAnnotations(
     }
 
     for (const hl of pageHighlights) {
-      const { rect, quadPoints } = toPdfRectAndQuads(hl, width, height);
+      const { rect, quadPoints } = toPdfRectAndQuads(hl, width, height, normRot);
       const [r, g, b] = rgbArrayFromColor(hl.color);
       const linkedNote = noteByHighlightId.get(hl.id);
 
@@ -101,18 +140,35 @@ export function embedStandardsAnnotations(
       appendAnnotationToPage(pdfDoc, pdfPage, highlightAnnot);
     }
 
+    const isSwappedAxis = normRot === 90 || normRot === 270;
+    const viewW = Math.max(1, isSwappedAxis ? height : width);
+    const viewH = Math.max(1, isSwappedAxis ? width : height);
+
+    const iconPx = 20;
+    const marginPx = 18;
+    const stepPx = 28;
+
+    const nw = Math.min(0.25, iconPx / viewW);
+    const nh = Math.min(0.25, iconPx / viewH);
+    const mx = Math.min(0.25, marginPx / viewW);
+    const my = Math.min(0.25, marginPx / viewH);
+    const stepY = stepPx / viewH;
+
     pageLevelNotes.forEach((note, idx) => {
-      const iconSize = 20;
-      const margin = 18;
-      const x1 = Math.max(margin, width - margin - iconSize);
-      const y2 = Math.max(margin + iconSize, height - margin - idx * 28);
-      const x2 = x1 + iconSize;
-      const y1 = y2 - iconSize;
+      const nx = Math.max(0, 1 - mx - nw);
+      const ny = Math.min(Math.max(0, 1 - my - nh), my + idx * stepY);
+
+      const { rect } = toPdfRectAndQuads(
+        { x: nx, y: ny, w: nw, h: nh },
+        width,
+        height,
+        normRot
+      );
 
       const textAnnot = pdfDoc.context.obj({
         Type: PDFName.of("Annot"),
         Subtype: PDFName.of("Text"),
-        Rect: [x1, y1, x2, y2].map((n) => PDFNumber.of(Number(n.toFixed(2)))),
+        Rect: rect.map((n) => PDFNumber.of(Number(n.toFixed(2)))),
         Contents: PDFString.of(note.text || ""),
         T: PDFString.of(author),
         Name: PDFName.of("Comment"),
@@ -146,13 +202,25 @@ function toViewportRectFromPdfRect(rect, viewport) {
   if (typeof viewport.convertToViewportPoint === "function") {
     const p1 = viewport.convertToViewportPoint(x1, y1);
     const p2 = viewport.convertToViewportPoint(x2, y2);
-    if (Array.isArray(p1) && Array.isArray(p2) && p1.length >= 2 && p2.length >= 2) {
+    if (
+      Array.isArray(p1) &&
+      Array.isArray(p2) &&
+      p1.length >= 2 &&
+      p2.length >= 2
+    ) {
       return [p1[0], p1[1], p2[0], p2[1]];
     }
   }
 
   // Fallback using viewport.transform [a, b, c, d, e, f]
-  const [a, b, c, d, e, f] = viewport.transform || [1, 0, 0, -1, 0, viewport.height];
+  const [a, b, c, d, e, f] = viewport.transform || [
+    1,
+    0,
+    0,
+    -1,
+    0,
+    viewport.height,
+  ];
   const vx1 = a * x1 + c * y1 + e;
   const vy1 = b * x1 + d * y1 + f;
   const vx2 = a * x2 + c * y2 + e;
