@@ -1,9 +1,14 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { Upload, Minimize2, FileText, Download, CheckCircle2, Sliders } from 'lucide-react';
 import { compressPDF } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
 
-export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, onRequireAuth }) {
+export default function PdfCompressor({
+  initialFile = null,
+  onOperationComplete,
+  onQuotaExceeded,
+  onRequireAuth,
+}) {
   const [pdfFile, setPdfFile] = useState(null);
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
@@ -13,8 +18,7 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, on
   const [compressing, setCompressing] = useState(false);
   const [success, setSuccess] = useState(false);
 
-  const handleFileUpload = async (e) => {
-    const file = e.target.files[0];
+  const loadPdfFile = useCallback(async (file) => {
     if (!file || file.type !== 'application/pdf') return;
 
     setFileName(file.name);
@@ -23,12 +27,27 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, on
     setCompressedSize(null);
     setSuccess(false);
 
-    const buffer = await file.arrayBuffer();
-    setPdfBytes(new Uint8Array(buffer));
+    try {
+      const buffer = await file.arrayBuffer();
+      setPdfBytes(new Uint8Array(buffer));
+    } catch (err) {
+      console.error('Error reading PDF for compression:', err);
+      alert('Failed to read PDF file.');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!initialFile) return;
+    loadPdfFile(initialFile);
+  }, [initialFile, loadPdfFile]);
+
+  const handleFileUpload = async (e) => {
+    const file = e.target.files?.[0];
+    await loadPdfFile(file);
   };
 
   const handleCompressAction = async () => {
-    if (!pdfBytes) return;
+    if (!pdfBytes || compressing) return;
 
     setCompressing(true);
     setSuccess(false);
@@ -36,7 +55,10 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, on
     try {
       await trackPdfOperation('compress');
 
-      const optimizedBytes = await compressPDF(pdfBytes, { stripMetadata });
+      const optimizedBytes = await compressPDF(pdfBytes, {
+        stripMetadata,
+        useObjectStreams: true,
+      });
       setCompressedSize(optimizedBytes.length);
 
       const blob = new Blob([optimizedBytes], { type: 'application/pdf' });
@@ -46,7 +68,7 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, on
       link.download = `Compressed-${fileName}`;
       document.body.appendChild(link);
       link.click();
-      document.body.removeChild(link);
+      link.remove();
       URL.revokeObjectURL(url);
 
       setSuccess(true);
@@ -66,23 +88,26 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, on
   };
 
   const formatBytes = (bytes) => {
-    if (bytes === 0) return '0 Bytes';
+    if (!bytes) return '0 Bytes';
     const k = 1024;
     const sizes = ['Bytes', 'KB', 'MB', 'GB'];
     const i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
+    return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
   };
 
-  const savingsPercent = compressedSize && fileSize > 0
-    ? Math.max(0, Math.round((1 - compressedSize / fileSize) * 100))
-    : 0;
+  const savingsPercent =
+    compressedSize !== null && fileSize > 0
+      ? Math.max(0, Math.round((1 - compressedSize / fileSize) * 100))
+      : 0;
 
   return (
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
-      <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200">
+      <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200 gap-4 flex-wrap">
         <div>
-          <h2 className="text-xl font-bold text-indigo-600">PDF Compressor & Optimizer</h2>
-          <p className="text-sm text-slate-600">Shrink PDF size securely in your browser using object stream optimization.</p>
+          <h2 className="text-xl font-bold text-indigo-600">PDF Compressor &amp; Optimizer</h2>
+          <p className="text-sm text-slate-600">
+            Optimize PDF structure in your browser using object streams and metadata cleanup.
+          </p>
         </div>
         <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
           <Upload className="w-4 h-4" />
@@ -99,12 +124,12 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, on
         </div>
       ) : (
         <div className="w-full space-y-6">
-          <div className="flex items-center justify-between p-3 bg-white border border-slate-200 rounded-xl shadow-sm">
+          <div className="flex items-center justify-between p-3 bg-white border border-slate-200 rounded-xl shadow-sm gap-2">
             <div className="flex items-center gap-2 text-sm font-medium text-slate-700 truncate">
               <FileText className="w-4 h-4 text-indigo-600 flex-shrink-0" />
               <span className="truncate">{fileName}</span>
             </div>
-            <span className="text-xs px-2.5 py-1 bg-indigo-50 text-indigo-600 border border-indigo-200 rounded-lg font-medium">
+            <span className="text-xs px-2.5 py-1 bg-indigo-50 text-indigo-600 border border-indigo-200 rounded-lg font-medium shrink-0">
               Original Size: {formatBytes(fileSize)}
             </span>
           </div>
@@ -117,19 +142,24 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, on
               <input
                 type="checkbox"
                 checked={stripMetadata}
-                onChange={(e) => setStripMetadata(e.target.checked)}
+                onChange={(e) => {
+                  setStripMetadata(e.target.checked);
+                  setSuccess(false);
+                }}
                 className="w-4 h-4 text-indigo-600 border-slate-300 rounded focus:ring-indigo-500"
               />
               <span className="text-sm text-slate-700">
-                Strip unnecessary metadata (author, keywords, creator info) to maximize reduction
+                Strip metadata (title, author, subject, keywords, producer, creator)
               </span>
             </label>
           </div>
 
-          {compressedSize && (
-            <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between text-emerald-900">
+          {compressedSize !== null && (
+            <div className="p-4 bg-emerald-50 border border-emerald-200 rounded-xl flex items-center justify-between text-emerald-900 gap-3">
               <div>
-                <p className="text-xs uppercase font-semibold text-emerald-700">Optimization Complete</p>
+                <p className="text-xs uppercase font-semibold text-emerald-700">
+                  Optimization Complete
+                </p>
                 <p className="text-sm mt-0.5">
                   New Size: <strong>{formatBytes(compressedSize)}</strong> ({savingsPercent}% smaller)
                 </p>
@@ -138,14 +168,19 @@ export default function PdfCompressor({ onOperationComplete, onQuotaExceeded, on
             </div>
           )}
 
-          <div className="flex items-center justify-between pt-4 border-t border-slate-200">
+          <div className="flex items-center justify-between pt-4 border-t border-slate-200 gap-4 flex-wrap">
             {success ? (
-              <span className="text-xs text-emerald-600 font-medium">Compressed PDF downloaded successfully!</span>
+              <span className="text-xs text-emerald-600 font-medium">
+                Compressed PDF downloaded successfully!
+              </span>
             ) : (
-              <span className="text-xs text-slate-500">100% client-side compression. No data leaves your device.</span>
+              <span className="text-xs text-slate-500">
+                100% client-side processing in your browser.
+              </span>
             )}
 
             <button
+              type="button"
               disabled={compressing}
               onClick={handleCompressAction}
               className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-semibold rounded-lg transition shadow-md shadow-indigo-600/20"

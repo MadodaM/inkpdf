@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import {
   Upload,
   PenTool,
@@ -40,7 +40,7 @@ function renderTypedSignatureToPng(text, fontCss, inkColor = '#1e1b4b') {
   return canvas.toDataURL('image/png');
 }
 
-function loadImageToPng(dataUrl, inkColor = '#1e1b4b') {
+function loadImageToPng(dataUrl) {
   return new Promise((resolve, reject) => {
     const img = new Image();
     img.onload = () => {
@@ -60,11 +60,6 @@ function loadImageToPng(dataUrl, inkColor = '#1e1b4b') {
       const dy = (canvas.height - drawH) / 2;
 
       ctx.drawImage(img, dx, dy, drawW, drawH);
-
-      // Optional subtle tint if needed; keep original colors intact by default
-      if (!inkColor) {
-        // no-op
-      }
       resolve(canvas.toDataURL('image/png'));
     };
     img.onerror = () => reject(new Error('Could not load signature image.'));
@@ -79,10 +74,12 @@ async function dataUrlToUint8Array(dataUrl) {
 }
 
 export default function PdfSigner({
+  initialFile = null,
   onOperationComplete,
   onQuotaExceeded,
   onRequireAuth,
-  tier = 'pro', // 'free' | 'pro' — pass your user tier from parent state
+  isPro = false,
+  tier = isPro ? 'pro' : 'free',
 }) {
   const [pdfFile, setPdfFile] = useState(null);
   const [pdfBytes, setPdfBytes] = useState(null);
@@ -131,16 +128,30 @@ export default function PdfSigner({
     setSuccess(false);
   }, [sigMode, typedName, selectedFontId, uploadedSigDataUrl, formFields, pageIndex, sigX, sigY]);
 
-  const handleFileUpload = async (e) => {
-    const file = e.target.files?.[0];
+  const loadPdfFile = useCallback(async (file) => {
     if (!file || file.type !== 'application/pdf') return;
 
-    setFileName(file.name);
-    setPdfFile(file);
-    const buffer = await file.arrayBuffer();
-    setPdfBytes(new Uint8Array(buffer));
-    setPageIndex(0);
-    setSuccess(false);
+    try {
+      setFileName(file.name);
+      setPdfFile(file);
+      const buffer = await file.arrayBuffer();
+      setPdfBytes(new Uint8Array(buffer));
+      setPageIndex(0);
+      setSuccess(false);
+    } catch (err) {
+      console.error('Error loading PDF for signing:', err);
+      alert('Failed to load PDF document.');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!initialFile) return;
+    loadPdfFile(initialFile);
+  }, [initialFile, loadPdfFile]);
+
+  const handleFileUpload = async (e) => {
+    const file = e.target.files?.[0];
+    await loadPdfFile(file);
   };
 
   const handleSignatureImageUpload = (e) => {
@@ -283,7 +294,6 @@ export default function PdfSigner({
       const sigBytes = await dataUrlToUint8Array(sigDataUrl);
       const activeFields = formFields.filter((f) => String(f.value || '').trim());
 
-      // Pass optional formFields to signPDF; if signPDF only accepts 7 args, extra args are safely ignored
       const signedPdfBytes = await signPDF(
         pdfBytes,
         sigBytes,
@@ -292,6 +302,7 @@ export default function PdfSigner({
         Number(sigY) || 100,
         Number(sigWidth) || 160,
         Number(sigHeight) || 70,
+        'png',
         activeFields
       );
 

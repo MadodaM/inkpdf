@@ -38,6 +38,20 @@ const TAB_TO_PATH = {
   refunds: '/refunds',
 };
 
+const QUERY_TOOL_TO_TAB = {
+  viewer: 'viewer',
+  reader: 'viewer',
+  signer: 'signer',
+  sign: 'signer',
+  merger: 'merger',
+  merge: 'merger',
+  splitter: 'splitter',
+  split: 'splitter',
+  organize: 'splitter',
+  compressor: 'compressor',
+  compress: 'compressor',
+};
+
 const TOOL_CARDS = [
   {
     id: 'viewer',
@@ -113,6 +127,9 @@ export default function App() {
   const [activeTab, setActiveTab] = useState(() => PATH_TO_TAB[window.location.pathname] || 'viewer');
   const [isPro, setIsPro] = useState(false);
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
+  const [sharedPdfFile, setSharedPdfFile] = useState(null);
+  const [loadingRemotePdf, setLoadingRemotePdf] = useState(false);
+  const [remotePdfError, setRemotePdfError] = useState('');
   const pendingTabRef = useRef('viewer');
 
   const [quota, setQuota] = useState({
@@ -121,6 +138,11 @@ export default function App() {
     dailyLimit: 3,
     remaining: 3,
   });
+
+  const scrollToWorkspace = useCallback(() => {
+    const el = document.getElementById('pdf-workspace');
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
 
   const navigateTab = useCallback((nextTab) => {
     setActiveTab(nextTab);
@@ -145,6 +167,79 @@ export default function App() {
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
+
+  // Handle extension / deep-link query params (?pdfUrl=...&tool=...)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const pdfUrl = params.get('pdfUrl');
+    const rawTool = (params.get('tool') || '').toLowerCase();
+    const mappedTab = QUERY_TOOL_TO_TAB[rawTool];
+
+    if (mappedTab) {
+      setActiveTab(mappedTab);
+    }
+
+    if (!pdfUrl) {
+      if (mappedTab) {
+        setTimeout(scrollToWorkspace, 80);
+      }
+      return;
+    }
+
+    let cancelled = false;
+
+    async function loadPdfFromQueryUrl(targetUrl) {
+      setRemotePdfError('');
+      try {
+        const parsed = new URL(targetUrl);
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+          throw new Error('Only HTTP and HTTPS PDF URLs are supported.');
+        }
+
+        setLoadingRemotePdf(true);
+
+        let res;
+        try {
+          res = await fetch(parsed.toString());
+        } catch {
+          res = await fetch(
+            `${API_BASE_URL}/api/proxy-pdf?url=${encodeURIComponent(parsed.toString())}`
+          );
+        }
+
+        if (!res.ok) {
+          throw new Error(`Could not fetch PDF (${res.status})`);
+        }
+
+        const blob = await res.blob();
+        const rawName = decodeURIComponent(parsed.pathname.split('/').pop() || '').trim();
+        const baseName = rawName || 'document.pdf';
+        const safeName = baseName.toLowerCase().endsWith('.pdf') ? baseName : `${baseName}.pdf`;
+        const file = new File([blob], safeName, { type: 'application/pdf' });
+
+        if (!cancelled) {
+          setSharedPdfFile(file);
+          window.history.replaceState({}, '', window.location.pathname);
+          setTimeout(scrollToWorkspace, 100);
+        }
+      } catch (err) {
+        console.error('Failed to load pdfUrl query parameter:', err);
+        if (!cancelled) {
+          setRemotePdfError(err?.message || 'Unable to load PDF from link.');
+        }
+      } finally {
+        if (!cancelled) {
+          setLoadingRemotePdf(false);
+        }
+      }
+    }
+
+    loadPdfFromQueryUrl(pdfUrl);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [scrollToWorkspace]);
 
   const refreshQuota = useCallback(async () => {
     const token = localStorage.getItem('inkpdf_token');
@@ -216,11 +311,6 @@ export default function App() {
     refreshQuota();
     setShowUpgradeModal(true);
   }, [refreshQuota]);
-
-  const scrollToWorkspace = () => {
-    const el = document.getElementById('pdf-workspace');
-    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
 
   const isLegalTab = activeTab === 'terms' || activeTab === 'privacy' || activeTab === 'refunds';
 
@@ -376,6 +466,32 @@ export default function App() {
               </div>
             </header>
 
+            {/* Remote PDF Status Banner (when launched with ?pdfUrl=...) */}
+            {(loadingRemotePdf || remotePdfError) && (
+              <div
+                className={`p-3.5 rounded-xl border text-xs font-medium flex items-center justify-between gap-3 ${
+                  remotePdfError
+                    ? 'bg-rose-50 border-rose-200 text-rose-700'
+                    : 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                }`}
+              >
+                <span>
+                  {loadingRemotePdf
+                    ? 'Loading PDF link from browser extension...'
+                    : `Could not open linked PDF: ${remotePdfError}`}
+                </span>
+                {remotePdfError && (
+                  <button
+                    type="button"
+                    onClick={() => setRemotePdfError('')}
+                    className="underline font-semibold"
+                  >
+                    Dismiss
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* Attractive Home Showcase on Primary View */}
             {activeTab === 'viewer' && (
               <section className="space-y-6">
@@ -477,17 +593,19 @@ export default function App() {
               )}
               {activeTab === 'viewer' && (
                 <PdfViewer
-				  user={user}
-				  isPro={isPro}
-				  onRequireAuth={() => handleRequireAuth('viewer')}
-				  onOperationComplete={refreshQuota}
-				  onQuotaExceeded={handleQuotaExceeded}
-				/>
+                  user={user}
+                  isPro={isPro}
+                  initialFile={sharedPdfFile}
+                  onRequireAuth={() => handleRequireAuth('viewer')}
+                  onOperationComplete={refreshQuota}
+                  onQuotaExceeded={handleQuotaExceeded}
+                />
               )}
               {activeTab === 'merger' && (
                 <ProGate featureName="PDF Merging" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
                   <PdfMerger
                     user={user}
+                    initialFile={sharedPdfFile}
                     onRequireAuth={() => handleRequireAuth('merger')}
                     onOperationComplete={refreshQuota}
                     onQuotaExceeded={handleQuotaExceeded}
@@ -497,6 +615,8 @@ export default function App() {
               {activeTab === 'signer' && (
                 <PdfSigner
                   user={user}
+                  isPro={isPro}
+                  initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('signer')}
                   onOperationComplete={refreshQuota}
                   onQuotaExceeded={handleQuotaExceeded}
@@ -506,6 +626,7 @@ export default function App() {
                 <ProGate featureName="PDF Splitter & Extractor" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
                   <PdfSplitter
                     user={user}
+                    initialFile={sharedPdfFile}
                     onRequireAuth={() => handleRequireAuth('splitter')}
                     onOperationComplete={refreshQuota}
                     onQuotaExceeded={handleQuotaExceeded}
@@ -516,6 +637,7 @@ export default function App() {
                 <ProGate featureName="PDF Compression & Optimization" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
                   <PdfCompressor
                     user={user}
+                    initialFile={sharedPdfFile}
                     onRequireAuth={() => handleRequireAuth('compressor')}
                     onOperationComplete={refreshQuota}
                     onQuotaExceeded={handleQuotaExceeded}
