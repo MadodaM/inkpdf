@@ -5,6 +5,7 @@ import {
   PenTool,
   Scissors,
   Minimize2,
+  RefreshCw,
   ShieldCheck,
   Sparkles,
   ArrowRight,
@@ -15,6 +16,7 @@ import PdfMerger from './components/PdfMerger';
 import PdfSigner from './components/PdfSigner';
 import PdfSplitter from './components/PdfSplitter';
 import PdfCompressor from './components/PdfCompressor';
+import PdfConverter from './components/PdfConverter';
 import PrivacyModal from './components/PrivacyModal';
 import UpgradeModal from './components/UpgradeModal';
 import AccountSettings from './components/AccountSettings';
@@ -30,12 +32,20 @@ const PATH_TO_TAB = {
   '/terms': 'terms',
   '/privacy': 'privacy',
   '/refunds': 'refunds',
+  '/convert': 'converter',
+  '/converter': 'converter',
+  '/jpg-to-pdf': 'converter',
+  '/pdf-to-jpg': 'converter',
+  '/word-to-pdf': 'converter',
+  '/pdf-to-word': 'converter',
+  '/webpage-to-pdf': 'converter',
 };
 
 const TAB_TO_PATH = {
   terms: '/terms',
   privacy: '/privacy',
   refunds: '/refunds',
+  converter: '/convert',
 };
 
 const QUERY_TOOL_TO_TAB = {
@@ -50,7 +60,39 @@ const QUERY_TOOL_TO_TAB = {
   organize: 'splitter',
   compressor: 'compressor',
   compress: 'compressor',
+  convert: 'converter',
+  converter: 'converter',
+  'img-to-pdf': 'converter',
+  'pdf-to-img': 'converter',
+  'office-to-pdf': 'converter',
+  'url-to-pdf': 'converter',
+  'pdf-to-office': 'converter',
 };
+
+const CONVERSION_MODES = new Set([
+  'img-to-pdf',
+  'pdf-to-img',
+  'office-to-pdf',
+  'url-to-pdf',
+  'pdf-to-office',
+]);
+
+function resolveConverterMode(rawTool, rawMode, pathname = '') {
+  const normalizedMode = (rawMode || '').toLowerCase();
+  if (CONVERSION_MODES.has(normalizedMode)) return normalizedMode;
+
+  const normalizedTool = (rawTool || '').toLowerCase();
+  if (CONVERSION_MODES.has(normalizedTool)) return normalizedTool;
+
+  const path = (pathname || '').toLowerCase();
+  if (path === '/jpg-to-pdf') return 'img-to-pdf';
+  if (path === '/pdf-to-jpg') return 'pdf-to-img';
+  if (path === '/word-to-pdf') return 'office-to-pdf';
+  if (path === '/pdf-to-word') return 'pdf-to-office';
+  if (path === '/webpage-to-pdf') return 'url-to-pdf';
+
+  return 'img-to-pdf';
+}
 
 const TOOL_CARDS = [
   {
@@ -98,6 +140,15 @@ const TOOL_CARDS = [
     Icon: Minimize2,
     pro: true,
   },
+  {
+    id: 'converter',
+    title: 'Format Convert',
+    badge: 'Free & Pro',
+    badgeStyle: 'bg-sky-50 text-sky-700 border-sky-200',
+    description: 'Convert between PDF, JPG/PNG images, Word/Excel, web pages, and Office files.',
+    Icon: RefreshCw,
+    pro: false,
+  },
 ];
 
 function SideAdSlot({ position }) {
@@ -125,6 +176,9 @@ function SideAdSlot({ position }) {
 export default function App() {
   const [user, setUser] = useState(null);
   const [activeTab, setActiveTab] = useState(() => PATH_TO_TAB[window.location.pathname] || 'viewer');
+  const [converterMode, setConverterMode] = useState(() =>
+    resolveConverterMode('', '', window.location.pathname)
+  );
   const [isPro, setIsPro] = useState(false);
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
   const [sharedPdfFile, setSharedPdfFile] = useState(null);
@@ -144,8 +198,11 @@ export default function App() {
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, []);
 
-  const navigateTab = useCallback((nextTab) => {
+  const navigateTab = useCallback((nextTab, nextMode = null) => {
     setActiveTab(nextTab);
+    if (nextMode && CONVERSION_MODES.has(nextMode)) {
+      setConverterMode(nextMode);
+    }
     const targetPath = TAB_TO_PATH[nextTab] || '/';
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, '', targetPath);
@@ -162,21 +219,27 @@ export default function App() {
 
   useEffect(() => {
     const handlePopState = () => {
-      setActiveTab(PATH_TO_TAB[window.location.pathname] || 'viewer');
+      const path = window.location.pathname;
+      setActiveTab(PATH_TO_TAB[path] || 'viewer');
+      setConverterMode(resolveConverterMode('', '', path));
     };
     window.addEventListener('popstate', handlePopState);
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Handle extension / deep-link query params (?pdfUrl=...&tool=...)
+  // Handle extension / deep-link query params (?pdfUrl=...&tool=...&mode=...)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const pdfUrl = params.get('pdfUrl');
     const rawTool = (params.get('tool') || '').toLowerCase();
+    const rawMode = (params.get('mode') || '').toLowerCase();
     const mappedTab = QUERY_TOOL_TO_TAB[rawTool];
 
     if (mappedTab) {
       setActiveTab(mappedTab);
+    }
+    if (mappedTab === 'converter' || CONVERSION_MODES.has(rawMode)) {
+      setConverterMode(resolveConverterMode(rawTool, rawMode, window.location.pathname));
     }
 
     if (!pdfUrl) {
@@ -358,6 +421,7 @@ export default function App() {
                 </span>
                 <nav className="flex bg-slate-100 p-1 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
                   <button
+                    type="button"
                     onClick={() => navigateTab('viewer')}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'viewer' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -366,6 +430,7 @@ export default function App() {
                     View & Edit
                   </button>
                   <button
+                    type="button"
                     onClick={() => navigateTab('merger')}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'merger' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -374,6 +439,7 @@ export default function App() {
                     Merge (Pro)
                   </button>
                   <button
+                    type="button"
                     onClick={() => navigateTab('signer')}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'signer' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -382,6 +448,7 @@ export default function App() {
                     Sign
                   </button>
                   <button
+                    type="button"
                     onClick={() => navigateTab('splitter')}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'splitter' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -390,6 +457,7 @@ export default function App() {
                     Split (Pro)
                   </button>
                   <button
+                    type="button"
                     onClick={() => navigateTab('compressor')}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'compressor' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -398,6 +466,16 @@ export default function App() {
                     Compress (Pro)
                   </button>
                   <button
+                    type="button"
+                    onClick={() => navigateTab('converter')}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
+                      activeTab === 'converter' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Convert
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => navigateTab('billing')}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'billing' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -406,6 +484,7 @@ export default function App() {
                     Billing
                   </button>
                   <button
+                    type="button"
                     onClick={() => navigateTab('settings')}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'settings' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -448,6 +527,7 @@ export default function App() {
                       Signed in as <strong className="text-indigo-600">{user.email}</strong>
                     </span>
                     <button
+                      type="button"
                       onClick={handleLogout}
                       className="px-3 py-1.5 bg-red-50 border border-red-200 text-red-600 hover:bg-red-100 rounded-lg text-sm transition font-medium"
                     >
@@ -506,7 +586,7 @@ export default function App() {
                         Every PDF tool you need, <span className="text-indigo-600">fast and private.</span>
                       </h1>
                       <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
-                        View, sign, merge, split, and compress PDFs in your browser with zero clutter. Start free with{' '}
+                        View, sign, merge, split, compress, and convert PDFs with zero clutter. Start free with{' '}
                         <strong className="text-slate-800">3 operations every 24 hours</strong>, or unlock unlimited Pro tools for{' '}
                         <strong className="text-indigo-600">R150/month</strong>.
                       </p>
@@ -535,7 +615,7 @@ export default function App() {
                   </div>
 
                   {/* Tool Cards Grid */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4 mt-8 pt-6 border-t border-slate-100">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-8 pt-6 border-t border-slate-100">
                     {TOOL_CARDS.map(({ id, title, badge, badgeStyle, description, Icon }) => {
                       const isSelected = activeTab === id;
                       return (
@@ -643,6 +723,17 @@ export default function App() {
                     onQuotaExceeded={handleQuotaExceeded}
                   />
                 </ProGate>
+              )}
+              {activeTab === 'converter' && (
+                <PdfConverter
+                  user={user}
+                  isPro={isPro}
+                  initialFile={sharedPdfFile}
+                  initialMode={converterMode}
+                  onRequireAuth={() => handleRequireAuth('converter')}
+                  onOperationComplete={refreshQuota}
+                  onQuotaExceeded={handleQuotaExceeded}
+                />
               )}
               {activeTab === 'billing' && (
                 <BillingPortal
