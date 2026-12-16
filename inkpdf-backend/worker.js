@@ -1,12 +1,18 @@
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { jwt, sign, verify } from 'hono/jwt';
+import { sign, verify } from 'hono/jwt';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { Client } from 'pg';
 
 const app = new Hono();
 const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
+
+const MAX_PROXY_PDF_BYTES = 25 * 1024 * 1024; // 25 MB
+const MAX_CONVERT_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
+const PROXY_FETCH_TIMEOUT_MS = 12000;
+const CONVERT_TIMEOUT_MS = 30000;
+const ALLOWED_OFFICE_FORMATS = new Set(['docx', 'xlsx', 'pptx']);
 
 // Constant-time string comparison for HMAC verification
 function timingSafeEqual(a, b) {
@@ -41,21 +47,97 @@ async function verifyPaystackSignature(rawBody, signatureHeader, secretKey) {
   return timingSafeEqual(computedHex.toLowerCase(), signatureHeader.trim().toLowerCase());
 }
 
-// CORS Middleware
+function isAllowedOrigin(origin, allowedList) {
+  if (!origin) return false;
+  if (allowedList.includes(origin)) return true;
+  if (origin.startsWith('chrome-extension://')) return true;
+  return false;
+}
+
+function isBlockedProxyHostname(hostname) {
+  const host = (hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local')) {
+    return true;
+  }
+
+  const ipv4Match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4Match) {
+    const [a, b] = ipv4Match.slice(1).map(Number);
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+  }
+
+  if (host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80')) {
+    return true;
+  }
+
+  return false;
+}
+
+function startsWithPdfHeader(bytes) {
+  return (
+    bytes &&
+    bytes.length >= 5 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x2d
+  );
+}
+
+async function requireJwtPayload(c, env) {
+  const authHeader = c.req.header('Authorization');
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    return { errorResponse: c.json({ error: 'Missing authorization header', code: 'AUTH_REQUIRED' }, 401) };
+  }
+  try {
+    const token = authHeader.replace('Bearer ', '').trim();
+    const payload = await verify(token, env.JWT_SECRET, 'HS256');
+    return { payload };
+  } catch {
+    return { errorResponse: c.json({ error: 'Invalid or expired session.', code: 'INVALID_TOKEN' }, 401) };
+  }
+}
+
+async function isActiveProUser(env, userId) {
+  let client;
+  try {
+    client = await getDb(env);
+    const subRes = await client.query(
+      'SELECT plan_type, status FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+      [userId]
+    );
+    return (
+      subRes.rows[0]?.status === 'active' &&
+      Boolean(subRes.rows[0]?.plan_type?.toLowerCase().includes('pro'))
+    );
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+}
+
+// CORS Middleware (includes Chrome Extension origins)
 app.use('*', async (c, next) => {
   const allowed = (
     c.env.ALLOWED_ORIGINS ||
     'https://inkpdf.madoda.workers.dev,https://inkpdf.co,https://www.inkpdf.co'
   )
     .split(',')
-    .map((s) => s.trim());
-  const origin = c.req.header('Origin');
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const origin = c.req.header('Origin') || '';
+  const allowOrigin = isAllowedOrigin(origin, allowed) ? origin : allowed[0] || '*';
 
   const corsMiddleware = cors({
-    origin: allowed.includes(origin) ? origin : allowed[0],
+    origin: allowOrigin,
     allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Content-Type', 'Authorization'],
-    credentials: true,
+    credentials: !allowOrigin.startsWith('chrome-extension://'),
   });
   return corsMiddleware(c, next);
 });
@@ -102,12 +184,315 @@ async function findOrCreateOAuthUser(client, { email, provider, providerSub }) {
   throw new Error('Provider did not supply a verified email address.');
 }
 
+// Remote PDF Proxy Route (avoids browser/extension CORS blocks & enforces 25 MB limit)
+app.get('/api/proxy-pdf', async (c) => {
+  const rawTarget = c.req.query('url');
+  if (!rawTarget) {
+    return c.json({ error: 'Missing url query parameter' }, 400);
+  }
+
+  let parsedTarget;
+  try {
+    parsedTarget = new URL(rawTarget);
+  } catch {
+    return c.json({ error: 'Invalid target URL' }, 400);
+  }
+
+  if (!['http:', 'https:'].includes(parsedTarget.protocol)) {
+    return c.json({ error: 'Only HTTP/HTTPS URLs are allowed' }, 400);
+  }
+
+  if (isBlockedProxyHostname(parsedTarget.hostname)) {
+    return c.json({ error: 'Target hostname is not permitted' }, 403);
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), PROXY_FETCH_TIMEOUT_MS);
+
+  try {
+    const upstreamRes = await fetch(parsedTarget.toString(), {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        Accept: 'application/pdf,*/*;q=0.8',
+        'User-Agent': 'InkPDF-Proxy/1.0 (+https://inkpdf.co)',
+      },
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!upstreamRes.ok) {
+      return c.json({ error: `Upstream returned ${upstreamRes.status}` }, 502);
+    }
+
+    const declaredLength = Number(upstreamRes.headers.get('content-length') || 0);
+    if (declaredLength > MAX_PROXY_PDF_BYTES) {
+      return c.json(
+        { error: `PDF exceeds maximum allowed size of ${MAX_PROXY_PDF_BYTES / (1024 * 1024)} MB` },
+        413
+      );
+    }
+
+    const reader = upstreamRes.body?.getReader();
+    if (!reader) {
+      return c.json({ error: 'Empty upstream body' }, 502);
+    }
+
+    const chunks = [];
+    let totalBytes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_PROXY_PDF_BYTES) {
+        await reader.cancel();
+        return c.json(
+          { error: `PDF exceeds maximum allowed size of ${MAX_PROXY_PDF_BYTES / (1024 * 1024)} MB` },
+          413
+        );
+      }
+      chunks.push(value);
+    }
+
+    const combined = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      combined.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+
+    const contentType = (upstreamRes.headers.get('content-type') || '').toLowerCase();
+    const looksLikePdf =
+      contentType.includes('application/pdf') ||
+      parsedTarget.pathname.toLowerCase().endsWith('.pdf') ||
+      startsWithPdfHeader(combined);
+
+    if (!looksLikePdf || !startsWithPdfHeader(combined)) {
+      return c.json({ error: 'Target resource is not a valid PDF' }, 415);
+    }
+
+    return new Response(combined, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Length': String(combined.byteLength),
+        'Cache-Control': 'no-store, private',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  } catch (err) {
+    clearTimeout(timeoutId);
+    const isTimeout = err?.name === 'AbortError';
+    return c.json(
+      { error: isTimeout ? 'Upstream PDF request timed out' : 'Failed to proxy PDF' },
+      isTimeout ? 504 : 502
+    );
+  }
+});
+
+// Tier 2 Format Conversion: Web Page URL -> PDF
+app.post('/api/convert/url-to-pdf', async (c) => {
+  const { errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  let body = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON request body' }, 400);
+  }
+
+  const rawUrl = typeof body.url === 'string' ? body.url.trim() : '';
+  if (!rawUrl) {
+    return c.json({ error: 'Missing url field' }, 400);
+  }
+
+  let parsedTarget;
+  try {
+    parsedTarget = new URL(rawUrl);
+  } catch {
+    return c.json({ error: 'Invalid target URL' }, 400);
+  }
+
+  if (!['http:', 'https:'].includes(parsedTarget.protocol)) {
+    return c.json({ error: 'Only HTTP/HTTPS URLs are supported' }, 400);
+  }
+
+  if (isBlockedProxyHostname(parsedTarget.hostname)) {
+    return c.json({ error: 'Target hostname is not permitted' }, 403);
+  }
+
+  if (!c.env.CONVERTER_SERVICE_URL) {
+    return c.json(
+      { error: 'Web-to-PDF conversion engine is not configured (missing CONVERTER_SERVICE_URL).' },
+      501
+    );
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CONVERT_TIMEOUT_MS);
+
+  try {
+    const formData = new FormData();
+    formData.append('url', parsedTarget.toString());
+
+    const headers = {};
+    if (c.env.CONVERTER_API_KEY) {
+      headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
+    }
+
+    const upstream = await fetch(`${c.env.CONVERTER_SERVICE_URL}/forms/chromium/convert/url`, {
+      method: 'POST',
+      headers,
+      body: formData,
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!upstream.ok) {
+      return c.json({ error: `Web page renderer returned ${upstream.status}` }, 502);
+    }
+
+    const pdfBytes = new Uint8Array(await upstream.arrayBuffer());
+    if (pdfBytes.byteLength > MAX_CONVERT_FILE_BYTES) {
+      return c.json({ error: 'Generated PDF exceeds 25 MB limit' }, 413);
+    }
+    if (!startsWithPdfHeader(pdfBytes)) {
+      return c.json({ error: 'Renderer did not return a valid PDF' }, 502);
+    }
+
+    return new Response(pdfBytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Length': String(pdfBytes.byteLength),
+        'Cache-Control': 'no-store, private',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  } catch (err) {
+    clearTimeout(timeoutId);
+    const isTimeout = err?.name === 'AbortError';
+    return c.json(
+      { error: isTimeout ? 'Web page PDF conversion timed out' : 'Failed to convert web page to PDF' },
+      isTimeout ? 504 : 502
+    );
+  }
+});
+
+// Tier 2 Format Conversion: PDF -> Word / Excel / PowerPoint (Pro-gated stateless bridge)
+app.post('/api/convert/pdf-to-office', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  try {
+    const isPro = await isActiveProUser(c.env, payload.userId);
+    if (!isPro) {
+      return c.json(
+        { error: 'InkPDF Pro subscription is required for PDF to Word, Excel, or PowerPoint conversion.', code: 'PRO_REQUIRED' },
+        403
+      );
+    }
+  } catch {
+    return c.json({ error: 'Unable to verify subscription status.' }, 500);
+  }
+
+  if (!c.env.CONVERTER_SERVICE_URL) {
+    return c.json(
+      { error: 'Office conversion engine is not configured (missing CONVERTER_SERVICE_URL).' },
+      501
+    );
+  }
+
+  let formData;
+  try {
+    formData = await c.req.formData();
+  } catch {
+    return c.json({ error: 'Expected multipart/form-data payload' }, 400);
+  }
+
+  const file = formData.get('file');
+  const targetFormat = String(formData.get('targetFormat') || 'docx').toLowerCase().trim();
+
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    return c.json({ error: 'Missing PDF file in form data' }, 400);
+  }
+
+  if (!ALLOWED_OFFICE_FORMATS.has(targetFormat)) {
+    return c.json({ error: 'Unsupported target format. Use docx, xlsx, or pptx.' }, 400);
+  }
+
+  if (typeof file.size === 'number' && file.size > MAX_CONVERT_FILE_BYTES) {
+    return c.json({ error: 'PDF exceeds 25 MB limit' }, 413);
+  }
+
+  const rawBytes = new Uint8Array(await file.arrayBuffer());
+  if (rawBytes.byteLength > MAX_CONVERT_FILE_BYTES) {
+    return c.json({ error: 'PDF exceeds 25 MB limit' }, 413);
+  }
+  if (!startsWithPdfHeader(rawBytes)) {
+    return c.json({ error: 'Uploaded file is not a valid PDF' }, 415);
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CONVERT_TIMEOUT_MS);
+
+  try {
+    const forwardForm = new FormData();
+    forwardForm.append(
+      'files',
+      new Blob([rawBytes], { type: 'application/pdf' }),
+      file.name || 'document.pdf'
+    );
+    forwardForm.append('targetFormat', targetFormat);
+
+    const headers = {};
+    if (c.env.CONVERTER_API_KEY) {
+      headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
+    }
+
+    const upstream = await fetch(`${c.env.CONVERTER_SERVICE_URL}/forms/libreoffice/convert`, {
+      method: 'POST',
+      headers,
+      body: forwardForm,
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!upstream.ok) {
+      return c.json({ error: `Office conversion service returned ${upstream.status}` }, 502);
+    }
+
+    const convertedBytes = new Uint8Array(await upstream.arrayBuffer());
+    return new Response(convertedBytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(convertedBytes.byteLength),
+        'Cache-Control': 'no-store, private',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  } catch (err) {
+    clearTimeout(timeoutId);
+    const isTimeout = err?.name === 'AbortError';
+    return c.json(
+      { error: isTimeout ? 'Office conversion timed out' : 'Failed to convert PDF to Office format' },
+      isTimeout ? 504 : 502
+    );
+  }
+});
+
 // Health Check
 app.get('/api/health', async (c) => {
+  let client;
   try {
-    const client = await getDb(c.env);
+    client = await getDb(c.env);
     const res = await client.query('SELECT NOW()');
-    await client.end();
     return c.json({
       status: 'success',
       domain: 'inkpdf.co',
@@ -116,6 +501,8 @@ app.get('/api/health', async (c) => {
     });
   } catch (err) {
     return c.json({ status: 'error', message: err.message }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
@@ -124,8 +511,9 @@ app.post('/api/auth/register', async (c) => {
   const { email, password } = await c.req.json();
   if (!email || !password) return c.json({ error: 'Email and password required' }, 400);
 
-  const client = await getDb(c.env);
+  let client;
   try {
+    client = await getDb(c.env);
     const passwordHash = await bcrypt.hash(password, 10);
     const res = await client.query(
       'INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email',
@@ -133,12 +521,12 @@ app.post('/api/auth/register', async (c) => {
     );
     const user = res.rows[0];
     const token = await sign({ userId: user.id, email: user.email }, c.env.JWT_SECRET);
-    await client.end();
     return c.json({ message: 'User registered successfully', user, token }, 201);
   } catch (err) {
-    await client.end();
     if (err.code === '23505') return c.json({ error: 'Email already registered' }, 409);
     return c.json({ error: 'Internal server error' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
@@ -147,32 +535,30 @@ app.post('/api/auth/login', async (c) => {
   const { email, password } = await c.req.json();
   if (!email || !password) return c.json({ error: 'Email and password required' }, 400);
 
-  const client = await getDb(c.env);
+  let client;
   try {
+    client = await getDb(c.env);
     const res = await client.query('SELECT * FROM users WHERE email = $1', [email]);
     if (res.rows.length === 0) {
-      await client.end();
       return c.json({ error: 'Invalid email or password' }, 401);
     }
 
     const user = res.rows[0];
     if (!user.password_hash) {
-      await client.end();
       return c.json({ error: 'This account uses Google or Apple sign-in.' }, 401);
     }
 
     const valid = await bcrypt.compare(password, user.password_hash);
     if (!valid) {
-      await client.end();
       return c.json({ error: 'Invalid email or password' }, 401);
     }
 
     const token = await sign({ userId: user.id, email: user.email }, c.env.JWT_SECRET);
-    await client.end();
     return c.json({ message: 'Login successful', token, user: { id: user.id, email: user.email } });
   } catch (err) {
-    await client.end();
     return c.json({ error: 'Internal server error' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
@@ -181,6 +567,7 @@ app.post('/api/auth/google', async (c) => {
   const { credential } = await c.req.json();
   if (!credential) return c.json({ error: 'Missing Google credential' }, 400);
 
+  let client;
   try {
     const verifyRes = await fetch(
       `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(credential)}`
@@ -198,22 +585,18 @@ app.post('/api/auth/google', async (c) => {
       return c.json({ error: 'Google email is not verified' }, 401);
     }
 
-    const client = await getDb(c.env);
-    try {
-      const user = await findOrCreateOAuthUser(client, {
-        email: googlePayload.email,
-        provider: 'google',
-        providerSub: googlePayload.sub,
-      });
-      const token = await sign({ userId: user.id, email: user.email }, c.env.JWT_SECRET);
-      await client.end();
-      return c.json({ message: 'Google sign-in successful', token, user });
-    } catch (dbErr) {
-      await client.end();
-      return c.json({ error: dbErr.message || 'Failed to create user account' }, 400);
-    }
+    client = await getDb(c.env);
+    const user = await findOrCreateOAuthUser(client, {
+      email: googlePayload.email,
+      provider: 'google',
+      providerSub: googlePayload.sub,
+    });
+    const token = await sign({ userId: user.id, email: user.email }, c.env.JWT_SECRET);
+    return c.json({ message: 'Google sign-in successful', token, user });
   } catch (err) {
-    return c.json({ error: 'Google authentication failed' }, 500);
+    return c.json({ error: err.message || 'Google authentication failed' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
@@ -222,6 +605,7 @@ app.post('/api/auth/apple', async (c) => {
   const { idToken, user: appleProfile } = await c.req.json();
   if (!idToken) return c.json({ error: 'Missing Apple ID token' }, 400);
 
+  let client;
   try {
     const { payload } = await jwtVerify(idToken, APPLE_JWKS, {
       issuer: 'https://appleid.apple.com',
@@ -229,71 +613,64 @@ app.post('/api/auth/apple', async (c) => {
     });
 
     const email = payload.email || appleProfile?.email;
-    const client = await getDb(c.env);
-    try {
-      const dbUser = await findOrCreateOAuthUser(client, {
-        email,
-        provider: 'apple',
-        providerSub: payload.sub,
-      });
-      const token = await sign({ userId: dbUser.id, email: dbUser.email }, c.env.JWT_SECRET);
-      await client.end();
-      return c.json({
-        message: 'Apple sign-in successful',
-        token,
-        user: {
-          id: dbUser.id,
-          email: dbUser.email,
-          name: appleProfile?.name
-            ? `${appleProfile.name.firstName || ''} ${appleProfile.name.lastName || ''}`.trim()
-            : undefined,
-        },
-      });
-    } catch (dbErr) {
-      await client.end();
-      return c.json({ error: dbErr.message || 'Failed to create user account' }, 400);
-    }
+    client = await getDb(c.env);
+    const dbUser = await findOrCreateOAuthUser(client, {
+      email,
+      provider: 'apple',
+      providerSub: payload.sub,
+    });
+    const token = await sign({ userId: dbUser.id, email: dbUser.email }, c.env.JWT_SECRET);
+    return c.json({
+      message: 'Apple sign-in successful',
+      token,
+      user: {
+        id: dbUser.id,
+        email: dbUser.email,
+        name: appleProfile?.name
+          ? `${appleProfile.name.firstName || ''} ${appleProfile.name.lastName || ''}`.trim()
+          : undefined,
+      },
+    });
   } catch (err) {
     return c.json({ error: 'Apple authentication failed' }, 401);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
 // Subscription Status
 app.get('/api/subscription', async (c) => {
-  const authHeader = c.req.header('Authorization');
-  if (!authHeader) return c.json({ error: 'Missing authorization header' }, 401);
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
 
+  let client;
   try {
-    const token = authHeader.replace('Bearer ', '');
-    const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
-
-    const client = await getDb(c.env);
+    client = await getDb(c.env);
     const res = await client.query(
       'SELECT plan_type AS plan_name, status, current_period_end FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
       [payload.userId]
     );
-    await client.end();
 
     if (res.rows.length === 0) {
       return c.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
     }
 
     return c.json(res.rows[0]);
-  } catch (err) {
+  } catch {
     return c.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
 // 24-Hour Usage Quota Status
 app.get('/api/usage/status', async (c) => {
-  const authHeader = c.req.header('Authorization');
-  if (!authHeader) return c.json({ error: 'Missing authorization header' }, 401);
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
 
+  let client;
   try {
-    const token = authHeader.replace('Bearer ', '');
-    const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
-
-    const client = await getDb(c.env);
+    client = await getDb(c.env);
     const subRes = await client.query(
       'SELECT plan_type, status FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
       [payload.userId]
@@ -307,7 +684,6 @@ app.get('/api/usage/status', async (c) => {
       `SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND logged_at >= NOW() - INTERVAL '24 hours'`,
       [payload.userId]
     );
-    await client.end();
 
     const usedToday = parseInt(usageRes.rows[0].count, 10);
     const dailyLimit = 3;
@@ -318,25 +694,17 @@ app.get('/api/usage/status', async (c) => {
       dailyLimit,
       remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - usedToday),
     });
-  } catch (err) {
+  } catch {
     return c.json({ error: 'Failed to fetch usage status.' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
 // Record & Enforce 24-Hour Usage Quota
 app.post('/api/usage/log', async (c) => {
-  const authHeader = c.req.header('Authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return c.json({ error: 'Please sign in to track and run PDF operations.', code: 'AUTH_REQUIRED' }, 401);
-  }
-
-  let payload;
-  try {
-    const token = authHeader.replace('Bearer ', '').trim();
-    payload = await verify(token, c.env.JWT_SECRET, 'HS256');
-  } catch (err) {
-    return c.json({ error: 'Invalid or expired session. Please sign in again.', code: 'INVALID_TOKEN' }, 401);
-  }
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
 
   let body = {};
   try {
@@ -344,12 +712,14 @@ app.post('/api/usage/log', async (c) => {
   } catch (_) {
     body = {};
   }
-  const operation = typeof body.operation === 'string' && body.operation.trim()
-    ? body.operation.trim().slice(0, 64)
-    : 'pdf_operation';
+  const operation =
+    typeof body.operation === 'string' && body.operation.trim()
+      ? body.operation.trim().slice(0, 64)
+      : 'pdf_operation';
 
-  const client = await getDb(c.env);
+  let client;
   try {
+    client = await getDb(c.env);
     await client.query('BEGIN');
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [payload.userId]);
 
@@ -378,10 +748,10 @@ app.post('/api/usage/log', async (c) => {
 
     if (!isPro && usedToday >= dailyLimit) {
       await client.query('ROLLBACK');
-      await client.end();
       return c.json(
         {
-          error: 'Daily free quota of 3 operations in 24 hours reached. Upgrade to InkPDF Pro for unlimited operations.',
+          error:
+            'Daily free quota of 3 operations in 24 hours reached. Upgrade to InkPDF Pro for unlimited operations.',
           code: 'QUOTA_EXCEEDED',
           isPro: false,
           usedToday,
@@ -399,7 +769,6 @@ app.post('/api/usage/log', async (c) => {
     );
 
     await client.query('COMMIT');
-    await client.end();
 
     const nextUsed = usedToday + 1;
     return c.json({
@@ -411,28 +780,22 @@ app.post('/api/usage/log', async (c) => {
       remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - nextUsed),
     });
   } catch (err) {
-    try {
-      await client.query('ROLLBACK');
-    } catch (_) {}
-    await client.end();
+    if (client) await client.query('ROLLBACK').catch(() => {});
     return c.json({ error: 'Failed to record usage quota.' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
 // Paystack Checkout Session Endpoint (R150.00 ZAR / month)
 app.post('/api/create-checkout-session', async (c) => {
-  const authHeader = c.req.header('Authorization');
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return c.json({ error: 'Missing authorization header' }, 401);
-  }
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
 
+  let client;
   try {
-    const token = authHeader.replace('Bearer ', '').trim();
-    const payload = await verify(token, c.env.JWT_SECRET, 'HS256');
-
-    const client = await getDb(c.env);
+    client = await getDb(c.env);
     const userRes = await client.query('SELECT email FROM users WHERE id = $1', [payload.userId]);
-    await client.end();
 
     const email = userRes.rows[0]?.email;
     if (!email) {
@@ -479,6 +842,8 @@ app.post('/api/create-checkout-session', async (c) => {
     });
   } catch (err) {
     return c.json({ error: 'Failed to create payment session.' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
@@ -503,9 +868,10 @@ app.post('/api/webhook', async (c) => {
     return c.json({ error: 'Invalid JSON payload' }, 400);
   }
 
-  const client = await getDb(c.env);
-
+  let client;
   try {
+    client = await getDb(c.env);
+
     if (event.event === 'charge.success') {
       const txData = event.data || {};
       const reference = txData.reference;
@@ -537,11 +903,11 @@ app.post('/api/webhook', async (c) => {
       }
     }
 
-    await client.end();
     return c.json({ received: true });
   } catch (err) {
-    await client.end();
     return c.json({ error: 'Webhook handling failed.' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
