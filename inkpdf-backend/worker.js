@@ -94,6 +94,17 @@ function startsWithPdfHeader(bytes) {
   );
 }
 
+function evaluateProSubscription(row) {
+  if (!row || row.status !== 'active') return false;
+  const isProPlan = Boolean(row.plan_type?.toLowerCase().includes('pro'));
+  if (!isProPlan) return false;
+
+  if (!row.current_period_end) return true;
+  const periodEndMs = new Date(row.current_period_end).getTime();
+  if (Number.isNaN(periodEndMs)) return false;
+  return periodEndMs > Date.now();
+}
+
 async function requireJwtPayload(c, env) {
   const authHeader = c.req.header('Authorization');
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
@@ -113,13 +124,14 @@ async function isActiveProUser(env, userId) {
   try {
     client = await getDb(env);
     const subRes = await client.query(
-      'SELECT plan_type, status FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+      `SELECT plan_type, status, current_period_end
+       FROM subscriptions
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
       [userId]
     );
-    return (
-      subRes.rows[0]?.status === 'active' &&
-      Boolean(subRes.rows[0]?.plan_type?.toLowerCase().includes('pro'))
-    );
+    return evaluateProSubscription(subRes.rows[0]);
   } finally {
     if (client) await client.end().catch(() => {});
   }
@@ -660,7 +672,20 @@ app.get('/api/subscription', async (c) => {
       return c.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
     }
 
-    return c.json(res.rows[0]);
+    const row = res.rows[0];
+    const isProPlan = Boolean(row.plan_name?.toLowerCase().includes('pro'));
+    const periodEndMs = row.current_period_end ? new Date(row.current_period_end).getTime() : null;
+    const isExpired =
+      isProPlan &&
+      row.status === 'active' &&
+      periodEndMs !== null &&
+      !Number.isNaN(periodEndMs) &&
+      periodEndMs <= Date.now();
+
+    return c.json({
+      ...row,
+      status: isExpired ? 'expired' : row.status,
+    });
   } catch {
     return c.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
   } finally {
@@ -677,13 +702,15 @@ app.get('/api/usage/status', async (c) => {
   try {
     client = await getDb(c.env);
     const subRes = await client.query(
-      'SELECT plan_type, status FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+      `SELECT plan_type, status, current_period_end
+       FROM subscriptions
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
       [payload.userId]
     );
 
-    const isPro =
-      subRes.rows[0]?.status === 'active' &&
-      subRes.rows[0]?.plan_type?.toLowerCase().includes('pro');
+    const isPro = evaluateProSubscription(subRes.rows[0]);
 
     const usageRes = await client.query(
       `SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND logged_at >= NOW() - INTERVAL '24 hours'`,
@@ -694,7 +721,7 @@ app.get('/api/usage/status', async (c) => {
     const dailyLimit = 3;
 
     return c.json({
-      isPro: !!isPro,
+      isPro,
       usedToday,
       dailyLimit,
       remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - usedToday),
@@ -729,7 +756,7 @@ app.post('/api/usage/log', async (c) => {
     await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [payload.userId]);
 
     const subRes = await client.query(
-      `SELECT plan_type, status
+      `SELECT plan_type, status, current_period_end
        FROM subscriptions
        WHERE user_id = $1
        ORDER BY created_at DESC
@@ -737,9 +764,7 @@ app.post('/api/usage/log', async (c) => {
       [payload.userId]
     );
 
-    const isPro =
-      subRes.rows[0]?.status === 'active' &&
-      subRes.rows[0]?.plan_type?.toLowerCase().includes('pro');
+    const isPro = evaluateProSubscription(subRes.rows[0]);
 
     const dailyLimit = 3;
     const usageRes = await client.query(
@@ -779,7 +804,7 @@ app.post('/api/usage/log', async (c) => {
     return c.json({
       allowed: true,
       operation,
-      isPro: !!isPro,
+      isPro,
       usedToday: nextUsed,
       dailyLimit,
       remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - nextUsed),
