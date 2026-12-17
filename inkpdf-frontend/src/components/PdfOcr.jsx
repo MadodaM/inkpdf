@@ -74,8 +74,8 @@ export default function PdfOcr({
 
       let doc = null;
       try {
-        const buffer = await file.arrayBuffer();
-        doc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
+        const inspectBytes = new Uint8Array(await file.arrayBuffer());
+        doc = await pdfjsLib.getDocument({ data: inspectBytes }).promise;
         if (!cancelled) {
           setPageCount(doc.numPages);
           if (!isPro && doc.numPages > FREE_OCR_MAX_PAGES) {
@@ -171,8 +171,8 @@ export default function PdfOcr({
     let pdfJsDoc = null;
 
     try {
-      const sourceBuffer = await file.arrayBuffer();
-      const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(sourceBuffer) });
+      const pdfJsBytes = new Uint8Array(await file.arrayBuffer());
+      const loadingTask = pdfjsLib.getDocument({ data: pdfJsBytes });
       pdfJsDoc = await loadingTask.promise;
       const totalPages = pdfJsDoc.numPages;
       setPageCount(totalPages);
@@ -191,7 +191,9 @@ export default function PdfOcr({
       setRunning(true);
       setProgress({ percent: 3, stage: 'Preparing PDF pages...' });
 
-      const pdfLibDoc = await PDFDocument.load(sourceBuffer);
+      // Read a fresh buffer for pdf-lib so a worker-transferred buffer never detaches it
+      const pdfLibBuffer = await file.arrayBuffer();
+      const pdfLibDoc = await PDFDocument.load(pdfLibBuffer);
       const font = await pdfLibDoc.embedFont(StandardFonts.Helvetica);
 
       const pageResults = [];
