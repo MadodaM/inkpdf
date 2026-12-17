@@ -143,6 +143,8 @@ function renderFormattedText(text) {
 export default function PdfViewer({
   fileUrl,
   initialFile = null,
+  ocrPages = [],
+  ocrFullText = "",
   onFileSelect,
   isPro = false,
   maxSizeBytes = 25 * 1024 * 1024,
@@ -173,6 +175,10 @@ export default function PdfViewer({
   const [isExporting, setIsExporting] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState("");
+
+  // OCR search & text state
+  const [ocrSearchQuery, setOcrSearchQuery] = useState("");
+  const [showFullOcrText, setShowFullOcrText] = useState(false);
 
   // Highlighting state
   const [highlightMode, setHighlightMode] = useState(false);
@@ -212,6 +218,30 @@ export default function PdfViewer({
   const noteQuotaExceeded =
     !isPro && !isEditingExistingNote && totalNotesCount >= maxNotes;
   const exportQuotaExceeded = !isPro && usedPdfExportsCount >= maxPdfExports;
+
+  const currentOcrPage = Array.isArray(ocrPages)
+    ? ocrPages.find((p) => p.pageNumber === pageNum)
+    : null;
+
+  const ocrMatches = React.useMemo(() => {
+    const q = ocrSearchQuery.trim().toLowerCase();
+    if (!q || !Array.isArray(ocrPages) || ocrPages.length === 0) return [];
+
+    return ocrPages
+      .filter((p) => (p.text || "").toLowerCase().includes(q))
+      .map((p) => {
+        const lower = p.text.toLowerCase();
+        const idx = lower.indexOf(q);
+        const start = Math.max(0, idx - 45);
+        const end = Math.min(p.text.length, idx + q.length + 45);
+        return {
+          pageNumber: p.pageNumber,
+          snippet: `${start > 0 ? "..." : ""}${p.text.slice(start, end)}${
+            end < p.text.length ? "..." : ""
+          }`,
+        };
+      });
+  }, [ocrPages, ocrSearchQuery]);
 
   const triggerQuotaExceeded = useCallback(
     (action, currentCount, limit) => {
@@ -531,14 +561,14 @@ export default function PdfViewer({
     }
   };
 
-  const handleStartNewPageNote = () => {
+  const handleStartNewPageNote = (prefillText = "") => {
     if (noteQuotaExceeded) {
       triggerQuotaExceeded("create_note", totalNotesCount, maxNotes);
       return;
     }
     setNotesPanelOpen(true);
     setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
-    setNoteDraftText("");
+    setNoteDraftText(prefillText);
   };
 
   const handleEditNote = (note) => {
@@ -628,7 +658,9 @@ export default function PdfViewer({
     }
     setNoteDraftText((prev) => {
       if (!prev) return `${prefix}text${suffix}`;
-      return `${prev}${prev.endsWith("\n") || prev.endsWith(" ") ? "" : " "}${prefix}text${suffix}`;
+      return `${prev}${
+        prev.endsWith("\n") || prev.endsWith(" ") ? "" : " "
+      }${prefix}text${suffix}`;
     });
   };
 
@@ -1027,33 +1059,32 @@ export default function PdfViewer({
                       key={c.id}
                       type="button"
                       title={c.label}
-                      aria-label={`${c.label} highlight`}
+                      aria-label={c.label}
                       aria-pressed={selected}
                       onClick={() => setHighlightColor(c.id)}
                       className={`h-5 w-5 rounded-full border-2 transition ${
                         c.swatchClass
                       } ${
                         selected
-                          ? "scale-110 ring-2 ring-indigo-500 ring-offset-1"
+                          ? "scale-110 ring-2 ring-slate-900 ring-offset-1"
                           : "opacity-75 hover:opacity-100"
                       }`}
                     />
                   );
                 })}
               </div>
-
-              <span className="text-slate-500">
-                Page highlights: <strong>{currentPageHighlights.length}</strong>{" "}
-                (Total: {totalHighlightsCount})
-              </span>
             </div>
 
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-slate-500">
+                Page highlights: <strong>{currentPageHighlights.length}</strong>{" "}
+                · Total: <strong>{totalHighlightsCount}</strong>
+              </span>
               <button
                 type="button"
                 disabled={currentPageHighlights.length === 0}
                 onClick={handleUndoHighlight}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
               >
                 Undo
               </button>
@@ -1061,7 +1092,7 @@ export default function PdfViewer({
                 type="button"
                 disabled={currentPageHighlights.length === 0}
                 onClick={handleClearPageHighlights}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
               >
                 Clear Page
               </button>
@@ -1069,267 +1100,322 @@ export default function PdfViewer({
                 type="button"
                 disabled={totalHighlightsCount === 0}
                 onClick={handleClearAllHighlights}
-                className="rounded border border-rose-200 bg-rose-50 px-2.5 py-1 font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-40"
+                className="rounded border border-rose-200 bg-rose-50 px-2 py-1 font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-40"
               >
                 Clear All
               </button>
             </div>
           </div>
 
+          {/* OCR Search & Page Jump Bar (when OCR pages are passed in) */}
+          {Array.isArray(ocrPages) && ocrPages.length > 0 && (
+            <div className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 space-y-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="font-semibold text-indigo-900">
+                  OCR Text Index ({ocrPages.length} pages)
+                </span>
+                <div className="flex items-center gap-2">
+                  {currentOcrPage?.text && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleStartNewPageNote(
+                          `OCR Page ${pageNum}: ${currentOcrPage.text.slice(0, 240)}`
+                        )
+                      }
+                      className="rounded border border-indigo-300 bg-white px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-50"
+                    >
+                      Add Page OCR to Note
+                    </button>
+                  )}
+                  {ocrFullText && (
+                    <button
+                      type="button"
+                      onClick={() => setShowFullOcrText((v) => !v)}
+                      className="rounded border border-indigo-300 bg-white px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-50"
+                    >
+                      {showFullOcrText ? "Hide Full OCR Text" : "View Full OCR Text"}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <input
+                type="text"
+                value={ocrSearchQuery}
+                onChange={(e) => setOcrSearchQuery(e.target.value)}
+                placeholder="Search OCR text across pages and click a result to jump..."
+                className="w-full rounded-md border border-indigo-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-400 focus:outline-none"
+              />
+
+              {ocrSearchQuery.trim() && (
+                <div className="space-y-1 max-h-36 overflow-y-auto">
+                  {ocrMatches.length === 0 ? (
+                    <p className="text-slate-500">No OCR matches for "{ocrSearchQuery.trim()}".</p>
+                  ) : (
+                    ocrMatches.map((m) => (
+                      <button
+                        key={m.pageNumber}
+                        type="button"
+                        onClick={() => setPageNum(m.pageNumber)}
+                        className="w-full text-left rounded border border-indigo-100 bg-white px-2.5 py-1.5 hover:border-indigo-300 transition"
+                      >
+                        <span className="font-bold text-indigo-700">
+                          Jump to Page {m.pageNumber}:{" "}
+                        </span>
+                        <span className="text-slate-700">{m.snippet}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              )}
+
+              {showFullOcrText && ocrFullText && (
+                <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded border border-indigo-100 bg-white p-2.5 text-[11px] text-slate-700">
+                  {ocrFullText}
+                </pre>
+              )}
+            </div>
+          )}
+
           {error && (
-            <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
               {error}
             </div>
           )}
 
-          {/* Main Stage + Notes Sidebar */}
-          <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-            <div className="flex-1 overflow-auto rounded-lg border border-slate-200 bg-slate-100 p-4 flex justify-center">
-              <div
-                ref={pageStageRef}
-                onPointerDown={handleStagePointerDown}
-                onPointerMove={handleStagePointerMove}
-                onPointerUp={handleStagePointerUp}
-                className={`relative inline-block select-text ${
-                  highlightMode ? "cursor-crosshair" : ""
-                }`}
-              >
-                <canvas ref={canvasRef} className="block bg-white shadow-sm" />
+          {/* Main Canvas + Notes Sidebar */}
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
+            <div
+              className={`${
+                notesPanelOpen ? "lg:col-span-8" : "lg:col-span-12"
+              } flex justify-center overflow-auto rounded-lg border border-slate-200 bg-slate-100 p-3`}
+            >
+              {isLoading ? (
+                <div className="py-20 text-xs font-medium text-slate-500">
+                  Rendering PDF...
+                </div>
+              ) : (
                 <div
-                  ref={textLayerRef}
-                  className={`pointer-events-none absolute inset-0 ${
-                    highlightMode ? "select-text" : "select-none"
+                  ref={pageStageRef}
+                  onPointerDown={handleStagePointerDown}
+                  onPointerMove={handleStagePointerMove}
+                  onPointerUp={handleStagePointerUp}
+                  className={`relative inline-block select-text shadow-md ${
+                    highlightMode ? "cursor-crosshair" : ""
                   }`}
-                />
+                >
+                  <canvas ref={canvasRef} className="block bg-white" />
 
-                {currentPageHighlights.map((hl) => {
-                  const styleObj = COLOR_MAP[hl.color] || COLOR_MAP.yellow;
-                  const linkedNote = highlightNoteMap[hl.id];
-                  const isSelectedForNote =
-                    activeNoteTarget.type === "highlight" &&
-                    activeNoteTarget.highlightId === hl.id;
+                  {/* Highlight Overlays */}
+                  <div className="pointer-events-none absolute inset-0 z-10">
+                    {currentPageHighlights.map((hl) => {
+                      const styleCfg = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
+                      const linkedNote = highlightNoteMap[hl.id];
+                      return (
+                        <div
+                          key={hl.id}
+                          style={{
+                            left: `${hl.x * 100}%`,
+                            top: `${hl.y * 100}%`,
+                            width: `${hl.w * 100}%`,
+                            height: `${hl.h * 100}%`,
+                          }}
+                          className={`absolute ${styleCfg.overlayClass}`}
+                        >
+                          <button
+                            type="button"
+                            title={
+                              linkedNote
+                                ? `Note: ${linkedNote.text}`
+                                : "Add or view note for highlight"
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleSelectHighlightForNote(hl);
+                            }}
+                            className={`pointer-events-auto absolute -right-2 -top-2 flex h-4 min-w-4 items-center justify-center rounded-full border px-1 text-[10px] font-bold shadow-2xs ${
+                              linkedNote
+                                ? "border-indigo-700 bg-indigo-600 text-white"
+                                : "border-slate-400 bg-white text-slate-700 hover:bg-slate-100"
+                            }`}
+                          >
+                            {linkedNote ? "!" : "+"}
+                          </button>
+                        </div>
+                      );
+                    })}
 
-                  return (
-                    <button
-                      key={hl.id}
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        handleSelectHighlightForNote(hl);
-                      }}
-                      title={
-                        linkedNote
-                          ? `Note: ${linkedNote.text}`
-                          : "Click to add or view note on highlight"
-                      }
-                      style={{
-                        left: `${hl.x * 100}%`,
-                        top: `${hl.y * 100}%`,
-                        width: `${hl.w * 100}%`,
-                        height: `${hl.h * 100}%`,
-                      }}
-                      className={`absolute rounded-xs transition ${
-                        styleObj.overlayClass
-                      } ${
-                        isSelectedForNote
-                          ? "ring-2 ring-indigo-600"
-                          : "hover:ring-1 hover:ring-indigo-400"
-                      }`}
-                    />
-                  );
-                })}
+                    {draftBox && draftBox.w > 2 && draftBox.h > 2 && (
+                      <div
+                        style={{
+                          left: `${draftBox.x}px`,
+                          top: `${draftBox.y}px`,
+                          width: `${draftBox.w}px`,
+                          height: `${draftBox.h}px`,
+                        }}
+                        className={`absolute border ${activeColorStyle.draftClass}`}
+                      />
+                    )}
+                  </div>
 
-                {draftBox && draftBox.w > 0 && draftBox.h > 0 && (
+                  {/* Selectable Text Layer */}
                   <div
-                    style={{
-                      left: `${draftBox.x}px`,
-                      top: `${draftBox.y}px`,
-                      width: `${draftBox.w}px`,
-                      height: `${draftBox.h}px`,
-                    }}
-                    className={`pointer-events-none absolute rounded-xs border-2 ${activeColorStyle.draftClass}`}
+                    ref={textLayerRef}
+                    className="pointer-events-auto absolute inset-0 z-20 overflow-hidden"
                   />
-                )}
-              </div>
+                </div>
+              )}
             </div>
 
+            {/* Notes & Comments Panel */}
             {notesPanelOpen && (
-              <aside
-                aria-label="Page notes and comments"
-                className="w-full lg:w-80 shrink-0 rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-3 text-xs"
-              >
-                <div className="flex items-center justify-between gap-2 border-b border-slate-200 pb-2">
-                  <div>
-                    <h3 className="font-semibold text-slate-800">
-                      Notes · Page {pageNum}
-                    </h3>
-                    <p className="text-[11px] text-slate-500">
-                      {isPro
-                        ? "Unlimited notes"
-                        : `${totalNotesCount} of ${maxNotes} free notes used`}
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={handleStartNewPageNote}
-                    className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
-                  >
-                    + Page Note
-                  </button>
-                </div>
-
-                <form onSubmit={handleSaveNote} className="space-y-2">
-                  <div className="flex items-center justify-between text-[11px] text-slate-600">
-                    <span>
-                      {activeNoteTarget.noteId
-                        ? "Editing existing note"
-                        : activeNoteTarget.type === "highlight"
-                        ? "Note attached to selected highlight"
-                        : `New note for page ${pageNum}`}
+              <div className="lg:col-span-4 flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-3 text-xs">
+                <div className="space-y-3">
+                  <div className="flex items-center justify-between border-b border-slate-200 pb-2">
+                    <span className="font-semibold text-slate-800">
+                      Notes · Page {pageNum} ({currentPageNotes.length})
                     </span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => applyFormatSnippet("**", "**")}
-                        className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-bold text-slate-700"
-                        title="Bold"
-                      >
-                        B
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => applyFormatSnippet("*", "*")}
-                        className="rounded border border-slate-300 bg-white px-1.5 py-0.5 italic text-slate-700"
-                        title="Italic"
-                      >
-                        I
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => applyFormatSnippet("- ")}
-                        className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-slate-700"
-                        title="Bullet"
-                      >
-                        • List
-                      </button>
-                    </div>
-                  </div>
-
-                  <textarea
-                    rows={3}
-                    value={noteDraftText}
-                    onChange={(e) => setNoteDraftText(e.target.value)}
-                    placeholder="Write a note or comment..."
-                    className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
-                  />
-
-                  <div className="flex items-center justify-end gap-2">
-                    {(activeNoteTarget.noteId || noteDraftText) && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setNoteDraftText("");
-                          setActiveNoteTarget({
-                            type: "page",
-                            highlightId: null,
-                            noteId: null,
-                          });
-                        }}
-                        className="rounded border border-slate-300 bg-white px-2.5 py-1 text-slate-600 hover:bg-slate-100"
-                      >
-                        Cancel
-                      </button>
-                    )}
                     <button
-                      type="submit"
-                      disabled={!noteDraftText.trim()}
-                      className={`rounded px-3 py-1 font-semibold text-white disabled:opacity-40 ${
-                        noteQuotaExceeded
-                          ? "bg-amber-600 hover:bg-amber-700"
-                          : "bg-indigo-600 hover:bg-indigo-700"
-                      }`}
+                      type="button"
+                      onClick={() => handleStartNewPageNote("")}
+                      className="rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-slate-100"
                     >
-                      {noteQuotaExceeded
-                        ? "Upgrade for More Notes"
-                        : activeNoteTarget.noteId
-                        ? "Update Note"
-                        : "Save Note"}
+                      + Page Note
                     </button>
                   </div>
-                </form>
 
-                <div className="space-y-2 max-h-72 overflow-y-auto pt-1">
-                  {currentPageNotes.length === 0 ? (
-                    <p className="rounded border border-dashed border-slate-200 bg-white p-3 text-center text-[11px] text-slate-400">
-                      No notes on page {pageNum} yet. Click a highlight or add a
-                      page note above.
-                    </p>
-                  ) : (
-                    currentPageNotes.map((note) => (
-                      <div
-                        key={note.id}
-                        className="rounded-md border border-slate-200 bg-white p-2.5 space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between text-[10px] text-slate-400">
-                          <span className="font-semibold uppercase tracking-wide text-indigo-600">
-                            {note.targetType === "highlight"
-                              ? "Highlight Note"
-                              : "Page Note"}
-                          </span>
-                          <span>{note.updatedAt}</span>
-                        </div>
-
-                        {renderFormattedText(note.text)}
-
-                        <div className="flex items-center justify-end gap-2 pt-1 border-t border-slate-100 text-[11px]">
-                          <button
-                            type="button"
-                            onClick={() => handleEditNote(note)}
-                            className="text-indigo-600 hover:underline font-medium"
-                          >
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteNote(note.id)}
-                            className="text-rose-600 hover:underline font-medium"
-                          >
-                            Delete
-                          </button>
-                        </div>
+                  <form onSubmit={handleSaveNote} className="space-y-2">
+                    <div className="flex items-center justify-between text-[11px] text-slate-500">
+                      <span>
+                        {isEditingExistingNote
+                          ? "Editing note"
+                          : activeNoteTarget.type === "highlight"
+                          ? "New highlight note"
+                          : "New page note"}
+                      </span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => applyFormatSnippet("**", "**")}
+                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-bold text-slate-700"
+                        >
+                          B
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyFormatSnippet("*", "*")}
+                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 italic text-slate-700"
+                        >
+                          I
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => applyFormatSnippet("- ")}
+                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-slate-700"
+                        >
+                          • List
+                        </button>
                       </div>
-                    ))
-                  )}
+                    </div>
+
+                    <textarea
+                      rows={3}
+                      value={noteDraftText}
+                      onChange={(e) => setNoteDraftText(e.target.value)}
+                      placeholder="Write a note or comment (supports **bold**, *italic*, - bullets)..."
+                      className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
+                    />
+
+                    <div className="flex items-center justify-end gap-2">
+                      {(noteDraftText || isEditingExistingNote) && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setNoteDraftText("");
+                            setActiveNoteTarget({
+                              type: "page",
+                              highlightId: null,
+                              noteId: null,
+                            });
+                          }}
+                          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-slate-600 hover:bg-slate-100"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                      <button
+                        type="submit"
+                        disabled={!noteDraftText.trim()}
+                        className="rounded bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+                      >
+                        {isEditingExistingNote ? "Update Note" : "Save Note"}
+                      </button>
+                    </div>
+                  </form>
+
+                  <div className="space-y-2 pt-1">
+                    {currentPageNotes.length === 0 ? (
+                      <p className="text-slate-400 text-[11px]">
+                        No notes on page {pageNum} yet.
+                      </p>
+                    ) : (
+                      currentPageNotes.map((note) => (
+                        <div
+                          key={note.id}
+                          className="rounded-md border border-slate-200 bg-white p-2.5 space-y-1.5"
+                        >
+                          <div className="flex items-center justify-between text-[10px] text-slate-400">
+                            <span>
+                              {note.targetType === "highlight"
+                                ? "Highlight note"
+                                : "Page note"}{" "}
+                              {note.updatedAt ? `· ${note.updatedAt}` : ""}
+                            </span>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => handleEditNote(note)}
+                                className="font-medium text-indigo-600 hover:underline"
+                              >
+                                Edit
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteNote(note.id)}
+                                className="font-medium text-rose-600 hover:underline"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+                          {renderFormattedText(note.text)}
+                        </div>
+                      ))
+                    )}
+                  </div>
                 </div>
-              </aside>
+              </div>
             )}
           </div>
         </div>
       ) : (
-        <div className="flex min-h-[420px] flex-col items-center justify-center p-6 text-center">
+        <div className="flex min-h-[420px] flex-col items-center justify-center gap-3 p-6 text-center">
           <p className="text-sm font-semibold text-slate-700">
-            {isLoading
-              ? "Loading PDF..."
-              : "Drag & drop a PDF here, or choose a file"}
+            Drag and drop a PDF here, or choose a file
           </p>
-          <p className="mt-1 text-xs text-slate-500">
-            Supports single PDF files up to{" "}
-            {Math.round(maxSizeBytes / (1024 * 1024))} MB
+          <p className="text-xs text-slate-500">
+            Supports local PDFs, highlights, notes, and OCR searchable documents.
           </p>
-
           <button
             type="button"
-            disabled={isLoading}
             onClick={openFilePicker}
-            className="mt-4 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
+            className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
           >
             Select PDF
           </button>
-
           {error && (
-            <p className="mt-3 rounded-md border border-red-200 bg-red-50 px-3 py-1.5 text-xs text-red-700">
-              {error}
-            </p>
+            <p className="text-xs font-medium text-rose-600">{error}</p>
           )}
         </div>
       )}

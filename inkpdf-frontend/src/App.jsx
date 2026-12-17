@@ -197,6 +197,7 @@ export default function App() {
   const [isPro, setIsPro] = useState(false);
   const [showUpgradeModal, setShowUpgradeModal] = useState(false);
   const [sharedPdfFile, setSharedPdfFile] = useState(null);
+  const [ocrViewerPayload, setOcrViewerPayload] = useState(null);
   const [loadingRemotePdf, setLoadingRemotePdf] = useState(false);
   const [remotePdfError, setRemotePdfError] = useState('');
   const pendingTabRef = useRef('viewer');
@@ -230,6 +231,23 @@ export default function App() {
       navigateTab('auth');
     },
     [navigateTab]
+  );
+
+  const handleOpenOcrInViewer = useCallback(
+    ({ blob, fileName, pages, fullText }) => {
+      if (!blob) return;
+      const safeName = fileName || 'searchable-document.pdf';
+      const searchableFile = new File([blob], safeName, { type: 'application/pdf' });
+      setSharedPdfFile(searchableFile);
+      setOcrViewerPayload({
+        fileName: safeName,
+        pages: pages || [],
+        fullText: fullText || '',
+      });
+      navigateTab('viewer');
+      setTimeout(scrollToWorkspace, 80);
+    },
+    [navigateTab, scrollToWorkspace]
   );
 
   useEffect(() => {
@@ -297,6 +315,7 @@ export default function App() {
 
         if (!cancelled) {
           setSharedPdfFile(file);
+          setOcrViewerPayload(null);
           window.history.replaceState({}, '', window.location.pathname);
           setTimeout(scrollToWorkspace, 100);
         }
@@ -381,6 +400,7 @@ export default function App() {
     setUser(null);
     setIsPro(false);
     setShowUpgradeModal(false);
+    setOcrViewerPayload(null);
     setActiveTab('viewer');
     setQuota({ loading: false, usedToday: 0, dailyLimit: 3, remaining: 3 });
   };
@@ -700,6 +720,8 @@ export default function App() {
                   user={user}
                   isPro={isPro}
                   initialFile={sharedPdfFile}
+                  ocrPages={ocrViewerPayload?.pages || []}
+                  ocrFullText={ocrViewerPayload?.fullText || ''}
                   onRequireAuth={() => handleRequireAuth('viewer')}
                   onOperationComplete={refreshQuota}
                   onQuotaExceeded={handleQuotaExceeded}
@@ -766,6 +788,7 @@ export default function App() {
                   onRequireAuth={() => handleRequireAuth('ocr')}
                   onOperationComplete={refreshQuota}
                   onQuotaExceeded={handleQuotaExceeded}
+                  onOpenInViewer={handleOpenOcrInViewer}
                 />
               )}
               {activeTab === 'billing' && (

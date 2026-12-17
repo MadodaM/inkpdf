@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import { createWorker } from 'tesseract.js';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import { ScanText, Search, Download, Copy, Check, AlertTriangle } from 'lucide-react';
+import { ScanText, Search, Download, Copy, Check, AlertTriangle, Eye } from 'lucide-react';
 
 // Configure pdfjs-dist worker automatically for Vite / ESM builds
 if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -39,6 +39,7 @@ export default function PdfOcr({
   onRequireAuth,
   onOperationComplete,
   onQuotaExceeded,
+  onOpenInViewer,
 }) {
   const [file, setFile] = useState(initialFile);
   const [pageCount, setPageCount] = useState(null);
@@ -52,6 +53,7 @@ export default function PdfOcr({
   const [searchQuery, setSearchQuery] = useState('');
   const [copied, setCopied] = useState(false);
   const activeUrlRef = useRef('');
+  const resultBlobRef = useRef(null);
 
   useEffect(() => {
     if (initialFile) {
@@ -109,6 +111,7 @@ export default function PdfOcr({
       if (activeUrlRef.current) {
         URL.revokeObjectURL(activeUrlRef.current);
       }
+      resultBlobRef.current = null;
     };
   }, []);
 
@@ -152,6 +155,7 @@ export default function PdfOcr({
     setCopied(false);
     setPagesText([]);
     setFullText('');
+    resultBlobRef.current = null;
 
     if (resultUrl) {
       URL.revokeObjectURL(resultUrl);
@@ -285,12 +289,14 @@ export default function PdfOcr({
       const updatedBytes = await pdfLibDoc.save();
       const pdfBlob = new Blob([updatedBytes], { type: 'application/pdf' });
       const nextUrl = URL.createObjectURL(pdfBlob);
+      const nextFullText = pageResults
+        .map((p) => `--- Page ${p.pageNumber} ---\n${p.text}`)
+        .join('\n\n');
 
+      resultBlobRef.current = pdfBlob;
       setResultUrl(nextUrl);
       setPagesText(pageResults);
-      setFullText(
-        pageResults.map((p) => `--- Page ${p.pageNumber} ---\n${p.text}`).join('\n\n')
-      );
+      setFullText(nextFullText);
     } catch (err) {
       setError(err?.message || 'OCR processing failed.');
     } finally {
@@ -406,6 +412,24 @@ export default function PdfOcr({
             <Download className="w-4 h-4" />
             <span>Download Searchable PDF</span>
           </a>
+        )}
+
+        {resultUrl && onOpenInViewer && resultBlobRef.current && (
+          <button
+            type="button"
+            onClick={() =>
+              onOpenInViewer({
+                blob: resultBlobRef.current,
+                fileName: downloadName,
+                pages: pagesText,
+                fullText,
+              })
+            }
+            className="inline-flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold transition"
+          >
+            <Eye className="w-4 h-4" />
+            <span>Open in Viewer</span>
+          </button>
         )}
 
         {fullText && (
