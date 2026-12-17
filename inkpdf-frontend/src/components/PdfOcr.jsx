@@ -1,13 +1,40 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import * as pdfjsLib from 'pdfjs-dist';
+import { createWorker } from 'tesseract.js';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { ScanText, Search, Download, Copy, Check } from 'lucide-react';
-import { runSearchablePdfOcr, searchOcrPages } from '../utils/pdfOcr';
+
+// Configure pdfjs-dist worker automatically for Vite / ESM builds
+if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+    'pdfjs-dist/build/pdf.worker.min.mjs',
+    import.meta.url
+  ).toString();
+}
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
+
+function searchOcrPages(pages, query) {
+  const q = (query || '').trim().toLowerCase();
+  if (!q) return [];
+
+  return pages
+    .filter((p) => (p.text || '').toLowerCase().includes(q))
+    .map((p) => {
+      const lower = p.text.toLowerCase();
+      const idx = lower.indexOf(q);
+      const start = Math.max(0, idx - 45);
+      const end = Math.min(p.text.length, idx + q.length + 45);
+      return {
+        pageNumber: p.pageNumber,
+        snippet: `${start > 0 ? '...' : ''}${p.text.slice(start, end)}${end < p.text.length ? '...' : ''}`,
+      };
+    });
+}
 
 export default function PdfOcr({
   user,
   initialFile = null,
-  getPdfJsDocument,
   onRequireAuth,
   onOperationComplete,
   onQuotaExceeded,
@@ -22,6 +49,26 @@ export default function PdfOcr({
   const [fullText, setFullText] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [copied, setCopied] = useState(false);
+  const activeUrlRef = useRef('');
+
+  useEffect(() => {
+    if (initialFile) {
+      setFile(initialFile);
+      setError('');
+    }
+  }, [initialFile]);
+
+  useEffect(() => {
+    activeUrlRef.current = resultUrl;
+  }, [resultUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (activeUrlRef.current) {
+        URL.revokeObjectURL(activeUrlRef.current);
+      }
+    };
+  }, []);
 
   const authorizeFreeOcr = async () => {
     const token = localStorage.getItem('inkpdf_token');
@@ -61,33 +108,148 @@ export default function PdfOcr({
 
     setError('');
     setCopied(false);
+    setPagesText([]);
+    setFullText('');
+
     if (resultUrl) {
       URL.revokeObjectURL(resultUrl);
       setResultUrl('');
     }
+
+    let ocrWorker = null;
+    let pdfJsDoc = null;
 
     try {
       const allowed = await authorizeFreeOcr();
       if (!allowed) return;
 
       setRunning(true);
-      setProgress({ percent: 2, stage: 'Preparing PDF pages...' });
+      setProgress({ percent: 3, stage: 'Loading PDF document...' });
 
-      const output = await runSearchablePdfOcr(file, {
-        getPdfJsDocument,
-        lang,
-        scale: 2,
-        skipIfTextExists: true,
-        onProgress: (p) => setProgress(p),
-      });
+      const sourceBuffer = await file.arrayBuffer();
+      const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(sourceBuffer) });
+      pdfJsDoc = await loadingTask.promise;
+      const totalPages = pdfJsDoc.numPages;
 
-      const nextUrl = URL.createObjectURL(output.pdfBlob);
+      const pdfLibDoc = await PDFDocument.load(sourceBuffer);
+      const font = await pdfLibDoc.embedFont(StandardFonts.Helvetica);
+
+      const pageResults = [];
+      const renderScale = 2;
+
+      const ensureWorker = async () => {
+        if (!ocrWorker) {
+          setProgress({
+            page: 1,
+            totalPages,
+            stage: 'Initializing Tesseract OCR engine...',
+            percent: 8,
+          });
+          ocrWorker = await createWorker(lang);
+        }
+        return ocrWorker;
+      };
+
+      for (let pageNum = 1; pageNum <= totalPages; pageNum++) {
+        const page = await pdfJsDoc.getPage(pageNum);
+        const baseViewport = page.getViewport({ scale: 1 });
+
+        const textContent = await page.getTextContent();
+        const existingText = textContent.items
+          .map((item) => ('str' in item ? item.str : ''))
+          .join(' ')
+          .trim();
+
+        if (existingText.length > 15) {
+          pageResults.push({ pageNumber: pageNum, text: existingText, skippedOcr: true });
+          setProgress({
+            page: pageNum,
+            totalPages,
+            stage: `Page ${pageNum}/${totalPages}: native text already present`,
+            percent: Math.round((pageNum / totalPages) * 100),
+          });
+          continue;
+        }
+
+        const renderViewport = page.getViewport({ scale: renderScale });
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.ceil(renderViewport.width);
+        canvas.height = Math.ceil(renderViewport.height);
+
+        const ctx = canvas.getContext('2d');
+        await page.render({ canvasContext: ctx, viewport: renderViewport }).promise;
+
+        const worker = await ensureWorker();
+        const {
+          data: { text: rawText },
+        } = await worker.recognize(canvas);
+
+        // Release canvas buffer immediately
+        canvas.width = 0;
+        canvas.height = 0;
+
+        const cleanedText = (rawText || '').replace(/\s+/g, ' ').trim();
+        pageResults.push({ pageNumber: pageNum, text: cleanedText, skippedOcr: false });
+
+        const targetPdfPage = pdfLibDoc.getPage(pageNum - 1);
+        if (cleanedText && targetPdfPage) {
+          const lines = (rawText || '')
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean);
+
+          const pageHeight = baseViewport.height;
+          const topMargin = 28;
+          const lineHeight = Math.max(
+            8,
+            Math.min(12, (pageHeight - topMargin * 2) / Math.max(lines.length, 1))
+          );
+
+          lines.forEach((line, idx) => {
+            const yPos = pageHeight - topMargin - idx * lineHeight;
+            if (yPos < 16) return;
+
+            const safeLine = line.replace(/[^\x20-\x7E]/g, ' ').slice(0, 140);
+            if (!safeLine.trim()) return;
+
+            const fontSize = Math.min(10, Math.max(6, lineHeight * 0.75));
+            targetPdfPage.drawText(safeLine, {
+              x: 24,
+              y: yPos,
+              size: fontSize,
+              font,
+              color: rgb(0, 0, 0),
+              opacity: 0,
+            });
+          });
+        }
+
+        setProgress({
+          page: pageNum,
+          totalPages,
+          stage: `Recognized page ${pageNum} of ${totalPages}`,
+          percent: Math.round((pageNum / totalPages) * 100),
+        });
+      }
+
+      const updatedBytes = await pdfLibDoc.save();
+      const pdfBlob = new Blob([updatedBytes], { type: 'application/pdf' });
+      const nextUrl = URL.createObjectURL(pdfBlob);
+
       setResultUrl(nextUrl);
-      setPagesText(output.pages);
-      setFullText(output.fullText);
+      setPagesText(pageResults);
+      setFullText(
+        pageResults.map((p) => `--- Page ${p.pageNumber} ---\n${p.text}`).join('\n\n')
+      );
     } catch (err) {
       setError(err?.message || 'OCR processing failed.');
     } finally {
+      if (ocrWorker) {
+        await ocrWorker.terminate().catch(() => {});
+      }
+      if (pdfJsDoc && typeof pdfJsDoc.destroy === 'function') {
+        await pdfJsDoc.destroy().catch(() => {});
+      }
       setRunning(false);
     }
   };
@@ -120,7 +282,7 @@ export default function PdfOcr({
           </div>
         </div>
         <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-          Free • 1 op / 3 daily
+          Free • 3 ops / 24h
         </span>
       </div>
 
@@ -227,7 +389,10 @@ export default function PdfOcr({
                 {matches.length} {matches.length === 1 ? 'page' : 'pages'} matched
               </div>
               {matches.map((m) => (
-                <div key={m.pageNumber} className="p-2.5 rounded-lg bg-amber-50/70 border border-amber-200 text-xs">
+                <div
+                  key={m.pageNumber}
+                  className="p-2.5 rounded-lg bg-amber-50/70 border border-amber-200 text-xs"
+                >
                   <span className="font-bold text-amber-900">Page {m.pageNumber}: </span>
                   <span className="text-slate-700">{m.snippet}</span>
                 </div>
