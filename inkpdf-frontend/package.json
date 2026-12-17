@@ -18,6 +18,7 @@
     "pdfjs-dist": "^6.5.438",
     "react": "^18.x.x",
     "react-dom": "^18.x.x",
+    "tesseract.js": "^7.0.0",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {

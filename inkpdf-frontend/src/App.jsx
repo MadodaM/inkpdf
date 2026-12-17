@@ -6,6 +6,7 @@ import {
   Scissors,
   Minimize2,
   RefreshCw,
+  ScanText,
   ShieldCheck,
   Sparkles,
   ArrowRight,
@@ -17,6 +18,7 @@ import PdfSigner from './components/PdfSigner';
 import PdfSplitter from './components/PdfSplitter';
 import PdfCompressor from './components/PdfCompressor';
 import PdfConverter from './components/PdfConverter';
+import PdfOcr from './components/PdfOcr';
 import PrivacyModal from './components/PrivacyModal';
 import UpgradeModal from './components/UpgradeModal';
 import AccountSettings from './components/AccountSettings';
@@ -39,6 +41,7 @@ const PATH_TO_TAB = {
   '/word-to-pdf': 'converter',
   '/pdf-to-word': 'converter',
   '/webpage-to-pdf': 'converter',
+  '/ocr': 'ocr',
 };
 
 const TAB_TO_PATH = {
@@ -46,6 +49,7 @@ const TAB_TO_PATH = {
   privacy: '/privacy',
   refunds: '/refunds',
   converter: '/convert',
+  ocr: '/ocr',
 };
 
 const QUERY_TOOL_TO_TAB = {
@@ -67,6 +71,8 @@ const QUERY_TOOL_TO_TAB = {
   'office-to-pdf': 'converter',
   'url-to-pdf': 'converter',
   'pdf-to-office': 'converter',
+  ocr: 'ocr',
+  'searchable-pdf': 'ocr',
 };
 
 const CONVERSION_MODES = new Set([
@@ -147,6 +153,15 @@ const TOOL_CARDS = [
     badgeStyle: 'bg-sky-50 text-sky-700 border-sky-200',
     description: 'Convert between PDF, JPG/PNG images, Word/Excel, web pages, and Office files.',
     Icon: RefreshCw,
+    pro: false,
+  },
+  {
+    id: 'ocr',
+    title: 'OCR Searchable PDF',
+    badge: 'Free • 3/day',
+    badgeStyle: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    description: 'Turn scanned or image-based PDFs into selectable, searchable text in your browser.',
+    Icon: ScanText,
     pro: false,
   },
 ];
@@ -476,6 +491,15 @@ export default function App() {
                   </button>
                   <button
                     type="button"
+                    onClick={() => navigateTab('ocr')}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
+                      activeTab === 'ocr' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    OCR
+                  </button>
+                  <button
+                    type="button"
                     onClick={() => navigateTab('billing')}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'billing' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
@@ -586,7 +610,7 @@ export default function App() {
                         Every PDF tool you need, <span className="text-indigo-600">fast and private.</span>
                       </h1>
                       <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
-                        View, sign, merge, split, compress, and convert PDFs with zero clutter. Start free with{' '}
+                        View, sign, merge, split, compress, convert, and OCR PDFs with zero clutter. Start free with{' '}
                         <strong className="text-slate-800">3 operations every 24 hours</strong>, or unlock unlimited Pro tools for{' '}
                         <strong className="text-indigo-600">R150/month</strong>.
                       </p>
@@ -731,6 +755,15 @@ export default function App() {
                   initialFile={sharedPdfFile}
                   initialMode={converterMode}
                   onRequireAuth={() => handleRequireAuth('converter')}
+                  onOperationComplete={refreshQuota}
+                  onQuotaExceeded={handleQuotaExceeded}
+                />
+              )}
+              {activeTab === 'ocr' && (
+                <PdfOcr
+                  user={user}
+                  initialFile={sharedPdfFile}
+                  onRequireAuth={() => handleRequireAuth('ocr')}
                   onOperationComplete={refreshQuota}
                   onQuotaExceeded={handleQuotaExceeded}
                 />

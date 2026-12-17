@@ -780,6 +780,7 @@ app.post('/api/usage/log', async (c) => {
       remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - nextUsed),
     });
   } catch (err) {
+    console.log('USAGE_LOG_500:', err?.message || String(err), 'CODE:', err?.code || 'none');
     if (client) await client.query('ROLLBACK').catch(() => {});
     return c.json({ error: 'Failed to record usage quota.' }, 500);
   } finally {
