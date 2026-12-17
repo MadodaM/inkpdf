@@ -55,7 +55,7 @@ export default function PdfCompressor({
     try {
       await trackPdfOperation('compress');
 
-      const optimizedBytes = await compressPDF(pdfBytes, {
+      const optimizedBytes = await compressPDF(pdfBytes.slice(), {
         stripMetadata,
         useObjectStreams: true,
       });

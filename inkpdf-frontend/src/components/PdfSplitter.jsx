@@ -29,18 +29,23 @@ export default function PdfSplitter({
     setFileName(file.name);
     setSuccess(false);
 
+    let loadedPdf = null;
     try {
       const buffer = await file.arrayBuffer();
       const bytes = new Uint8Array(buffer);
       setPdfBytes(bytes);
 
       // Pass a copy of the buffer to pdfjs so worker transfer doesn't detach pdfBytes
-      const loadedPdf = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+      loadedPdf = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
       setTotalPages(loadedPdf.numPages);
       setPageRange(`1-${loadedPdf.numPages}`);
     } catch (err) {
       console.error('Error loading PDF for splitting:', err);
       alert('Failed to load PDF.');
+    } finally {
+      if (loadedPdf && typeof loadedPdf.destroy === 'function') {
+        await loadedPdf.destroy().catch(() => {});
+      }
     }
   }, []);
 
@@ -109,7 +114,7 @@ export default function PdfSplitter({
 
       try {
         await trackPdfOperation('split');
-        const extractedBytes = await extractPages(pdfBytes, indices);
+        const extractedBytes = await extractPages(pdfBytes.slice(), indices);
         downloadPdf(extractedBytes, `Extracted-${fileName}`);
         setSuccess(true);
         onOperationComplete?.();
@@ -137,7 +142,7 @@ export default function PdfSplitter({
       await trackPdfOperation('split');
 
       for (let i = 0; i < totalPages; i++) {
-        const extractedBytes = await extractPages(pdfBytes, [i]);
+        const extractedBytes = await extractPages(pdfBytes.slice(), [i]);
         downloadPdf(extractedBytes, `Page-${i + 1}-${fileName}`);
         if (i < totalPages - 1) {
           await new Promise((resolve) => setTimeout(resolve, 120));

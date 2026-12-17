@@ -6,13 +6,15 @@ function isByteView(value) {
 
 async function toUint8Array(input) {
   if (input instanceof Uint8Array) {
-    return input;
+    return new Uint8Array(input.slice());
   }
   if (isByteView(input)) {
-    return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    const start = input.byteOffset;
+    const end = start + input.byteLength;
+    return new Uint8Array(input.buffer.slice(start, end));
   }
   if (input instanceof ArrayBuffer) {
-    return new Uint8Array(input);
+    return new Uint8Array(input.slice(0));
   }
   if (typeof input?.arrayBuffer === 'function') {
     return new Uint8Array(await input.arrayBuffer());
