@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import { createWorker } from 'tesseract.js';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import { ScanText, Search, Download, Copy, Check } from 'lucide-react';
+import { ScanText, Search, Download, Copy, Check, AlertTriangle } from 'lucide-react';
 
 // Configure pdfjs-dist worker automatically for Vite / ESM builds
 if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -13,6 +13,7 @@ if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
 }
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
+const FREE_OCR_MAX_PAGES = 10;
 
 function searchOcrPages(pages, query) {
   const q = (query || '').trim().toLowerCase();
@@ -40,6 +41,7 @@ export default function PdfOcr({
   onQuotaExceeded,
 }) {
   const [file, setFile] = useState(initialFile);
+  const [pageCount, setPageCount] = useState(null);
   const [lang, setLang] = useState('eng');
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState({ percent: 0, stage: '' });
@@ -57,6 +59,46 @@ export default function PdfOcr({
       setError('');
     }
   }, [initialFile]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function inspectPages() {
+      if (!file) {
+        setPageCount(null);
+        return;
+      }
+
+      let doc = null;
+      try {
+        const buffer = await file.arrayBuffer();
+        doc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
+        if (!cancelled) {
+          setPageCount(doc.numPages);
+          if (doc.numPages > FREE_OCR_MAX_PAGES) {
+            setError(
+              `Free-tier browser OCR is limited to ${FREE_OCR_MAX_PAGES} pages per run (this file has ${doc.numPages} pages). Split or extract up to ${FREE_OCR_MAX_PAGES} pages first.`
+            );
+          } else {
+            setError('');
+          }
+        }
+      } catch {
+        if (!cancelled) {
+          setPageCount(null);
+        }
+      } finally {
+        if (doc && typeof doc.destroy === 'function') {
+          await doc.destroy().catch(() => {});
+        }
+      }
+    }
+
+    inspectPages();
+    return () => {
+      cancelled = true;
+    };
+  }, [file]);
 
   useEffect(() => {
     activeUrlRef.current = resultUrl;
@@ -120,16 +162,25 @@ export default function PdfOcr({
     let pdfJsDoc = null;
 
     try {
-      const allowed = await authorizeFreeOcr();
-      if (!allowed) return;
-
-      setRunning(true);
-      setProgress({ percent: 3, stage: 'Loading PDF document...' });
-
       const sourceBuffer = await file.arrayBuffer();
       const loadingTask = pdfjsLib.getDocument({ data: new Uint8Array(sourceBuffer) });
       pdfJsDoc = await loadingTask.promise;
       const totalPages = pdfJsDoc.numPages;
+      setPageCount(totalPages);
+
+      // Enforce 10-page limit before consuming quota or running WASM OCR
+      if (totalPages > FREE_OCR_MAX_PAGES) {
+        setError(
+          `Free-tier browser OCR supports up to ${FREE_OCR_MAX_PAGES} pages per run. This PDF has ${totalPages} pages—please select a document with ${FREE_OCR_MAX_PAGES} pages or fewer.`
+        );
+        return;
+      }
+
+      const allowed = await authorizeFreeOcr();
+      if (!allowed) return;
+
+      setRunning(true);
+      setProgress({ percent: 3, stage: 'Preparing PDF pages...' });
 
       const pdfLibDoc = await PDFDocument.load(sourceBuffer);
       const font = await pdfLibDoc.embedFont(StandardFonts.Helvetica);
@@ -184,7 +235,6 @@ export default function PdfOcr({
           data: { text: rawText },
         } = await worker.recognize(canvas);
 
-        // Release canvas buffer immediately
         canvas.width = 0;
         canvas.height = 0;
 
@@ -267,6 +317,8 @@ export default function PdfOcr({
     ? `${file.name.replace(/\.pdf$/i, '')}-searchable.pdf`
     : 'searchable-document.pdf';
 
+  const exceedsPageLimit = typeof pageCount === 'number' && pageCount > FREE_OCR_MAX_PAGES;
+
   return (
     <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -282,13 +334,28 @@ export default function PdfOcr({
           </div>
         </div>
         <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-          Free • 3 ops / 24h
+          Free • Max {FREE_OCR_MAX_PAGES} pages • 3 ops / 24h
         </span>
+      </div>
+
+      {/* Clear Free-Tier Browser OCR Warning */}
+      <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50/80 border border-amber-200 text-xs text-amber-900">
+        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+        <div className="space-y-0.5">
+          <p className="font-semibold">Free-Tier Browser OCR Limit: Up to {FREE_OCR_MAX_PAGES} pages per run</p>
+          <p className="text-amber-800 leading-relaxed">
+            OCR runs locally in your browser using WebAssembly and canvas rendering. Keep scans to{' '}
+            <strong>{FREE_OCR_MAX_PAGES} pages or fewer</strong> to avoid high browser memory usage or slowdowns on mobile/low-RAM devices.
+          </p>
+        </div>
       </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <label className="sm:col-span-2 flex flex-col gap-1 text-xs font-semibold text-slate-700">
-          <span>Scanned PDF File</span>
+          <span>
+            Scanned PDF File
+            {typeof pageCount === 'number' ? ` (${pageCount} ${pageCount === 1 ? 'page' : 'pages'})` : ''}
+          </span>
           <input
             type="file"
             accept="application/pdf,.pdf"
@@ -320,10 +387,14 @@ export default function PdfOcr({
         <button
           type="button"
           onClick={handleRunOcr}
-          disabled={running || !file}
+          disabled={running || !file || exceedsPageLimit}
           className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold transition"
         >
-          {running ? `Processing (${progress.percent}%)...` : 'Run OCR & Make Searchable'}
+          {running
+            ? `Processing (${progress.percent}%)...`
+            : exceedsPageLimit
+              ? `Exceeds ${FREE_OCR_MAX_PAGES}-Page Limit`
+              : 'Run OCR & Make Searchable'}
         </button>
 
         {resultUrl && (
