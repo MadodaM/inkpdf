@@ -26,15 +26,20 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-// Verify Paystack webhook HMAC-SHA512 signature using Web Crypto
-async function verifyPaystackSignature(rawBody, signatureHeader, secretKey) {
+// Verify Moment webhook HMAC-SHA256 signature using Web Crypto
+async function verifyMomentSignature(rawBody, signatureHeader, secretKey) {
   if (!rawBody || !signatureHeader || !secretKey) return false;
+
+  const cleanedSig = signatureHeader
+    .replace(/^sha256=/i, '')
+    .trim()
+    .toLowerCase();
 
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey(
     'raw',
     encoder.encode(secretKey),
-    { name: 'HMAC', hash: 'SHA-512' },
+    { name: 'HMAC', hash: 'SHA-256' },
     false,
     ['sign']
   );
@@ -44,7 +49,7 @@ async function verifyPaystackSignature(rawBody, signatureHeader, secretKey) {
     .map((b) => b.toString(16).padStart(2, '0'))
     .join('');
 
-  return timingSafeEqual(computedHex.toLowerCase(), signatureHeader.trim().toLowerCase());
+  return timingSafeEqual(computedHex, cleanedSig);
 }
 
 function isAllowedOrigin(origin, allowedList) {
@@ -788,10 +793,14 @@ app.post('/api/usage/log', async (c) => {
   }
 });
 
-// Paystack Checkout Session Endpoint (R150.00 ZAR / month)
+// Moment Checkout Session Endpoint (R150.00 ZAR / month)
 app.post('/api/create-checkout-session', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
+
+  if (!c.env.MOMENT_SECRET_KEY) {
+    return c.json({ error: 'Moment payment gateway is not configured' }, 501);
+  }
 
   let client;
   try {
@@ -804,42 +813,51 @@ app.post('/api/create-checkout-session', async (c) => {
     }
 
     const appOrigin = c.env.APP_URL || 'https://inkpdf.co';
+    const momentBaseUrl = c.env.MOMENT_API_BASE_URL || 'https://api.momentpay.net';
     const reference = `INKPDF-PRO-${payload.userId}-${Date.now()}`;
 
     const checkoutPayload = {
       email,
-      amount: 15000, // R150.00 in ZAR cents
+      amount: 15000, // R150.00 in ZAR cents — verify Moment amount units in docs
       currency: 'ZAR',
       reference,
       callback_url: `${appOrigin}/?payment=success`,
       metadata: {
         userId: String(payload.userId),
         plan: 'InkPDF Pro (ZAR)',
+        provider: 'moment',
         cancel_action: `${appOrigin}/?payment=cancelled`,
       },
     };
 
-    if (c.env.PAYSTACK_PLAN_CODE) {
-      checkoutPayload.plan = c.env.PAYSTACK_PLAN_CODE;
+    if (c.env.MOMENT_PLAN_CODE) {
+      checkoutPayload.plan = c.env.MOMENT_PLAN_CODE;
     }
 
-    const response = await fetch('https://api.paystack.co/transaction/initialize', {
+    const response = await fetch(`${momentBaseUrl}/v1/checkout/sessions`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${c.env.PAYSTACK_SECRET_KEY}`,
+        Authorization: `Bearer ${c.env.MOMENT_SECRET_KEY}`,
       },
       body: JSON.stringify(checkoutPayload),
     });
 
-    const data = await response.json();
-    if (!response.ok || !data.status || !data.data?.authorization_url) {
-      return c.json({ error: data.message || 'Failed to initialize Paystack payment' }, 500);
+    const data = await response.json().catch(() => ({}));
+    const checkoutUrl =
+      data.checkout_url || data.url || data.data?.checkout_url || data.data?.url;
+
+    if (!response.ok || !checkoutUrl) {
+      return c.json(
+        { error: data.message || data.error || 'Failed to initialize Moment payment' },
+        500
+      );
     }
 
     return c.json({
-      url: data.data.authorization_url,
-      reference: data.data.reference,
+      url: checkoutUrl,
+      reference: data.reference || data.data?.reference || reference,
+      provider: 'moment',
     });
   } catch (err) {
     return c.json({ error: 'Failed to create payment session.' }, 500);
@@ -848,15 +866,18 @@ app.post('/api/create-checkout-session', async (c) => {
   }
 });
 
-// Paystack Webhook Endpoint (HMAC-SHA512 verified)
+// Moment Webhook Endpoint (HMAC-SHA256 verified)
 app.post('/api/webhook', async (c) => {
   const rawBody = await c.req.text();
-  const signature = c.req.header('x-paystack-signature');
+  const signature =
+    c.req.header('x-moment-signature') ||
+    c.req.header('x-signature') ||
+    c.req.header('signature');
 
-  const isValid = await verifyPaystackSignature(
+  const isValid = await verifyMomentSignature(
     rawBody,
     signature,
-    c.env.PAYSTACK_SECRET_KEY
+    c.env.MOMENT_WEBHOOK_SECRET
   );
   if (!isValid) {
     return c.json({ error: 'Invalid webhook signature' }, 401);
@@ -869,18 +890,34 @@ app.post('/api/webhook', async (c) => {
     return c.json({ error: 'Invalid JSON payload' }, 400);
   }
 
+  const eventName = String(event.event || event.type || '').toLowerCase();
+  const txData = event.data || event.payload || {};
+
   let client;
   try {
     client = await getDb(c.env);
 
-    if (event.event === 'charge.success') {
-      const txData = event.data || {};
+    const isPaymentSucceeded =
+      eventName === 'charge.success' ||
+      eventName.includes('paid') ||
+      eventName.includes('succeeded') ||
+      eventName.includes('completed');
+
+    const isPaymentRevoked =
+      eventName === 'subscription.disable' ||
+      eventName === 'invoice.payment_failed' ||
+      eventName.includes('failed') ||
+      eventName.includes('cancelled') ||
+      eventName.includes('canceled') ||
+      eventName.includes('refunded');
+
+    if (isPaymentSucceeded) {
       const reference = txData.reference;
       const txId = txData.id ? String(txData.id) : reference;
       const parts = reference ? String(reference).split('-') : [];
       const userId = txData.metadata?.userId || parts[2];
 
-      if (userId && txData.currency === 'ZAR') {
+      if (userId && (!txData.currency || String(txData.currency).toUpperCase() === 'ZAR')) {
         await client.query(
           `INSERT INTO subscriptions (user_id, walletdoc_transaction_id, plan_type, status, current_period_end)
            VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days')
@@ -889,9 +926,10 @@ app.post('/api/webhook', async (c) => {
           [userId, txId, 'InkPDF Pro (ZAR)', 'active']
         );
       }
-    } else if (event.event === 'subscription.disable' || event.event === 'invoice.payment_failed') {
-      const subData = event.data || {};
-      const customerEmail = subData.customer?.email?.toLowerCase().trim();
+    } else if (isPaymentRevoked) {
+      const customerEmail = (txData.customer?.email || txData.email || '')
+        .toLowerCase()
+        .trim();
       if (customerEmail) {
         await client.query(
           `UPDATE subscriptions s
