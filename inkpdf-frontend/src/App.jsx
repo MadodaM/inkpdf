@@ -784,6 +784,7 @@ export default function App() {
               {activeTab === 'ocr' && (
                 <PdfOcr
                   user={user}
+                  isPro={isPro}
                   initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('ocr')}
                   onOperationComplete={refreshQuota}

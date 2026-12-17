@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import { createWorker } from 'tesseract.js';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import { ScanText, Search, Download, Copy, Check, AlertTriangle, Eye } from 'lucide-react';
+import { ScanText, Search, Download, Copy, Check, AlertTriangle, Eye, Sparkles } from 'lucide-react';
 
 // Configure pdfjs-dist worker automatically for Vite / ESM builds
 if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -35,6 +35,7 @@ function searchOcrPages(pages, query) {
 
 export default function PdfOcr({
   user,
+  isPro = false,
   initialFile = null,
   onRequireAuth,
   onOperationComplete,
@@ -77,9 +78,9 @@ export default function PdfOcr({
         doc = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
         if (!cancelled) {
           setPageCount(doc.numPages);
-          if (doc.numPages > FREE_OCR_MAX_PAGES) {
+          if (!isPro && doc.numPages > FREE_OCR_MAX_PAGES) {
             setError(
-              `Free-tier browser OCR is limited to ${FREE_OCR_MAX_PAGES} pages per run (this file has ${doc.numPages} pages). Split or extract up to ${FREE_OCR_MAX_PAGES} pages first.`
+              `Free-tier browser OCR is limited to ${FREE_OCR_MAX_PAGES} pages per run (this file has ${doc.numPages} pages). Upgrade to Pro (R150/mo) for unlimited pages or split up to ${FREE_OCR_MAX_PAGES} pages first.`
             );
           } else {
             setError('');
@@ -100,7 +101,7 @@ export default function PdfOcr({
     return () => {
       cancelled = true;
     };
-  }, [file]);
+  }, [file, isPro]);
 
   useEffect(() => {
     activeUrlRef.current = resultUrl;
@@ -116,6 +117,10 @@ export default function PdfOcr({
   }, []);
 
   const authorizeFreeOcr = async () => {
+    if (isPro) {
+      return true;
+    }
+
     const token = localStorage.getItem('inkpdf_token');
     if (!token || !user) {
       onRequireAuth?.('ocr');
@@ -172,10 +177,10 @@ export default function PdfOcr({
       const totalPages = pdfJsDoc.numPages;
       setPageCount(totalPages);
 
-      // Enforce 10-page limit before consuming quota or running WASM OCR
-      if (totalPages > FREE_OCR_MAX_PAGES) {
+      // Enforce 10-page limit for free-tier users only
+      if (!isPro && totalPages > FREE_OCR_MAX_PAGES) {
         setError(
-          `Free-tier browser OCR supports up to ${FREE_OCR_MAX_PAGES} pages per run. This PDF has ${totalPages} pages—please select a document with ${FREE_OCR_MAX_PAGES} pages or fewer.`
+          `Free-tier browser OCR supports up to ${FREE_OCR_MAX_PAGES} pages per run. This PDF has ${totalPages} pages—upgrade to Pro (R150/mo) for unlimited pages or select a document with ${FREE_OCR_MAX_PAGES} pages or fewer.`
         );
         return;
       }
@@ -323,7 +328,8 @@ export default function PdfOcr({
     ? `${file.name.replace(/\.pdf$/i, '')}-searchable.pdf`
     : 'searchable-document.pdf';
 
-  const exceedsPageLimit = typeof pageCount === 'number' && pageCount > FREE_OCR_MAX_PAGES;
+  const exceedsPageLimit =
+    !isPro && typeof pageCount === 'number' && pageCount > FREE_OCR_MAX_PAGES;
 
   return (
     <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-5">
@@ -333,28 +339,39 @@ export default function PdfOcr({
             <ScanText className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-lg font-bold text-slate-900">OCR Searchable PDF (Free Tier)</h2>
+            <h2 className="text-lg font-bold text-slate-900">
+              OCR Searchable PDF {isPro ? '(Pro Unlimited)' : '(Free Tier)'}
+            </h2>
             <p className="text-xs text-slate-500">
               Turns scanned PDFs into selectable, searchable text locally in your browser.
             </p>
           </div>
         </div>
-        <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-          Free • Max {FREE_OCR_MAX_PAGES} pages • 3 ops / 24h
-        </span>
+        {isPro ? (
+          <span className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Pro • Unlimited pages & ops</span>
+          </span>
+        ) : (
+          <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
+            Free • Max {FREE_OCR_MAX_PAGES} pages • 3 ops / 24h
+          </span>
+        )}
       </div>
 
-      {/* Clear Free-Tier Browser OCR Warning */}
-      <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50/80 border border-amber-200 text-xs text-amber-900">
-        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-        <div className="space-y-0.5">
-          <p className="font-semibold">Free-Tier Browser OCR Limit: Up to {FREE_OCR_MAX_PAGES} pages per run</p>
-          <p className="text-amber-800 leading-relaxed">
-            OCR runs locally in your browser using WebAssembly and canvas rendering. Keep scans to{' '}
-            <strong>{FREE_OCR_MAX_PAGES} pages or fewer</strong> to avoid high browser memory usage or slowdowns on mobile/low-RAM devices.
-          </p>
+      {/* Free-Tier Browser OCR Warning (Shown to Free Users Only) */}
+      {!isPro && (
+        <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50/80 border border-amber-200 text-xs text-amber-900">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+          <div className="space-y-0.5">
+            <p className="font-semibold">Free-Tier Browser OCR Limit: Up to {FREE_OCR_MAX_PAGES} pages per run</p>
+            <p className="text-amber-800 leading-relaxed">
+              OCR runs locally in your browser using WebAssembly and canvas rendering. Keep scans to{' '}
+              <strong>{FREE_OCR_MAX_PAGES} pages or fewer</strong> on Free to avoid high browser memory usage, or upgrade to Pro (R150/mo) for unlimited pages and operations.
+            </p>
+          </div>
         </div>
-      </div>
+      )}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <label className="sm:col-span-2 flex flex-col gap-1 text-xs font-semibold text-slate-700">
