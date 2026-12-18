@@ -181,6 +181,7 @@ export default function PdfViewer({
   ocrFullText = "",
   onFileSelect,
   isPro = false,
+  requireProForRedaction = true,
   maxSizeBytes = 25 * 1024 * 1024,
   freeLimits = DEFAULT_FREE_QUOTAS,
   usedPdfExportsCount = 0,
@@ -275,6 +276,7 @@ export default function PdfViewer({
   const noteQuotaExceeded =
     !isPro && !isEditingExistingNote && totalNotesCount >= maxNotes;
   const exportQuotaExceeded = !isPro && usedPdfExportsCount >= maxPdfExports;
+  const canUseRedactionPro = isPro || !requireProForRedaction;
 
   const currentOcrPage = Array.isArray(ocrPages)
     ? ocrPages.find((p) => p.pageNumber === pageNum)
@@ -314,6 +316,21 @@ export default function PdfViewer({
     [onQuotaExceeded, isPro, fileName, pageNum]
   );
 
+  const triggerRedactionPaywall = useCallback(
+    (feature = "burn_in_redaction") => {
+      onQuotaExceeded?.({
+        action: "redact_watermark",
+        feature,
+        tier: isPro ? "pro" : "free",
+        currentCount: totalRedactionsCount,
+        limit: 0,
+        fileName,
+        pageNum,
+      });
+    },
+    [onQuotaExceeded, isPro, totalRedactionsCount, fileName, pageNum]
+  );
+
   useEffect(() => {
     const onWindowDragOver = (e) => {
       e.preventDefault();
@@ -339,6 +356,10 @@ export default function PdfViewer({
       if (renderTaskRef.current) {
         renderTaskRef.current.cancel();
         renderTaskRef.current = null;
+      }
+
+      if (pdfDoc && typeof pdfDoc.destroy === "function") {
+        await pdfDoc.destroy().catch(() => {});
       }
 
       let bytesForPdfLib = null;
@@ -389,7 +410,7 @@ export default function PdfViewer({
     } finally {
       setIsLoading(false);
     }
-  }, []);
+  }, [pdfDoc]);
 
   useEffect(() => {
     if (!fileUrl) return;
@@ -561,6 +582,29 @@ export default function PdfViewer({
         ],
       }));
     }
+  };
+
+  const handleToggleRedactMode = () => {
+    if (!canUseRedactionPro) {
+      triggerRedactionPaywall("burn_in_redaction");
+      return;
+    }
+    setRedactMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setHighlightMode(false);
+        setDraftBox(null);
+      }
+      return next;
+    });
+  };
+
+  const handleApplyRolePresetGated = (presetId) => {
+    if (!canUseRedactionPro) {
+      triggerRedactionPaywall(`preset_${presetId}`);
+      return;
+    }
+    applyRolePreset(presetId);
   };
 
   const addHighlightsToCurrentPage = useCallback(
@@ -801,6 +845,7 @@ export default function PdfViewer({
 
       onPdfExported?.({
         fileName: outName,
+        mode: "annotated_pdf",
         totalHighlightsCount,
         totalNotesCount,
       });
@@ -817,6 +862,16 @@ export default function PdfViewer({
 
   const handleExportRedactedPdf = async () => {
     setError("");
+
+    const hasRedactionOrWatermark =
+      totalRedactionsCount > 0 ||
+      Boolean(watermarkConfig.enabled) ||
+      Boolean(stripMetadataOnRedact);
+
+    if (hasRedactionOrWatermark && !canUseRedactionPro) {
+      triggerRedactionPaywall("export_redacted_pdf");
+      return;
+    }
 
     if (exportQuotaExceeded) {
       triggerQuotaExceeded("export_pdf", usedPdfExportsCount, maxPdfExports);
@@ -854,8 +909,11 @@ export default function PdfViewer({
 
       onPdfExported?.({
         fileName: outName,
+        mode: "redact_watermark",
         redactedPages,
         totalRedactionsCount,
+        watermarkEnabled: Boolean(watermarkConfig.enabled),
+        metadataStripped: Boolean(stripMetadataOnRedact),
       });
       onOperationComplete?.();
     } catch (err) {
@@ -885,6 +943,10 @@ export default function PdfViewer({
     if (!pt) return;
 
     if (redactMode) {
+      if (!canUseRedactionPro) {
+        triggerRedactionPaywall("draw_redaction");
+        return;
+      }
       e.currentTarget.setPointerCapture?.(e.pointerId);
       setDraftRedaction({
         startX: pt.x,
@@ -1297,30 +1359,25 @@ export default function PdfViewer({
               <button
                 type="button"
                 aria-pressed={redactMode}
-                onClick={() => {
-                  setRedactMode((prev) => {
-                    const next = !prev;
-                    if (next) {
-                      setHighlightMode(false);
-                      setDraftBox(null);
-                    }
-                    return next;
-                  });
-                }}
+                onClick={handleToggleRedactMode}
                 className={`rounded px-2.5 py-1 font-semibold ${
                   redactMode
                     ? "bg-rose-600 text-white"
                     : "bg-slate-800 text-slate-200 hover:bg-slate-700"
                 }`}
               >
-                {redactMode ? "Redacting (ON)" : "Burn-In Redact"}
+                {!canUseRedactionPro
+                  ? "Pro: Burn-In Redact"
+                  : redactMode
+                  ? "Redacting (ON)"
+                  : "Burn-In Redact"}
               </button>
 
               {REDACTION_PRESETS.map((preset) => (
                 <button
                   key={preset.id}
                   type="button"
-                  onClick={() => applyRolePreset(preset.id)}
+                  onClick={() => handleApplyRolePresetGated(preset.id)}
                   className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 font-medium text-slate-200 hover:bg-slate-700"
                 >
                   {preset.label}
@@ -1340,13 +1397,17 @@ export default function PdfViewer({
               <input
                 type="text"
                 value={watermarkConfig.text}
-                onChange={(e) =>
+                onChange={(e) => {
+                  if (!canUseRedactionPro) {
+                    triggerRedactionPaywall("watermark");
+                    return;
+                  }
                   setWatermarkConfig((prev) => ({
                     ...prev,
                     enabled: true,
                     text: e.target.value,
-                  }))
-                }
+                  }));
+                }}
                 placeholder="Watermark text"
                 className="w-36 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-100"
               />
@@ -1355,12 +1416,16 @@ export default function PdfViewer({
                 <input
                   type="checkbox"
                   checked={watermarkConfig.enabled}
-                  onChange={(e) =>
+                  onChange={(e) => {
+                    if (!canUseRedactionPro) {
+                      triggerRedactionPaywall("watermark");
+                      return;
+                    }
                     setWatermarkConfig((prev) => ({
                       ...prev,
                       enabled: e.target.checked,
-                    }))
-                  }
+                    }));
+                  }}
                 />
                 <span>Watermark</span>
               </label>
@@ -1369,7 +1434,13 @@ export default function PdfViewer({
                 <input
                   type="checkbox"
                   checked={stripMetadataOnRedact}
-                  onChange={(e) => setStripMetadataOnRedact(e.target.checked)}
+                  onChange={(e) => {
+                    if (!canUseRedactionPro) {
+                      triggerRedactionPaywall("strip_metadata");
+                      return;
+                    }
+                    setStripMetadataOnRedact(e.target.checked);
+                  }}
                 />
                 <span>Strip meta</span>
               </label>
@@ -1405,9 +1476,17 @@ export default function PdfViewer({
                     !stripMetadataOnRedact)
                 }
                 onClick={handleExportRedactedPdf}
-                className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+                className={`rounded px-3 py-1 font-semibold text-white disabled:opacity-40 ${
+                  !canUseRedactionPro || exportQuotaExceeded
+                    ? "bg-amber-600 hover:bg-amber-500"
+                    : "bg-emerald-600 hover:bg-emerald-500"
+                }`}
               >
-                Burn-In &amp; Export
+                {!canUseRedactionPro
+                  ? "Pro: Burn-In & Export"
+                  : exportQuotaExceeded
+                  ? "Upgrade to Export"
+                  : "Burn-In & Export"}
               </button>
             </div>
           </div>

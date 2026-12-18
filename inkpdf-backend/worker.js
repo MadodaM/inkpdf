@@ -13,6 +13,13 @@ const MAX_CONVERT_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
 const PROXY_FETCH_TIMEOUT_MS = 12000;
 const CONVERT_TIMEOUT_MS = 30000;
 const ALLOWED_OFFICE_FORMATS = new Set(['docx', 'xlsx', 'pptx']);
+const PRO_ONLY_OPERATIONS = new Set([
+  'redact_watermark',
+  'burn_in_redact',
+  'blind_cv_redact',
+  'watermark_pdf',
+  'pdf_to_office',
+]);
 
 // Constant-time string comparison for HMAC verification
 function timingSafeEqual(a, b) {
@@ -409,7 +416,13 @@ app.post('/api/convert/pdf-to-office', async (c) => {
     const isPro = await isActiveProUser(c.env, payload.userId);
     if (!isPro) {
       return c.json(
-        { error: 'InkPDF Pro subscription is required for PDF to Word, Excel, or PowerPoint conversion.', code: 'PRO_REQUIRED' },
+        {
+          error: 'InkPDF Pro subscription is required for PDF to Word, Excel, or PowerPoint conversion.',
+          code: 'PRO_REQUIRED',
+          plan: 'InkPDF Pro (ZAR)',
+          amountZar: 150,
+          checkoutEndpoint: '/api/create-checkout-session',
+        },
         403
       );
     }
@@ -722,6 +735,7 @@ app.get('/api/usage/status', async (c) => {
 
     return c.json({
       isPro,
+      canUseRedaction: isPro,
       usedToday,
       dailyLimit,
       remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - usedToday),
@@ -733,7 +747,7 @@ app.get('/api/usage/status', async (c) => {
   }
 });
 
-// Record & Enforce 24-Hour Usage Quota
+// Record & Enforce 24-Hour Usage Quota + Pro-Only Operations
 app.post('/api/usage/log', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
@@ -748,6 +762,7 @@ app.post('/api/usage/log', async (c) => {
     typeof body.operation === 'string' && body.operation.trim()
       ? body.operation.trim().slice(0, 64)
       : 'pdf_operation';
+  const requiresPro = PRO_ONLY_OPERATIONS.has(operation);
 
   let client;
   try {
@@ -765,6 +780,23 @@ app.post('/api/usage/log', async (c) => {
     );
 
     const isPro = evaluateProSubscription(subRes.rows[0]);
+
+    if (requiresPro && !isPro) {
+      await client.query('ROLLBACK');
+      return c.json(
+        {
+          error:
+            'Burn-in redaction, blind-CV scrubbing, and watermarks require InkPDF Pro (R150/month ZAR).',
+          code: 'PRO_REQUIRED',
+          operation,
+          isPro: false,
+          plan: 'InkPDF Pro (ZAR)',
+          amountZar: 150,
+          checkoutEndpoint: '/api/create-checkout-session',
+        },
+        403
+      );
+    }
 
     const dailyLimit = 3;
     const usageRes = await client.query(
