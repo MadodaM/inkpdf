@@ -5,6 +5,7 @@ import {
   embedStandardsAnnotations,
   importAnnotationsFromPdfJs,
 } from "./pdfAnnotationsCodec";
+import { applyRedactionsAndWatermark } from "../utils/pdfRedactionWatermark";
 
 // Configure worker if your bundler doesn't inline it automatically
 if (
@@ -44,6 +45,39 @@ const HIGHLIGHT_COLORS = [
 const COLOR_MAP = Object.fromEntries(
   HIGHLIGHT_COLORS.map((c) => [c.id, c])
 );
+
+const REDACTION_PRESETS = [
+  {
+    id: "popia_id",
+    label: "POPIA ID / Account",
+    fill: "#000000",
+    labelText: "REDACTED",
+    watermark: {
+      enabled: true,
+      text: "FOR VIEWING ONLY • MANDATE COPY",
+      layout: "diagonal",
+      opacity: 0.14,
+      fontSize: 38,
+      color: "#0f172a",
+    },
+    stripMetadata: false,
+  },
+  {
+    id: "blind_cv",
+    label: "Blind CV Header",
+    fill: "#ffffff",
+    labelText: "CANDIDATE REDACTED",
+    watermark: {
+      enabled: true,
+      text: "BLIND SUBMISSION",
+      layout: "header",
+      opacity: 0.55,
+      fontSize: 12,
+      color: "#334155",
+    },
+    stripMetadata: true,
+  },
+];
 
 const DEFAULT_FREE_QUOTAS = {
   maxNotes: 5,
@@ -186,6 +220,23 @@ export default function PdfViewer({
   const [highlightsByPage, setHighlightsByPage] = useState({});
   const [draftBox, setDraftBox] = useState(null);
 
+  // Burn-in Redaction & Watermark state
+  const [redactMode, setRedactMode] = useState(false);
+  const [redactionFill, setRedactionFill] = useState("#000000");
+  const [redactionLabel, setRedactionLabel] = useState("REDACTED");
+  const [redactionsByPage, setRedactionsByPage] = useState({});
+  const [draftRedaction, setDraftRedaction] = useState(null);
+  const [stripMetadataOnRedact, setStripMetadataOnRedact] = useState(false);
+  const [watermarkConfig, setWatermarkConfig] = useState({
+    enabled: false,
+    text: "CONFIDENTIAL",
+    layout: "diagonal",
+    opacity: 0.16,
+    fontSize: 42,
+    color: "#0f172a",
+    pages: "all",
+  });
+
   // Tier 1 Note-Taking & Comments state
   const [notesPanelOpen, setNotesPanelOpen] = useState(true);
   const [notesByPage, setNotesByPage] = useState({});
@@ -201,10 +252,16 @@ export default function PdfViewer({
     freeLimits?.maxPdfExports ?? DEFAULT_FREE_QUOTAS.maxPdfExports;
 
   const currentPageHighlights = highlightsByPage[pageNum] || [];
+  const currentPageRedactions = redactionsByPage[pageNum] || [];
   const currentPageNotes = notesByPage[pageNum] || [];
   const activeColorStyle = COLOR_MAP[highlightColor] || HIGHLIGHT_COLORS[0];
 
   const totalHighlightsCount = Object.values(highlightsByPage).reduce(
+    (acc, arr) => acc + (arr?.length || 0),
+    0
+  );
+
+  const totalRedactionsCount = Object.values(redactionsByPage).reduce(
     (acc, arr) => acc + (arr?.length || 0),
     0
   );
@@ -288,16 +345,20 @@ export default function PdfViewer({
       let pdfJsInput = source;
 
       if (source instanceof Uint8Array) {
-        bytesForPdfLib = new Uint8Array(source);
-        pdfJsInput = { data: new Uint8Array(source) };
+        bytesForPdfLib = new Uint8Array(source.slice());
+        pdfJsInput = { data: new Uint8Array(source.slice()) };
+      } else if (source instanceof ArrayBuffer) {
+        const copy = source.slice(0);
+        bytesForPdfLib = new Uint8Array(copy);
+        pdfJsInput = { data: new Uint8Array(copy.slice(0)) };
       } else if (typeof source === "string") {
         const res = await fetch(source);
         if (!res.ok) {
           throw new Error(`Failed to fetch PDF (${res.status}).`);
         }
         const buf = await res.arrayBuffer();
-        bytesForPdfLib = new Uint8Array(buf);
-        pdfJsInput = { data: new Uint8Array(bytesForPdfLib) };
+        bytesForPdfLib = new Uint8Array(buf.slice(0));
+        pdfJsInput = { data: new Uint8Array(buf.slice(0)) };
       }
 
       const loadingTask = pdfjsLib.getDocument(pdfJsInput);
@@ -311,10 +372,12 @@ export default function PdfViewer({
       setPageNum(1);
       setRotation(0);
       setHighlightsByPage(imported.highlightsByPage || {});
+      setRedactionsByPage({});
       setNotesByPage(imported.notesByPage || {});
       setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
       setNoteDraftText("");
       setDraftBox(null);
+      setDraftRedaction(null);
       setFileName(label);
     } catch (err) {
       if (err?.name !== "RenderingCancelledException") {
@@ -464,6 +527,41 @@ export default function PdfViewer({
       }
     };
   }, [pdfDoc, pageNum, scale, rotation]);
+
+  const applyRolePreset = (presetId) => {
+    const preset = REDACTION_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+
+    setHighlightMode(false);
+    setDraftBox(null);
+    setRedactMode(true);
+    setRedactionFill(preset.fill);
+    setRedactionLabel(preset.labelText);
+    setStripMetadataOnRedact(preset.stripMetadata);
+    setWatermarkConfig((prev) => ({
+      ...prev,
+      ...preset.watermark,
+      pages: "all",
+    }));
+
+    if (preset.id === "blind_cv") {
+      setRedactionsByPage((prev) => ({
+        ...prev,
+        [pageNum]: [
+          ...(prev[pageNum] || []),
+          {
+            id: `${Date.now()}-${pageNum}-cv-hdr`,
+            x: 0.04,
+            y: 0.03,
+            w: 0.92,
+            h: 0.14,
+            fill: "#ffffff",
+            label: "CANDIDATE REDACTED",
+          },
+        ],
+      }));
+    }
+  };
 
   const addHighlightsToCurrentPage = useCallback(
     (rects, color = highlightColor) => {
@@ -679,7 +777,7 @@ export default function PdfViewer({
 
     setIsExporting(true);
     try {
-      const pdfLibDoc = await PDFDocument.load(new Uint8Array(sourceBytes));
+      const pdfLibDoc = await PDFDocument.load(new Uint8Array(sourceBytes.slice()));
       embedStandardsAnnotations(pdfLibDoc, {
         highlightsByPage,
         notesByPage,
@@ -717,6 +815,56 @@ export default function PdfViewer({
     }
   };
 
+  const handleExportRedactedPdf = async () => {
+    setError("");
+
+    if (exportQuotaExceeded) {
+      triggerQuotaExceeded("export_pdf", usedPdfExportsCount, maxPdfExports);
+      return;
+    }
+
+    if (!sourceBytes) {
+      setError("Original PDF bytes are unavailable for redaction export.");
+      return;
+    }
+
+    setIsExporting(true);
+    try {
+      const { bytes, redactedPages } = await applyRedactionsAndWatermark(
+        new Uint8Array(sourceBytes.slice()),
+        {
+          redactionsByPage,
+          watermark: watermarkConfig,
+          stripMetadata: stripMetadataOnRedact,
+        }
+      );
+
+      const blob = new Blob([bytes], { type: "application/pdf" });
+      const blobUrl = URL.createObjectURL(blob);
+      const baseName = (fileName || "document.pdf").replace(/\.pdf$/i, "");
+      const outName = `${baseName}-redacted.pdf`;
+
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = outName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+
+      onPdfExported?.({
+        fileName: outName,
+        redactedPages,
+        totalRedactionsCount,
+      });
+      onOperationComplete?.();
+    } catch (err) {
+      setError(err?.message || "Failed to burn in redactions and export PDF.");
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const getRelativePoint = (e) => {
     const rect = pageStageRef.current?.getBoundingClientRect();
     if (!rect || rect.width === 0 || rect.height === 0) return null;
@@ -729,12 +877,27 @@ export default function PdfViewer({
   };
 
   const handleStagePointerDown = (e) => {
-    if (!highlightMode || e.button !== 0) return;
+    if (e.button !== 0) return;
     if (e.target && e.target.tagName === "SPAN") {
       return;
     }
     const pt = getRelativePoint(e);
     if (!pt) return;
+
+    if (redactMode) {
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+      setDraftRedaction({
+        startX: pt.x,
+        startY: pt.y,
+        x: pt.x,
+        y: pt.y,
+        w: 0,
+        h: 0,
+      });
+      return;
+    }
+
+    if (!highlightMode) return;
     e.currentTarget.setPointerCapture?.(e.pointerId);
     setDraftBox({
       startX: pt.x,
@@ -747,9 +910,21 @@ export default function PdfViewer({
   };
 
   const handleStagePointerMove = (e) => {
-    if (!highlightMode || !draftBox) return;
     const pt = getRelativePoint(e);
     if (!pt) return;
+
+    if (redactMode && draftRedaction) {
+      setDraftRedaction((prev) => ({
+        ...prev,
+        x: Math.min(prev.startX, pt.x),
+        y: Math.min(prev.startY, pt.y),
+        w: Math.abs(pt.x - prev.startX),
+        h: Math.abs(pt.y - prev.startY),
+      }));
+      return;
+    }
+
+    if (!highlightMode || !draftBox) return;
     setDraftBox((prev) => ({
       ...prev,
       x: Math.min(prev.startX, pt.x),
@@ -760,6 +935,36 @@ export default function PdfViewer({
   };
 
   const handleStagePointerUp = (e) => {
+    if (redactMode && draftRedaction) {
+      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+      const rect = pageStageRef.current?.getBoundingClientRect();
+      if (
+        rect &&
+        rect.width > 0 &&
+        rect.height > 0 &&
+        draftRedaction.w > 6 &&
+        draftRedaction.h > 4
+      ) {
+        const entry = {
+          id: `${Date.now()}-${pageNum}-${Math.random().toString(36).slice(2, 7)}`,
+          x: draftRedaction.x / rect.width,
+          y: draftRedaction.y / rect.height,
+          w: draftRedaction.w / rect.width,
+          h: draftRedaction.h / rect.height,
+          fill: redactionFill,
+          label: redactionLabel.trim(),
+        };
+        setRedactionsByPage((prev) => ({
+          ...prev,
+          [pageNum]: [...(prev[pageNum] || []), entry],
+        }));
+      }
+      setDraftRedaction(null);
+      return;
+    }
+
     if (!highlightMode) return;
 
     if (draftBox) {
@@ -1032,59 +1237,38 @@ export default function PdfViewer({
                 type="button"
                 aria-pressed={highlightMode}
                 onClick={() => {
-                  setHighlightMode((prev) => !prev);
-                  setDraftBox(null);
+                  setHighlightMode((prev) => {
+                    const next = !prev;
+                    if (next) setRedactMode(false);
+                    return next;
+                  });
                 }}
-                className={`rounded-md border px-3 py-1 font-semibold transition ${
+                className={`rounded px-2.5 py-1 font-semibold ${
                   highlightMode
-                    ? "border-amber-500 bg-amber-400 text-slate-950 shadow-2xs"
-                    : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"
+                    ? "bg-amber-500 text-white"
+                    : "border border-slate-300 bg-white text-slate-700"
                 }`}
               >
-                {highlightMode
-                  ? "Highlight Mode: ON"
-                  : "Highlight Mode: OFF"}
+                {highlightMode ? "Highlighting (ON)" : "Highlight Text"}
               </button>
 
-              <div
-                className="flex items-center gap-1.5 pl-1"
-                role="group"
-                aria-label="Highlight color"
-              >
-                <span className="text-slate-500">Color:</span>
-                {HIGHLIGHT_COLORS.map((c) => {
-                  const selected = highlightColor === c.id;
-                  return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      title={c.label}
-                      aria-label={c.label}
-                      aria-pressed={selected}
-                      onClick={() => setHighlightColor(c.id)}
-                      className={`h-5 w-5 rounded-full border-2 transition ${
-                        c.swatchClass
-                      } ${
-                        selected
-                          ? "scale-110 ring-2 ring-slate-900 ring-offset-1"
-                          : "opacity-75 hover:opacity-100"
-                      }`}
-                    />
-                  );
-                })}
-              </div>
-            </div>
+              {HIGHLIGHT_COLORS.map((c) => (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setHighlightColor(c.id)}
+                  className={`h-5 w-5 rounded-full border ${c.swatchClass} ${
+                    highlightColor === c.id ? "ring-2 ring-indigo-600" : ""
+                  }`}
+                  title={c.label}
+                />
+              ))}
 
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-slate-500">
-                Page highlights: <strong>{currentPageHighlights.length}</strong>{" "}
-                · Total: <strong>{totalHighlightsCount}</strong>
-              </span>
               <button
                 type="button"
                 disabled={currentPageHighlights.length === 0}
                 onClick={handleUndoHighlight}
-                className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 disabled:opacity-40"
               >
                 Undo
               </button>
@@ -1092,7 +1276,7 @@ export default function PdfViewer({
                 type="button"
                 disabled={currentPageHighlights.length === 0}
                 onClick={handleClearPageHighlights}
-                className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40"
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 disabled:opacity-40"
               >
                 Clear Page
               </button>
@@ -1100,323 +1284,377 @@ export default function PdfViewer({
                 type="button"
                 disabled={totalHighlightsCount === 0}
                 onClick={handleClearAllHighlights}
-                className="rounded border border-rose-200 bg-rose-50 px-2 py-1 font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-40"
+                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 disabled:opacity-40"
               >
-                Clear All
+                Clear All ({totalHighlightsCount})
               </button>
             </div>
           </div>
 
-          {/* OCR Search & Page Jump Bar (when OCR pages are passed in) */}
-          {Array.isArray(ocrPages) && ocrPages.length > 0 && (
-            <div className="rounded-lg border border-indigo-200 bg-indigo-50/40 p-3 space-y-2.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-semibold text-indigo-900">
-                  OCR Text Index ({ocrPages.length} pages)
-                </span>
-                <div className="flex items-center gap-2">
-                  {currentOcrPage?.text && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        handleStartNewPageNote(
-                          `OCR Page ${pageNum}: ${currentOcrPage.text.slice(0, 240)}`
-                        )
-                      }
-                      className="rounded border border-indigo-300 bg-white px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-50"
-                    >
-                      Add Page OCR to Note
-                    </button>
-                  )}
-                  {ocrFullText && (
-                    <button
-                      type="button"
-                      onClick={() => setShowFullOcrText((v) => !v)}
-                      className="rounded border border-indigo-300 bg-white px-2.5 py-1 font-medium text-indigo-700 hover:bg-indigo-50"
-                    >
-                      {showFullOcrText ? "Hide Full OCR Text" : "View Full OCR Text"}
-                    </button>
-                  )}
-                </div>
-              </div>
+          {/* Burn-In Redaction, Presets & Watermark Controls */}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white">
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                aria-pressed={redactMode}
+                onClick={() => {
+                  setRedactMode((prev) => {
+                    const next = !prev;
+                    if (next) {
+                      setHighlightMode(false);
+                      setDraftBox(null);
+                    }
+                    return next;
+                  });
+                }}
+                className={`rounded px-2.5 py-1 font-semibold ${
+                  redactMode
+                    ? "bg-rose-600 text-white"
+                    : "bg-slate-800 text-slate-200 hover:bg-slate-700"
+                }`}
+              >
+                {redactMode ? "Redacting (ON)" : "Burn-In Redact"}
+              </button>
+
+              {REDACTION_PRESETS.map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => applyRolePreset(preset.id)}
+                  className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 font-medium text-slate-200 hover:bg-slate-700"
+                >
+                  {preset.label}
+                </button>
+              ))}
+
+              <select
+                value={redactionFill}
+                onChange={(e) => setRedactionFill(e.target.value)}
+                aria-label="Redaction mask fill"
+                className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-100"
+              >
+                <option value="#000000">Black bar</option>
+                <option value="#ffffff">White mask (CV)</option>
+              </select>
 
               <input
                 type="text"
-                value={ocrSearchQuery}
-                onChange={(e) => setOcrSearchQuery(e.target.value)}
-                placeholder="Search OCR text across pages and click a result to jump..."
-                className="w-full rounded-md border border-indigo-200 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-indigo-400 focus:outline-none"
+                value={watermarkConfig.text}
+                onChange={(e) =>
+                  setWatermarkConfig((prev) => ({
+                    ...prev,
+                    enabled: true,
+                    text: e.target.value,
+                  }))
+                }
+                placeholder="Watermark text"
+                className="w-36 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-100"
               />
 
-              {ocrSearchQuery.trim() && (
-                <div className="space-y-1 max-h-36 overflow-y-auto">
-                  {ocrMatches.length === 0 ? (
-                    <p className="text-slate-500">No OCR matches for "{ocrSearchQuery.trim()}".</p>
-                  ) : (
-                    ocrMatches.map((m) => (
+              <label className="flex items-center gap-1 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={watermarkConfig.enabled}
+                  onChange={(e) =>
+                    setWatermarkConfig((prev) => ({
+                      ...prev,
+                      enabled: e.target.checked,
+                    }))
+                  }
+                />
+                <span>Watermark</span>
+              </label>
+
+              <label className="flex items-center gap-1 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={stripMetadataOnRedact}
+                  onChange={(e) => setStripMetadataOnRedact(e.target.checked)}
+                />
+                <span>Strip meta</span>
+              </label>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <span className="text-slate-300">
+                Boxes: {totalRedactionsCount}
+              </span>
+              <button
+                type="button"
+                disabled={currentPageRedactions.length === 0}
+                onClick={() =>
+                  setRedactionsByPage((prev) => {
+                    const list = prev[pageNum] || [];
+                    const next = { ...prev };
+                    if (list.length <= 1) delete next[pageNum];
+                    else next[pageNum] = list.slice(0, -1);
+                    return next;
+                  })
+                }
+                className="rounded border border-slate-700 bg-slate-800 px-2 py-1 disabled:opacity-40"
+              >
+                Undo Box
+              </button>
+              <button
+                type="button"
+                disabled={
+                  !sourceBytes ||
+                  isExporting ||
+                  (totalRedactionsCount === 0 &&
+                    !watermarkConfig.enabled &&
+                    !stripMetadataOnRedact)
+                }
+                onClick={handleExportRedactedPdf}
+                className="rounded bg-emerald-600 px-3 py-1 font-semibold text-white hover:bg-emerald-500 disabled:opacity-40"
+              >
+                Burn-In &amp; Export
+              </button>
+            </div>
+          </div>
+
+          {/* Canvas + Overlays */}
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
+            <div className="flex-1 overflow-auto rounded-lg border border-slate-200 bg-slate-100 p-3">
+              <div
+                ref={pageStageRef}
+                onPointerDown={handleStagePointerDown}
+                onPointerMove={handleStagePointerMove}
+                onPointerUp={handleStagePointerUp}
+                className={`relative mx-auto inline-block select-text ${
+                  redactMode
+                    ? "cursor-crosshair"
+                    : highlightMode
+                    ? "cursor-crosshair"
+                    : ""
+                }`}
+              >
+                <canvas ref={canvasRef} className="block" />
+                <div
+                  ref={textLayerRef}
+                  className="pointer-events-none absolute inset-0 overflow-hidden"
+                />
+
+                {currentPageHighlights.map((hl) => {
+                  const style = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
+                  const linkedNote = highlightNoteMap[hl.id];
+                  return (
+                    <button
+                      key={hl.id}
+                      type="button"
+                      onClick={() => handleSelectHighlightForNote(hl)}
+                      style={{
+                        left: `${hl.x * 100}%`,
+                        top: `${hl.y * 100}%`,
+                        width: `${hl.w * 100}%`,
+                        height: `${hl.h * 100}%`,
+                      }}
+                      className={`absolute z-10 ${style.overlayClass} ${
+                        linkedNote ? "ring-1 ring-indigo-600" : ""
+                      }`}
+                      title={linkedNote ? linkedNote.text : "Click to add note"}
+                    />
+                  );
+                })}
+
+                {draftBox && draftBox.w > 0 && draftBox.h > 0 && (
+                  <div
+                    style={{
+                      left: `${draftBox.x}px`,
+                      top: `${draftBox.y}px`,
+                      width: `${draftBox.w}px`,
+                      height: `${draftBox.h}px`,
+                    }}
+                    className={`pointer-events-none absolute z-10 border-2 ${activeColorStyle.draftClass}`}
+                  />
+                )}
+
+                {currentPageRedactions.map((box) => (
+                  <div
+                    key={box.id}
+                    style={{
+                      left: `${box.x * 100}%`,
+                      top: `${box.y * 100}%`,
+                      width: `${box.w * 100}%`,
+                      height: `${box.h * 100}%`,
+                      backgroundColor:
+                        box.fill === "#ffffff"
+                          ? "rgba(255,255,255,0.92)"
+                          : "rgba(15,23,42,0.88)",
+                    }}
+                    className="pointer-events-none absolute z-10 flex items-center justify-center border border-rose-500 text-[10px] font-bold tracking-wider"
+                  >
+                    <span
+                      className={
+                        box.fill === "#ffffff" ? "text-slate-700" : "text-white"
+                      }
+                    >
+                      {box.label || "REDACTED"}
+                    </span>
+                  </div>
+                ))}
+
+                {draftRedaction &&
+                  draftRedaction.w > 0 &&
+                  draftRedaction.h > 0 && (
+                    <div
+                      style={{
+                        left: `${draftRedaction.x}px`,
+                        top: `${draftRedaction.y}px`,
+                        width: `${draftRedaction.w}px`,
+                        height: `${draftRedaction.h}px`,
+                      }}
+                      className="pointer-events-none absolute z-10 border-2 border-dashed border-rose-500 bg-rose-500/20"
+                    />
+                  )}
+              </div>
+            </div>
+
+            {notesPanelOpen && (
+              <aside className="w-full space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs lg:w-72">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold text-slate-800">
+                    Page {pageNum} Notes
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => handleStartNewPageNote()}
+                    className="rounded bg-indigo-600 px-2 py-1 font-semibold text-white"
+                  >
+                    + Note
+                  </button>
+                </div>
+
+                <form onSubmit={handleSaveNote} className="space-y-2">
+                  <div className="flex gap-1">
+                    <button
+                      type="button"
+                      onClick={() => applyFormatSnippet("**", "**")}
+                      className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-bold"
+                    >
+                      B
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyFormatSnippet("*", "*")}
+                      className="rounded border border-slate-300 bg-white px-1.5 py-0.5 italic"
+                    >
+                      I
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyFormatSnippet("- ")}
+                      className="rounded border border-slate-300 bg-white px-1.5 py-0.5"
+                    >
+                      List
+                    </button>
+                  </div>
+                  <textarea
+                    rows={3}
+                    value={noteDraftText}
+                    onChange={(e) => setNoteDraftText(e.target.value)}
+                    placeholder="Add a note for this page or selected highlight..."
+                    className="w-full rounded border border-slate-300 bg-white p-2 text-slate-800"
+                  />
+                  <button
+                    type="submit"
+                    className="w-full rounded bg-slate-900 py-1.5 font-semibold text-white"
+                  >
+                    {isEditingExistingNote ? "Update Note" : "Save Note"}
+                  </button>
+                </form>
+
+                <div className="space-y-2">
+                  {currentPageNotes.map((n) => (
+                    <div
+                      key={n.id}
+                      className="rounded border border-slate-200 bg-white p-2"
+                    >
+                      {renderFormattedText(n.text)}
+                      <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400">
+                        <span>{n.updatedAt}</span>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={() => handleEditNote(n)}
+                            className="text-indigo-600 hover:underline"
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteNote(n.id)}
+                            className="text-rose-600 hover:underline"
+                          >
+                            Delete
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {(ocrFullText || currentOcrPage?.text) && (
+                  <div className="space-y-2 border-t border-slate-200 pt-2">
+                    <div className="flex items-center justify-between">
+                      <span className="font-semibold text-slate-700">
+                        OCR Search
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowFullOcrText((v) => !v)}
+                        className="text-indigo-600 hover:underline"
+                      >
+                        {showFullOcrText ? "Hide text" : "Show text"}
+                      </button>
+                    </div>
+                    <input
+                      type="text"
+                      value={ocrSearchQuery}
+                      onChange={(e) => setOcrSearchQuery(e.target.value)}
+                      placeholder="Search OCR pages..."
+                      className="w-full rounded border border-slate-300 bg-white px-2 py-1"
+                    />
+                    {ocrMatches.map((m) => (
                       <button
                         key={m.pageNumber}
                         type="button"
                         onClick={() => setPageNum(m.pageNumber)}
-                        className="w-full text-left rounded border border-indigo-100 bg-white px-2.5 py-1.5 hover:border-indigo-300 transition"
+                        className="block w-full rounded border border-amber-200 bg-amber-50 p-1.5 text-left"
                       >
-                        <span className="font-bold text-indigo-700">
-                          Jump to Page {m.pageNumber}:{" "}
-                        </span>
-                        <span className="text-slate-700">{m.snippet}</span>
+                        <strong>Page {m.pageNumber}:</strong> {m.snippet}
                       </button>
-                    ))
-                  )}
-                </div>
-              )}
-
-              {showFullOcrText && ocrFullText && (
-                <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded border border-indigo-100 bg-white p-2.5 text-[11px] text-slate-700">
-                  {ocrFullText}
-                </pre>
-              )}
-            </div>
-          )}
-
-          {error && (
-            <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700">
-              {error}
-            </div>
-          )}
-
-          {/* Main Canvas + Notes Sidebar */}
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
-            <div
-              className={`${
-                notesPanelOpen ? "lg:col-span-8" : "lg:col-span-12"
-              } flex justify-center overflow-auto rounded-lg border border-slate-200 bg-slate-100 p-3`}
-            >
-              {isLoading ? (
-                <div className="py-20 text-xs font-medium text-slate-500">
-                  Rendering PDF...
-                </div>
-              ) : (
-                <div
-                  ref={pageStageRef}
-                  onPointerDown={handleStagePointerDown}
-                  onPointerMove={handleStagePointerMove}
-                  onPointerUp={handleStagePointerUp}
-                  className={`relative inline-block select-text shadow-md ${
-                    highlightMode ? "cursor-crosshair" : ""
-                  }`}
-                >
-                  <canvas ref={canvasRef} className="block bg-white" />
-
-                  {/* Highlight Overlays */}
-                  <div className="pointer-events-none absolute inset-0 z-10">
-                    {currentPageHighlights.map((hl) => {
-                      const styleCfg = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
-                      const linkedNote = highlightNoteMap[hl.id];
-                      return (
-                        <div
-                          key={hl.id}
-                          style={{
-                            left: `${hl.x * 100}%`,
-                            top: `${hl.y * 100}%`,
-                            width: `${hl.w * 100}%`,
-                            height: `${hl.h * 100}%`,
-                          }}
-                          className={`absolute ${styleCfg.overlayClass}`}
-                        >
-                          <button
-                            type="button"
-                            title={
-                              linkedNote
-                                ? `Note: ${linkedNote.text}`
-                                : "Add or view note for highlight"
-                            }
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              handleSelectHighlightForNote(hl);
-                            }}
-                            className={`pointer-events-auto absolute -right-2 -top-2 flex h-4 min-w-4 items-center justify-center rounded-full border px-1 text-[10px] font-bold shadow-2xs ${
-                              linkedNote
-                                ? "border-indigo-700 bg-indigo-600 text-white"
-                                : "border-slate-400 bg-white text-slate-700 hover:bg-slate-100"
-                            }`}
-                          >
-                            {linkedNote ? "!" : "+"}
-                          </button>
-                        </div>
-                      );
-                    })}
-
-                    {draftBox && draftBox.w > 2 && draftBox.h > 2 && (
-                      <div
-                        style={{
-                          left: `${draftBox.x}px`,
-                          top: `${draftBox.y}px`,
-                          width: `${draftBox.w}px`,
-                          height: `${draftBox.h}px`,
-                        }}
-                        className={`absolute border ${activeColorStyle.draftClass}`}
-                      />
+                    ))}
+                    {showFullOcrText && (
+                      <pre className="max-h-40 overflow-auto rounded border border-slate-200 bg-white p-2 whitespace-pre-wrap text-[10px]">
+                        {ocrFullText || currentOcrPage?.text}
+                      </pre>
                     )}
                   </div>
-
-                  {/* Selectable Text Layer */}
-                  <div
-                    ref={textLayerRef}
-                    className="pointer-events-auto absolute inset-0 z-20 overflow-hidden"
-                  />
-                </div>
-              )}
-            </div>
-
-            {/* Notes & Comments Panel */}
-            {notesPanelOpen && (
-              <div className="lg:col-span-4 flex flex-col justify-between rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-3 text-xs">
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between border-b border-slate-200 pb-2">
-                    <span className="font-semibold text-slate-800">
-                      Notes · Page {pageNum} ({currentPageNotes.length})
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => handleStartNewPageNote("")}
-                      className="rounded border border-slate-300 bg-white px-2 py-0.5 font-medium text-slate-700 hover:bg-slate-100"
-                    >
-                      + Page Note
-                    </button>
-                  </div>
-
-                  <form onSubmit={handleSaveNote} className="space-y-2">
-                    <div className="flex items-center justify-between text-[11px] text-slate-500">
-                      <span>
-                        {isEditingExistingNote
-                          ? "Editing note"
-                          : activeNoteTarget.type === "highlight"
-                          ? "New highlight note"
-                          : "New page note"}
-                      </span>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => applyFormatSnippet("**", "**")}
-                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-bold text-slate-700"
-                        >
-                          B
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyFormatSnippet("*", "*")}
-                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 italic text-slate-700"
-                        >
-                          I
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => applyFormatSnippet("- ")}
-                          className="rounded border border-slate-300 bg-white px-1.5 py-0.5 text-slate-700"
-                        >
-                          • List
-                        </button>
-                      </div>
-                    </div>
-
-                    <textarea
-                      rows={3}
-                      value={noteDraftText}
-                      onChange={(e) => setNoteDraftText(e.target.value)}
-                      placeholder="Write a note or comment (supports **bold**, *italic*, - bullets)..."
-                      className="w-full rounded-md border border-slate-300 bg-white p-2 text-xs text-slate-800 focus:border-indigo-500 focus:outline-none"
-                    />
-
-                    <div className="flex items-center justify-end gap-2">
-                      {(noteDraftText || isEditingExistingNote) && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setNoteDraftText("");
-                            setActiveNoteTarget({
-                              type: "page",
-                              highlightId: null,
-                              noteId: null,
-                            });
-                          }}
-                          className="rounded border border-slate-300 bg-white px-2.5 py-1 text-slate-600 hover:bg-slate-100"
-                        >
-                          Cancel
-                        </button>
-                      )}
-                      <button
-                        type="submit"
-                        disabled={!noteDraftText.trim()}
-                        className="rounded bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
-                      >
-                        {isEditingExistingNote ? "Update Note" : "Save Note"}
-                      </button>
-                    </div>
-                  </form>
-
-                  <div className="space-y-2 pt-1">
-                    {currentPageNotes.length === 0 ? (
-                      <p className="text-slate-400 text-[11px]">
-                        No notes on page {pageNum} yet.
-                      </p>
-                    ) : (
-                      currentPageNotes.map((note) => (
-                        <div
-                          key={note.id}
-                          className="rounded-md border border-slate-200 bg-white p-2.5 space-y-1.5"
-                        >
-                          <div className="flex items-center justify-between text-[10px] text-slate-400">
-                            <span>
-                              {note.targetType === "highlight"
-                                ? "Highlight note"
-                                : "Page note"}{" "}
-                              {note.updatedAt ? `· ${note.updatedAt}` : ""}
-                            </span>
-                            <div className="flex items-center gap-2">
-                              <button
-                                type="button"
-                                onClick={() => handleEditNote(note)}
-                                className="font-medium text-indigo-600 hover:underline"
-                              >
-                                Edit
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleDeleteNote(note.id)}
-                                className="font-medium text-rose-600 hover:underline"
-                              >
-                                Delete
-                              </button>
-                            </div>
-                          </div>
-                          {renderFormattedText(note.text)}
-                        </div>
-                      ))
-                    )}
-                  </div>
-                </div>
-              </div>
+                )}
+              </aside>
             )}
           </div>
         </div>
       ) : (
         <div className="flex min-h-[420px] flex-col items-center justify-center gap-3 p-6 text-center">
           <p className="text-sm font-semibold text-slate-700">
-            Drag and drop a PDF here, or choose a file
+            {isLoading ? "Loading PDF..." : "Drag & drop a PDF here to view"}
           </p>
-          <p className="text-xs text-slate-500">
-            Supports local PDFs, highlights, notes, and OCR searchable documents.
-          </p>
-          <button
-            type="button"
-            onClick={openFilePicker}
-            className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
-          >
-            Select PDF
-          </button>
-          {error && (
-            <p className="text-xs font-medium text-rose-600">{error}</p>
+          {!isLoading && (
+            <button
+              type="button"
+              onClick={openFilePicker}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+            >
+              Choose PDF File
+            </button>
           )}
+        </div>
+      )}
+
+      {error && (
+        <div className="mx-4 mb-4 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+          {error}
         </div>
       )}
     </div>
