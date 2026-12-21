@@ -255,7 +255,12 @@ function postEditApplyWithProgress({
 
     xhr.onerror = () => fail(new Error("Network error while uploading edited PDF."));
     xhr.ontimeout = () =>
-      fail(new DOMException(`Server edit timed out after ${Math.round(timeoutMs / 1000)}s.`, "TimeoutError"));
+      fail(
+        new DOMException(
+          `Server edit timed out after ${Math.round(timeoutMs / 1000)}s.`,
+          "TimeoutError"
+        )
+      );
 
     xhr.onload = () => {
       if (settled) return;
@@ -509,6 +514,7 @@ export default function PdfViewer({
 }) {
   const fileInputRef = useRef(null);
   const replacementImageInputRef = useRef(null);
+  const noteTextareaRef = useRef(null);
   const dragDepthRef = useRef(0);
   const canvasRef = useRef(null);
   const textLayerRef = useRef(null);
@@ -1294,6 +1300,12 @@ export default function PdfViewer({
     setPendingTextValue("");
   };
 
+  const focusNotesTextarea = useCallback(() => {
+    requestAnimationFrame(() => {
+      noteTextareaRef.current?.focus();
+    });
+  }, []);
+
   const handleSelectHighlightForNote = (hl) => {
     setNotesPanelOpen(true);
     const existingNote = currentPageNotes.find(
@@ -1316,6 +1328,7 @@ export default function PdfViewer({
       });
       setNoteDraftText("");
     }
+    focusNotesTextarea();
   };
 
   const handleStartNewPageNote = (prefillText = "") => {
@@ -1326,6 +1339,7 @@ export default function PdfViewer({
     setNotesPanelOpen(true);
     setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
     setNoteDraftText(prefillText);
+    focusNotesTextarea();
   };
 
   const handleEditNote = (note) => {
@@ -1336,6 +1350,7 @@ export default function PdfViewer({
       noteId: note.id,
     });
     setNoteDraftText(note.text);
+    focusNotesTextarea();
   };
 
   const handleSaveNote = (e) => {
@@ -1429,7 +1444,7 @@ export default function PdfViewer({
     );
   }, []);
 
-  const handleDownloadHighlightedPdf = async () => {
+  const handleDownloadHighlightedPdf = async (timeoutMs = 30000) => {
     setError("");
 
     if (exportQuotaExceeded) {
@@ -1442,23 +1457,35 @@ export default function PdfViewer({
       return;
     }
 
-    const job = beginExportJob("annotated", 30000);
+    const job = beginExportJob("annotated", timeoutMs);
     setIsExporting(true);
-    setExportProgress({ phase: "processing", pct: 25 });
+    setExportProgress({ phase: "loading", pct: 15 });
 
     try {
       throwIfAborted(job.signal);
-      const pdfLibDoc = await PDFDocument.load(new Uint8Array(sourceBytes.slice()));
+      const pdfLibDoc = await PDFDocument.load(
+        new Uint8Array(sourceBytes.slice())
+      );
       throwIfAborted(job.signal);
+
+      if (!job.isCurrent()) return;
+      setExportProgress({ phase: "embedding", pct: 50 });
+
       embedStandardsAnnotations(pdfLibDoc, {
         highlightsByPage,
         notesByPage,
         author: "InkPDF",
       });
+      throwIfAborted(job.signal);
 
-      setExportProgress({ phase: "downloading", pct: 80 });
+      if (!job.isCurrent()) return;
+      setExportProgress({ phase: "saving", pct: 80 });
+
       const exportedBytes = await pdfLibDoc.save();
       throwIfAborted(job.signal);
+
+      if (!job.isCurrent()) return;
+      setExportProgress({ phase: "downloading", pct: 95 });
 
       const blob = new Blob([exportedBytes], { type: "application/pdf" });
       const blobUrl = URL.createObjectURL(blob);
@@ -1487,7 +1514,9 @@ export default function PdfViewer({
     } catch (err) {
       if (!job.isCurrent()) return;
       if (err?.name === "TimeoutError") {
-        setError("Annotated PDF export timed out.");
+        setError(
+          `Annotated PDF export timed out after ${Math.round(timeoutMs / 1000)}s.`
+        );
       } else if (err?.name === "AbortError") {
         setError("Annotated PDF export was cancelled.");
       } else {
@@ -1948,7 +1977,7 @@ export default function PdfViewer({
           <button
             type="button"
             disabled={!sourceBytes || isExporting}
-            onClick={handleDownloadHighlightedPdf}
+            onClick={() => handleDownloadHighlightedPdf()}
             className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium disabled:opacity-40"
           >
             Export Annotated
@@ -1979,11 +2008,31 @@ export default function PdfViewer({
             Export Redacted
           </button>
 
+          <button
+            type="button"
+            aria-expanded={notesPanelOpen}
+            aria-controls="inkpdf-notes-panel"
+            onClick={() => setNotesPanelOpen((open) => !open)}
+            className={`rounded border px-2.5 py-1 font-medium ${
+              notesPanelOpen
+                ? "border-slate-800 bg-slate-800 text-white"
+                : "border-slate-300 bg-white text-slate-800 hover:bg-slate-50"
+            }`}
+          >
+            {notesPanelOpen ? "Hide Notes" : `Notes (${totalNotesCount})`}
+          </button>
+
           {isExporting && exportProgress && (
             <div className="flex items-center gap-2 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] text-blue-950">
               <span className="whitespace-nowrap font-medium">
                 {exportProgress.phase === "uploading"
                   ? `Uploading ${exportProgress.pct}%`
+                  : exportProgress.phase === "loading"
+                  ? `Loading PDF ${exportProgress.pct}%`
+                  : exportProgress.phase === "embedding"
+                  ? `Embedding notes ${exportProgress.pct}%`
+                  : exportProgress.phase === "saving"
+                  ? `Saving PDF ${exportProgress.pct}%`
                   : exportProgress.phase === "flattening"
                   ? `Flattening ${exportProgress.pct}%`
                   : exportProgress.phase === "verifying"
@@ -2230,145 +2279,151 @@ export default function PdfViewer({
         </div>
 
         {/* Right Side Panel: OCR Search & Notes */}
-        {notesPanelOpen && (
-          <aside className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white text-xs">
-            <div className="border-b border-slate-200 p-3">
-              <div className="mb-1.5 flex items-center justify-between">
-                <span className="font-semibold text-slate-800">OCR Search</span>
-                {ocrFullText && (
-                  <button
-                    type="button"
-                    onClick={() => setShowFullOcrText((v) => !v)}
-                    className="text-blue-600 hover:underline"
-                  >
-                    {showFullOcrText ? "Hide Full" : "Full Text"}
-                  </button>
-                )}
-              </div>
-              <input
-                type="text"
-                value={ocrSearchQuery}
-                onChange={(e) => setOcrSearchQuery(e.target.value)}
-                placeholder="Search OCR text..."
-                className="w-full rounded border border-slate-300 px-2 py-1"
-              />
-              {ocrMatches.length > 0 && (
-                <div className="mt-2 max-h-32 space-y-1 overflow-auto">
-                  {ocrMatches.map((m, idx) => (
-                    <button
-                      key={`${m.pageNumber}-${idx}`}
-                      type="button"
-                      onClick={() => setPageNum(m.pageNumber)}
-                      className="block w-full rounded border border-slate-200 p-1.5 text-left hover:bg-slate-50"
-                    >
-                      <div className="font-semibold">Page {m.pageNumber}</div>
-                      <div className="text-slate-600">{m.snippet}</div>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {showFullOcrText && ocrFullText && (
-                <pre className="mt-2 max-h-40 overflow-auto rounded bg-slate-50 p-2 text-[11px] whitespace-pre-wrap">
-                  {ocrFullText}
-                </pre>
+        <aside
+          id="inkpdf-notes-panel"
+          aria-label="OCR Search and Notes"
+          aria-hidden={!notesPanelOpen}
+          className={`${
+            notesPanelOpen ? "flex" : "hidden"
+          } w-80 shrink-0 flex-col border-l border-slate-200 bg-white text-xs`}
+        >
+          <div className="border-b border-slate-200 p-3">
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="font-semibold text-slate-800">OCR Search</span>
+              {ocrFullText && (
+                <button
+                  type="button"
+                  onClick={() => setShowFullOcrText((v) => !v)}
+                  className="text-blue-600 hover:underline"
+                >
+                  {showFullOcrText ? "Hide Full" : "Full Text"}
+                </button>
               )}
             </div>
-
-            <div className="flex min-h-0 flex-1 flex-col p-3">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="font-semibold text-slate-800">
-                  Notes ({totalNotesCount}
-                  {!isPro ? `/${maxNotes}` : ""})
-                </span>
-                <button
-                  type="button"
-                  onClick={() => handleStartNewPageNote()}
-                  className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-50"
-                >
-                  + Page Note
-                </button>
-              </div>
-
-              <div className="mb-2 flex gap-1">
-                <button
-                  type="button"
-                  onClick={() => applyFormatSnippet("**", "**")}
-                  className="rounded border border-slate-200 px-1.5 py-0.5 font-bold"
-                >
-                  B
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyFormatSnippet("*", "*")}
-                  className="rounded border border-slate-200 px-1.5 py-0.5 italic"
-                >
-                  I
-                </button>
-                <button
-                  type="button"
-                  onClick={() => applyFormatSnippet("- ")}
-                  className="rounded border border-slate-200 px-1.5 py-0.5"
-                >
-                  List
-                </button>
-              </div>
-
-              <form onSubmit={handleSaveNote} className="mb-3 space-y-1.5">
-                <textarea
-                  rows={3}
-                  value={noteDraftText}
-                  onChange={(e) => setNoteDraftText(e.target.value)}
-                  placeholder={
-                    activeNoteTarget.type === "highlight"
-                      ? "Note for selected highlight..."
-                      : `Add note for page ${pageNum}...`
-                  }
-                  className="w-full rounded border border-slate-300 p-2"
-                />
-                <button
-                  type="submit"
-                  disabled={!noteDraftText.trim()}
-                  className="w-full rounded bg-slate-900 py-1.5 font-medium text-white disabled:opacity-40"
-                >
-                  {isEditingExistingNote ? "Update Note" : "Save Note"}
-                </button>
-              </form>
-
-              <div className="flex-1 space-y-2 overflow-auto">
-                {currentPageNotes.map((note) => (
-                  <div
-                    key={note.id}
-                    className="rounded border border-slate-200 bg-slate-50 p-2"
+            <input
+              type="text"
+              value={ocrSearchQuery}
+              onChange={(e) => setOcrSearchQuery(e.target.value)}
+              placeholder="Search OCR text..."
+              className="w-full rounded border border-slate-300 px-2 py-1"
+            />
+            {ocrMatches.length > 0 && (
+              <div className="mt-2 max-h-32 space-y-1 overflow-auto">
+                {ocrMatches.map((m, idx) => (
+                  <button
+                    key={`${m.pageNumber}-${idx}`}
+                    type="button"
+                    onClick={() => setPageNum(m.pageNumber)}
+                    className="block w-full rounded border border-slate-200 p-1.5 text-left hover:bg-slate-50"
                   >
-                    <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
-                      <span>
-                        {note.targetType === "highlight" ? "Highlight Note" : "Page Note"} •{" "}
-                        {note.updatedAt}
-                      </span>
-                      <div className="flex gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => handleEditNote(note)}
-                          className="text-blue-600 hover:underline"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteNote(note.id)}
-                          className="text-red-600 hover:underline"
-                        >
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                    {renderFormattedText(note.text)}
-                  </div>
+                    <div className="font-semibold">Page {m.pageNumber}</div>
+                    <div className="text-slate-600">{m.snippet}</div>
+                  </button>
                 ))}
               </div>
+            )}
+            {showFullOcrText && ocrFullText && (
+              <pre className="mt-2 max-h-40 overflow-auto rounded bg-slate-50 p-2 text-[11px] whitespace-pre-wrap">
+                {ocrFullText}
+              </pre>
+            )}
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="font-semibold text-slate-800">
+                Notes ({totalNotesCount}
+                {!isPro ? `/${maxNotes}` : ""})
+              </span>
+              <button
+                type="button"
+                onClick={() => handleStartNewPageNote()}
+                className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-50"
+              >
+                + Page Note
+              </button>
             </div>
-          </aside>
-        )}
+
+            <div className="mb-2 flex gap-1">
+              <button
+                type="button"
+                onClick={() => applyFormatSnippet("**", "**")}
+                className="rounded border border-slate-200 px-1.5 py-0.5 font-bold"
+              >
+                B
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormatSnippet("*", "*")}
+                className="rounded border border-slate-200 px-1.5 py-0.5 italic"
+              >
+                I
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormatSnippet("- ")}
+                className="rounded border border-slate-200 px-1.5 py-0.5"
+              >
+                List
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveNote} className="mb-3 space-y-1.5">
+              <textarea
+                ref={noteTextareaRef}
+                rows={3}
+                value={noteDraftText}
+                onChange={(e) => setNoteDraftText(e.target.value)}
+                placeholder={
+                  activeNoteTarget.type === "highlight"
+                    ? "Note for selected highlight..."
+                    : `Add note for page ${pageNum}...`
+                }
+                className="w-full rounded border border-slate-300 p-2"
+              />
+              <button
+                type="submit"
+                disabled={!noteDraftText.trim()}
+                className="w-full rounded bg-slate-900 py-1.5 font-medium text-white disabled:opacity-40"
+              >
+                {isEditingExistingNote ? "Update Note" : "Save Note"}
+              </button>
+            </form>
+
+            <div className="flex-1 space-y-2 overflow-auto">
+              {currentPageNotes.map((note) => (
+                <div
+                  key={note.id}
+                  className="rounded border border-slate-200 bg-slate-50 p-2"
+                >
+                  <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
+                    <span>
+                      {note.targetType === "highlight" ? "Highlight Note" : "Page Note"} •{" "}
+                      {note.updatedAt}
+                    </span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleEditNote(note)}
+                        className="text-blue-600 hover:underline"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteNote(note.id)}
+                        className="text-red-600 hover:underline"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                  {renderFormattedText(note.text)}
+                </div>
+              ))}
+            </div>
+          </div>
+        </aside>
       </div>
     </div>
   );
