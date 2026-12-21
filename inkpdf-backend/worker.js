@@ -178,6 +178,37 @@ async function isActiveProUser(env, userId) {
   }
 }
 
+async function enforceProRoute(c, featureCode, errorMessage) {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return { errorResponse };
+
+  try {
+    const isPro = await isActiveProUser(c.env, payload.userId);
+    if (!isPro) {
+      return {
+        errorResponse: c.json(
+          {
+            error:
+              errorMessage ||
+              'InkPDF Pro subscription is required for this operation.',
+            code: 'PRO_REQUIRED',
+            feature: featureCode,
+            plan: 'InkPDF Pro (ZAR)',
+            amountZar: 150,
+            checkoutEndpoint: '/api/create-checkout-session',
+          },
+          403
+        ),
+      };
+    }
+    return { payload };
+  } catch {
+    return {
+      errorResponse: c.json({ error: 'Unable to verify subscription status.' }, 500),
+    };
+  }
+}
+
 // CORS Middleware (includes Chrome Extension origins)
 app.use('*', async (c, next) => {
   const allowed = (
@@ -443,26 +474,12 @@ app.post('/api/convert/url-to-pdf', async (c) => {
 
 // Tier 2 Format Conversion: PDF -> Word / Excel / PowerPoint (Pro-gated stateless bridge)
 app.post('/api/convert/pdf-to-office', async (c) => {
-  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  const { errorResponse } = await enforceProRoute(
+    c,
+    'pdf_to_office',
+    'InkPDF Pro subscription is required for PDF to Word, Excel, or PowerPoint conversion.'
+  );
   if (errorResponse) return errorResponse;
-
-  try {
-    const isPro = await isActiveProUser(c.env, payload.userId);
-    if (!isPro) {
-      return c.json(
-        {
-          error: 'InkPDF Pro subscription is required for PDF to Word, Excel, or PowerPoint conversion.',
-          code: 'PRO_REQUIRED',
-          plan: 'InkPDF Pro (ZAR)',
-          amountZar: 150,
-          checkoutEndpoint: '/api/create-checkout-session',
-        },
-        403
-      );
-    }
-  } catch {
-    return c.json({ error: 'Unable to verify subscription status.' }, 500);
-  }
 
   if (!c.env.CONVERTER_SERVICE_URL) {
     return c.json(
@@ -546,6 +563,106 @@ app.post('/api/convert/pdf-to-office', async (c) => {
     const isTimeout = err?.name === 'AbortError';
     return c.json(
       { error: isTimeout ? 'Office conversion timed out' : 'Failed to convert PDF to Office format' },
+      isTimeout ? 504 : 502
+    );
+  }
+});
+
+// Tier 3 Redaction: Pro-gated server-side flatten/redact bridge
+app.post('/api/redact/flatten', async (c) => {
+  const { errorResponse } = await enforceProRoute(
+    c,
+    'burn_in_redact',
+    'InkPDF Pro subscription is required for server-side permanent redaction flattening.'
+  );
+  if (errorResponse) return errorResponse;
+
+  if (!c.env.CONVERTER_SERVICE_URL) {
+    return c.json(
+      { error: 'Redaction flattening engine is not configured (missing CONVERTER_SERVICE_URL).' },
+      501
+    );
+  }
+
+  let formData;
+  try {
+    formData = await c.req.formData();
+  } catch {
+    return c.json({ error: 'Expected multipart/form-data payload' }, 400);
+  }
+
+  const file = formData.get('file');
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    return c.json({ error: 'Missing PDF file in form data' }, 400);
+  }
+
+  if (typeof file.size === 'number' && file.size > MAX_CONVERT_FILE_BYTES) {
+    return c.json({ error: 'PDF exceeds 25 MB limit' }, 413);
+  }
+
+  const rawBytes = new Uint8Array(await file.arrayBuffer());
+  if (rawBytes.byteLength > MAX_CONVERT_FILE_BYTES) {
+    return c.json({ error: 'PDF exceeds 25 MB limit' }, 413);
+  }
+  if (!startsWithPdfHeader(rawBytes)) {
+    return c.json({ error: 'Uploaded file is not a valid PDF' }, 415);
+  }
+
+  const redactionsRaw = String(formData.get('redactions') || '{}');
+  const stripMetadata = String(formData.get('stripMetadata') || 'true');
+  const dpi = String(formData.get('dpi') || '180');
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CONVERT_TIMEOUT_MS);
+
+  try {
+    const forwardForm = new FormData();
+    forwardForm.append(
+      'file',
+      new Blob([rawBytes], { type: 'application/pdf' }),
+      file.name || 'document.pdf'
+    );
+    forwardForm.append('redactions', redactionsRaw);
+    forwardForm.append('stripMetadata', stripMetadata);
+    forwardForm.append('dpi', dpi);
+
+    const headers = {};
+    if (c.env.CONVERTER_API_KEY) {
+      headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
+    }
+
+    const upstream = await fetch(`${c.env.CONVERTER_SERVICE_URL}/redact/flatten`, {
+      method: 'POST',
+      headers,
+      body: forwardForm,
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!upstream.ok) {
+      return c.json({ error: `Redaction service returned ${upstream.status}` }, 502);
+    }
+
+    const flattenedBytes = new Uint8Array(await upstream.arrayBuffer());
+    if (!startsWithPdfHeader(flattenedBytes)) {
+      return c.json({ error: 'Redaction service did not return a valid PDF' }, 502);
+    }
+
+    return new Response(flattenedBytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Length': String(flattenedBytes.byteLength),
+        'Cache-Control': 'no-store, private',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  } catch (err) {
+    clearTimeout(timeoutId);
+    const isTimeout = err?.name === 'AbortError';
+    return c.json(
+      { error: isTimeout ? 'Redaction flattening timed out' : 'Failed to flatten redacted PDF' },
       isTimeout ? 504 : 502
     );
   }
