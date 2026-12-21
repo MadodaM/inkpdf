@@ -14,6 +14,7 @@ import os from 'node:os';
 import path from 'node:path';
 import pool from './db.js';
 import { sendPaymentReceiptEmail, sendPopiaErasureCertificate } from './emailService.js';
+import { createSyncRouter } from './Routes/sync.js';
 
 dotenv.config();
 
@@ -228,10 +229,25 @@ function authenticateToken(req, res, next) {
   });
 }
 
+function normalizeSyncUser(req, _res, next) {
+  if (req.user && req.user.id === undefined && req.user.userId !== undefined) {
+    req.user = { ...req.user, id: req.user.userId };
+  }
+  next();
+}
+
+function requireSyncAuth(req, res, next) {
+  authenticateToken(req, res, (err) => {
+    if (err) return next(err);
+    normalizeSyncUser(req, res, next);
+  });
+}
+
 function requirePro(featureCode) {
   return async (req, res, next) => {
     try {
-      const active = await isActiveProUser(req.user.userId);
+      const userId = req.user?.userId ?? req.user?.id;
+      const active = await isActiveProUser(userId);
       if (!active) {
         return res.status(403).json({
           error: 'InkPDF Pro subscription is required for this operation.',
@@ -348,6 +364,16 @@ app.get('/api/health', async (req, res) => {
     res.status(500).json({ status: 'error', message: 'Database connection failed' });
   }
 });
+
+// --- TIER 4 CROSS-DEVICE SYNC & CLOUD OAUTH ---
+app.use(
+  '/api/sync',
+  createSyncRouter({
+    pool,
+    requireAuth: requireSyncAuth,
+    requireProSync: requirePro('tier4_sync'),
+  })
+);
 
 // --- AUTHENTICATION ROUTES ---
 
@@ -882,6 +908,8 @@ app.delete('/api/account', authenticateToken, async (req, res) => {
     await client.query('BEGIN');
     const userId = req.user.userId;
 
+    await client.query('DELETE FROM cloud_oauth_tokens WHERE user_id = $1', [userId]);
+    await client.query('DELETE FROM synced_documents WHERE user_id = $1', [userId]);
     await client.query('DELETE FROM subscriptions WHERE user_id = $1', [userId]);
     const result = await client.query('DELETE FROM users WHERE id = $1 RETURNING id, email', [userId]);
 
