@@ -179,6 +179,111 @@ function buildEditApplyFormData({
   return formData;
 }
 
+function postEditApplyWithProgress({
+  endpoint,
+  headers = {},
+  formData,
+  signal,
+  timeoutMs = 35000,
+  onProgress,
+}) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+    };
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      try {
+        xhr.abort();
+      } catch {
+        // ignore abort errors
+      }
+      fail(new DOMException("Export cancelled.", "AbortError"));
+    };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+
+    xhr.open("POST", endpoint, true);
+    xhr.responseType = "arraybuffer";
+    xhr.timeout = timeoutMs;
+
+    for (const [k, v] of Object.entries(headers)) {
+      if (v) xhr.setRequestHeader(k, v);
+    }
+
+    if (xhr.upload && typeof onProgress === "function") {
+      xhr.upload.onprogress = (evt) => {
+        if (evt.lengthComputable && evt.total > 0) {
+          const pct = Math.min(90, Math.round((evt.loaded / evt.total) * 90));
+          onProgress({ phase: "uploading", pct });
+        }
+      };
+    }
+
+    xhr.upload.onload = () => {
+      onProgress?.({ phase: "processing", pct: 92 });
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    xhr.onerror = () => fail(new Error("Network error while uploading edited PDF."));
+    xhr.ontimeout = () =>
+      fail(new Error(`Server edit timed out after ${Math.round(timeoutMs / 1000)}s.`));
+
+    xhr.onload = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+
+      const status = xhr.status;
+      const buf = xhr.response;
+
+      if (status === 403) {
+        let parsed = {};
+        try {
+          parsed = JSON.parse(new TextDecoder().decode(buf || new ArrayBuffer(0)));
+        } catch {
+          parsed = {};
+        }
+        resolve({ status, data: parsed, buffer: null });
+        return;
+      }
+
+      if (status < 200 || status >= 300) {
+        let message = `Server edit failed (${status}).`;
+        try {
+          const parsed = JSON.parse(new TextDecoder().decode(buf || new ArrayBuffer(0)));
+          if (parsed?.error) message = parsed.error;
+        } catch {
+          // non-JSON response
+        }
+        fail(new Error(message));
+        return;
+      }
+
+      onProgress?.({ phase: "done", pct: 100 });
+      resolve({ status, data: null, buffer: buf });
+    };
+
+    xhr.send(formData);
+  });
+}
+
 async function verifyNoForbiddenTermsInBytes(pdfBytes, forbiddenTerms = []) {
   const terms = (forbiddenTerms || [])
     .map((t) => String(t || "").trim().toLowerCase())
@@ -387,6 +492,8 @@ export default function PdfViewer({
   const renderSeqRef = useRef(0);
   const lastInitialFileRef = useRef(null);
   const pdfDocRef = useRef(null);
+  const exportAbortRef = useRef(null);
+  const progressClearTimeoutRef = useRef(null);
 
   const [pdfDoc, setPdfDoc] = useState(null);
   const [sourceBytes, setSourceBytes] = useState(null);
@@ -397,6 +504,7 @@ export default function PdfViewer({
   const [rotation, setRotation] = useState(0);
   const [isLoading, setIsLoading] = useState(false);
   const [isExporting, setIsExporting] = useState(false);
+  const [exportProgress, setExportProgress] = useState(null);
   const [isDragging, setIsDragging] = useState(false);
   const [error, setError] = useState("");
 
@@ -448,6 +556,15 @@ export default function PdfViewer({
     noteId: null,
   });
   const [noteDraftText, setNoteDraftText] = useState("");
+
+  useEffect(() => {
+    return () => {
+      exportAbortRef.current?.abort();
+      if (progressClearTimeoutRef.current) {
+        clearTimeout(progressClearTimeoutRef.current);
+      }
+    };
+  }, []);
 
   const maxNotes = freeLimits?.maxNotes ?? DEFAULT_FREE_QUOTAS.maxNotes;
   const maxPdfExports =
@@ -1245,6 +1362,10 @@ export default function PdfViewer({
     });
   };
 
+  const handleCancelExport = useCallback(() => {
+    exportAbortRef.current?.abort();
+  }, []);
+
   const handleDownloadHighlightedPdf = async () => {
     setError("");
 
@@ -1299,7 +1420,7 @@ export default function PdfViewer({
     }
   };
 
-  const handleExportEditedPdf = async () => {
+  const handleExportEditedPdf = async (timeoutMs = 35000) => {
     setError("");
 
     if (!isPro) {
@@ -1312,7 +1433,19 @@ export default function PdfViewer({
       return;
     }
 
+    if (progressClearTimeoutRef.current) {
+      clearTimeout(progressClearTimeoutRef.current);
+      progressClearTimeoutRef.current = null;
+    }
+
+    exportAbortRef.current?.abort();
+    const controller = new AbortController();
+    exportAbortRef.current = controller;
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+
     setIsExporting(true);
+    setExportProgress({ phase: "uploading", pct: 5 });
+
     try {
       const baseName = (fileName || "document.pdf").replace(/\.pdf$/i, "");
       const outName = `${baseName}-edited.pdf`;
@@ -1334,33 +1467,30 @@ export default function PdfViewer({
         });
 
         const endpoint = `${apiBaseUrl.replace(/\/$/, "")}/api/edit/apply`;
-        const res = await fetch(endpoint, {
-          method: "POST",
+        const result = await postEditApplyWithProgress({
+          endpoint,
           headers: token ? { Authorization: `Bearer ${token}` } : {},
-          body: formData,
+          formData,
+          signal: controller.signal,
+          timeoutMs,
+          onProgress: (p) => setExportProgress(p),
         });
 
-        if (res.status === 403) {
-          const data = await res.json().catch(() => ({}));
-          if (data?.code === "PRO_REQUIRED") {
-            triggerInDocEditPaywall("export_edited_pdf");
-            return;
-          }
+        if (result.status === 403 && result.data?.code === "PRO_REQUIRED") {
+          triggerInDocEditPaywall("export_edited_pdf");
+          return;
         }
 
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
-          throw new Error(data?.error || `Server edit failed (${res.status}).`);
-        }
-
-        bytes = new Uint8Array(await res.arrayBuffer());
+        bytes = new Uint8Array(result.buffer);
         exportMeta = { ...exportMeta, target: "server" };
       } else {
+        setExportProgress({ phase: "processing", pct: 55 });
         const result = await applyInDocTextAndImageEdits(
           new Uint8Array(sourceBytes.slice()),
           { textEditsByPage, imageReplacementsByPage }
         );
         bytes = result.bytes;
+        setExportProgress({ phase: "done", pct: 100 });
         exportMeta = {
           ...exportMeta,
           target: "client",
@@ -1384,9 +1514,20 @@ export default function PdfViewer({
       onPdfExported?.(exportMeta);
       onOperationComplete?.();
     } catch (err) {
-      setError(err?.message || "Failed to export edited PDF.");
+      if (err?.name === "AbortError") {
+        setError("Export timed out or was cancelled.");
+      } else {
+        setError(err?.message || "Failed to export edited PDF.");
+      }
     } finally {
+      clearTimeout(timeoutId);
+      if (exportAbortRef.current === controller) {
+        exportAbortRef.current = null;
+      }
       setIsExporting(false);
+      progressClearTimeoutRef.current = setTimeout(() => {
+        setExportProgress(null);
+      }, 900);
     }
   };
 
@@ -1695,7 +1836,7 @@ export default function PdfViewer({
           <button
             type="button"
             disabled={!sourceBytes || isExporting || totalInDocEditsCount === 0}
-            onClick={handleExportEditedPdf}
+            onClick={() => handleExportEditedPdf()}
             className="rounded border border-blue-700 bg-blue-600 px-2.5 py-1 font-medium text-white disabled:opacity-40"
           >
             Export Edited
@@ -1708,6 +1849,33 @@ export default function PdfViewer({
           >
             Export Redacted
           </button>
+
+          {isExporting && exportProgress && (
+            <div className="flex items-center gap-2 rounded border border-blue-200 bg-blue-50 px-2 py-1 text-[11px] text-blue-950">
+              <span className="whitespace-nowrap font-medium">
+                {exportProgress.phase === "uploading"
+                  ? `Uploading ${exportProgress.pct}%`
+                  : exportProgress.phase === "processing"
+                  ? "Applying edits…"
+                  : "Done"}
+              </span>
+              <div className="h-1.5 w-20 overflow-hidden rounded-full bg-blue-200">
+                <div
+                  className="h-full bg-blue-600 transition-all duration-150"
+                  style={{ width: `${exportProgress.pct}%` }}
+                />
+              </div>
+              {useServerEditExport && (
+                <button
+                  type="button"
+                  onClick={handleCancelExport}
+                  className="rounded border border-blue-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-900 hover:bg-blue-100"
+                >
+                  Cancel
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
