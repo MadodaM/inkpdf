@@ -5,7 +5,7 @@ import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import crypto from 'node:crypto';
 import multer from 'multer';
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import sharp from 'sharp';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -46,6 +46,7 @@ const PRO_ONLY_OPERATIONS = new Set([
   'blind_cv_redact',
   'watermark_pdf',
   'pdf_to_office',
+  'in_doc_edit',
 ]);
 
 // --- CORS CONFIGURATION FOR inkpdf.co ---
@@ -97,6 +98,25 @@ function startsWithPdfHeader(buf) {
     buf[3] === 0x46 &&
     buf[4] === 0x2d
   );
+}
+
+function parseHexRgb(hex, fallback = [0.06, 0.09, 0.16]) {
+  const clean = String(hex || '').replace('#', '').trim();
+  if (clean.length !== 6) return rgb(fallback[0], fallback[1], fallback[2]);
+  const r = parseInt(clean.slice(0, 2), 16) / 255;
+  const g = parseInt(clean.slice(2, 4), 16) / 255;
+  const b = parseInt(clean.slice(4, 6), 16) / 255;
+  if (![r, g, b].every(Number.isFinite)) return rgb(fallback[0], fallback[1], fallback[2]);
+  return rgb(r, g, b);
+}
+
+function toPdfRect(box, pageWidth, pageHeight) {
+  const x = Math.max(0, Math.min(1, Number(box.x) || 0)) * pageWidth;
+  const w = Math.max(0.01, Math.min(1, Number(box.w) || 0.1)) * pageWidth;
+  const h = Math.max(0.01, Math.min(1, Number(box.h) || 0.04)) * pageHeight;
+  const topY = Math.max(0, Math.min(1, Number(box.y) || 0)) * pageHeight;
+  const y = pageHeight - topY - h;
+  return { x, y, w, h };
 }
 
 function timingSafeEqualStr(a, b) {
@@ -367,7 +387,7 @@ app.post('/api/usage/log', authenticateToken, checkUsageLimit, async (req, res) 
 
   if (PRO_ONLY_OPERATIONS.has(actionType) && !req.isPro) {
     return res.status(403).json({
-      error: 'Burn-in redaction, blind-CV scrubbing, and watermarks require InkPDF Pro (R150/month ZAR).',
+      error: 'Burn-in redaction, blind-CV scrubbing, in-document editing, and watermarks require InkPDF Pro (R150/month ZAR).',
       code: 'PRO_REQUIRED',
       plan: 'InkPDF Pro (ZAR)',
       amountZar: 150,
@@ -415,6 +435,135 @@ app.get('/api/usage/status', authenticateToken, async (req, res) => {
   } catch (err) {
     console.error('Fetch Usage Status Error:', err);
     res.status(500).json({ error: 'Failed to fetch usage status.' });
+  }
+});
+
+// --- TIER 3 IN-DOCUMENT TEXT & IMAGE EDITING (PRO-GATED) ---
+
+const editUpload = upload.fields([
+  { name: 'file', maxCount: 1 },
+  { name: 'images', maxCount: 25 },
+]);
+
+app.post('/api/edit/apply', authenticateToken, requirePro('in_doc_edit'), editUpload, async (req, res) => {
+  const pdfFile = req.files?.file?.[0];
+  if (!pdfFile || !startsWithPdfHeader(pdfFile.buffer)) {
+    return res.status(400).json({ error: 'Valid PDF file is required.' });
+  }
+
+  let textEditsByPage = {};
+  let imageReplacementsByPage = {};
+  try {
+    const parsedText = JSON.parse(req.body?.textEdits || '{}');
+    if (parsedText && typeof parsedText === 'object') textEditsByPage = parsedText;
+  } catch {
+    return res.status(400).json({ error: 'Invalid textEdits JSON payload.' });
+  }
+
+  try {
+    const parsedImages = JSON.parse(req.body?.imageReplacements || '{}');
+    if (parsedImages && typeof parsedImages === 'object') imageReplacementsByPage = parsedImages;
+  } catch {
+    return res.status(400).json({ error: 'Invalid imageReplacements JSON payload.' });
+  }
+
+  const uploadedImagesByName = new Map();
+  for (const img of req.files?.images || []) {
+    uploadedImagesByName.set(img.originalname, img);
+  }
+
+  try {
+    const pdfDoc = await PDFDocument.load(pdfFile.buffer, { ignoreEncryption: false });
+    const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+    const pages = pdfDoc.getPages();
+
+    for (let i = 0; i < pages.length; i++) {
+      const pageNum = i + 1;
+      const page = pages[i];
+      const { width, height } = page.getSize();
+
+      const pageImageEdits =
+        imageReplacementsByPage[pageNum] || imageReplacementsByPage[String(pageNum)] || [];
+
+      for (const item of pageImageEdits) {
+        const uploaded = uploadedImagesByName.get(item?.fileName);
+        if (!uploaded?.buffer?.length) continue;
+
+        const rect = toPdfRect(item, width, height);
+        page.drawRectangle({
+          x: rect.x,
+          y: rect.y,
+          width: rect.w,
+          height: rect.h,
+          color: parseHexRgb(item.bgFill || '#ffffff', [1, 1, 1]),
+        });
+
+        const isPng =
+          uploaded.mimetype === 'image/png' ||
+          (uploaded.buffer[0] === 0x89 && uploaded.buffer[1] === 0x50);
+        const embedded = isPng
+          ? await pdfDoc.embedPng(uploaded.buffer)
+          : await pdfDoc.embedJpg(uploaded.buffer);
+
+        page.drawImage(embedded, {
+          x: rect.x,
+          y: rect.y,
+          width: rect.w,
+          height: rect.h,
+        });
+      }
+
+      const pageTextEdits =
+        textEditsByPage[pageNum] || textEditsByPage[String(pageNum)] || [];
+
+      for (const edit of pageTextEdits) {
+        const rect = toPdfRect(edit, width, height);
+        page.drawRectangle({
+          x: rect.x,
+          y: rect.y,
+          width: rect.w,
+          height: rect.h,
+          color: parseHexRgb(edit.bgFill || '#ffffff', [1, 1, 1]),
+        });
+
+        const text = String(edit.text || '');
+        if (text.trim().length > 0) {
+          const fontSize = Math.max(
+            6,
+            Math.min(72, Number(edit.fontSize) || Math.max(10, rect.h * 0.72))
+          );
+          const color = parseHexRgb(edit.color || '#0f172a', [0.06, 0.09, 0.16]);
+          const lines = text.split('\n');
+          const lineHeight = fontSize * 1.2;
+
+          lines.forEach((line, idx) => {
+            const baselineY = rect.y + rect.h - fontSize - idx * lineHeight;
+            if (baselineY < rect.y - fontSize) return;
+            page.drawText(line, {
+              x: rect.x + 2,
+              y: Math.max(rect.y + 1, baselineY),
+              size: fontSize,
+              font,
+              color,
+              maxWidth: Math.max(10, rect.w - 4),
+            });
+          });
+        }
+      }
+    }
+
+    const outBytes = await pdfDoc.save();
+    res
+      .status(200)
+      .set({
+        'Content-Type': 'application/pdf',
+        'Cache-Control': 'no-store, private',
+        'X-Content-Type-Options': 'nosniff',
+      })
+      .send(Buffer.from(outBytes));
+  } catch (err) {
+    console.error('In-doc edit error:', err);
+    res.status(500).json({ error: 'Failed to apply in-document edits.' });
   }
 });
 

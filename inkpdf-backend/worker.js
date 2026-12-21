@@ -19,6 +19,7 @@ const PRO_ONLY_OPERATIONS = new Set([
   'blind_cv_redact',
   'watermark_pdf',
   'pdf_to_office',
+  'in_doc_edit',
 ]);
 
 // Constant-time string comparison for signature verification
@@ -568,6 +569,115 @@ app.post('/api/convert/pdf-to-office', async (c) => {
   }
 });
 
+// Tier 3 In-Document Text & Image Editing: Pro-gated bridge
+app.post('/api/edit/apply', async (c) => {
+  const { errorResponse } = await enforceProRoute(
+    c,
+    'in_doc_edit',
+    'InkPDF Pro subscription is required for in-document text and image editing.'
+  );
+  if (errorResponse) return errorResponse;
+
+  if (!c.env.CONVERTER_SERVICE_URL) {
+    return c.json(
+      { error: 'In-document editing engine is not configured (missing CONVERTER_SERVICE_URL).' },
+      501
+    );
+  }
+
+  let formData;
+  try {
+    formData = await c.req.formData();
+  } catch {
+    return c.json({ error: 'Expected multipart/form-data payload' }, 400);
+  }
+
+  const file = formData.get('file');
+  if (!file || typeof file.arrayBuffer !== 'function') {
+    return c.json({ error: 'Missing PDF file in form data' }, 400);
+  }
+
+  if (typeof file.size === 'number' && file.size > MAX_CONVERT_FILE_BYTES) {
+    return c.json({ error: 'PDF exceeds 25 MB limit' }, 413);
+  }
+
+  const rawBytes = new Uint8Array(await file.arrayBuffer());
+  if (rawBytes.byteLength > MAX_CONVERT_FILE_BYTES) {
+    return c.json({ error: 'PDF exceeds 25 MB limit' }, 413);
+  }
+  if (!startsWithPdfHeader(rawBytes)) {
+    return c.json({ error: 'Uploaded file is not a valid PDF' }, 415);
+  }
+
+  const textEdits = String(formData.get('textEdits') || '{}');
+  const imageReplacements = String(formData.get('imageReplacements') || '{}');
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), CONVERT_TIMEOUT_MS);
+
+  try {
+    const forwardForm = new FormData();
+    forwardForm.append(
+      'file',
+      new Blob([rawBytes], { type: 'application/pdf' }),
+      file.name || 'document.pdf'
+    );
+    forwardForm.append('textEdits', textEdits);
+    forwardForm.append('imageReplacements', imageReplacements);
+
+    for (const entry of formData.getAll('images')) {
+      if (entry && typeof entry.arrayBuffer === 'function') {
+        const imgBytes = new Uint8Array(await entry.arrayBuffer());
+        forwardForm.append(
+          'images',
+          new Blob([imgBytes], { type: entry.type || 'application/octet-stream' }),
+          entry.name || 'image'
+        );
+      }
+    }
+
+    const headers = {};
+    if (c.env.CONVERTER_API_KEY) {
+      headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
+    }
+
+    const upstream = await fetch(`${c.env.CONVERTER_SERVICE_URL}/edit/apply`, {
+      method: 'POST',
+      headers,
+      body: forwardForm,
+      signal: controller.signal,
+    });
+
+    clearTimeout(timeoutId);
+
+    if (!upstream.ok) {
+      return c.json({ error: `Edit service returned ${upstream.status}` }, 502);
+    }
+
+    const editedBytes = new Uint8Array(await upstream.arrayBuffer());
+    if (!startsWithPdfHeader(editedBytes)) {
+      return c.json({ error: 'Edit service did not return a valid PDF' }, 502);
+    }
+
+    return new Response(editedBytes, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Length': String(editedBytes.byteLength),
+        'Cache-Control': 'no-store, private',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  } catch (err) {
+    clearTimeout(timeoutId);
+    const isTimeout = err?.name === 'AbortError';
+    return c.json(
+      { error: isTimeout ? 'In-document edit timed out' : 'Failed to apply in-document edits' },
+      isTimeout ? 504 : 502
+    );
+  }
+});
+
 // Tier 3 Redaction: Pro-gated server-side flatten/redact bridge
 app.post('/api/redact/flatten', async (c) => {
   const { errorResponse } = await enforceProRoute(
@@ -937,7 +1047,7 @@ app.post('/api/usage/log', async (c) => {
       return c.json(
         {
           error:
-            'Burn-in redaction, blind-CV scrubbing, and watermarks require InkPDF Pro (R150/month ZAR).',
+            'Burn-in redaction, blind-CV scrubbing, in-document editing, and watermarks require InkPDF Pro (R150/month ZAR).',
           code: 'PRO_REQUIRED',
           operation,
           isPro: false,
