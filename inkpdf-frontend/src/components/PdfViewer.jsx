@@ -6,6 +6,10 @@ import {
   importAnnotationsFromPdfJs,
 } from "./pdfAnnotationsCodec";
 import { applyRedactionsAndWatermark } from "../utils/pdfRedactionWatermark";
+import {
+  applyInDocTextAndImageEdits,
+  normalizeBoxForPageRotation,
+} from "../utils/pdfInDocEditor";
 
 // Configure worker if your bundler doesn't inline it automatically
 if (
@@ -323,6 +327,7 @@ export default function PdfViewer({
   onOperationComplete,
 }) {
   const fileInputRef = useRef(null);
+  const replacementImageInputRef = useRef(null);
   const dragDepthRef = useRef(0);
   const canvasRef = useRef(null);
   const textLayerRef = useRef(null);
@@ -371,6 +376,17 @@ export default function PdfViewer({
     pages: "all",
   });
 
+  // Tier 3 In-Document Text & Image Editing state
+  const [editTool, setEditTool] = useState("none"); // "none" | "text" | "image"
+  const [textEditsByPage, setTextEditsByPage] = useState({});
+  const [imageReplacementsByPage, setImageReplacementsByPage] = useState({});
+  const [draftEditBox, setDraftEditBox] = useState(null);
+  const [pendingEditBox, setPendingEditBox] = useState(null);
+  const [pendingTextValue, setPendingTextValue] = useState("");
+  const [editFontSize, setEditFontSize] = useState(12);
+  const [editTextColor, setEditTextColor] = useState("#0f172a");
+  const [editModeType, setEditModeType] = useState("overlay"); // "overlay" | "reflow"
+
   // Tier 1 Note-Taking & Comments state
   const [notesPanelOpen, setNotesPanelOpen] = useState(true);
   const [notesByPage, setNotesByPage] = useState({});
@@ -387,6 +403,8 @@ export default function PdfViewer({
 
   const currentPageHighlights = highlightsByPage[pageNum] || [];
   const currentPageRedactions = redactionsByPage[pageNum] || [];
+  const currentPageTextEdits = textEditsByPage[pageNum] || [];
+  const currentPageImageEdits = imageReplacementsByPage[pageNum] || [];
   const currentPageNotes = notesByPage[pageNum] || [];
   const activeColorStyle = COLOR_MAP[highlightColor] || HIGHLIGHT_COLORS[0];
 
@@ -400,6 +418,18 @@ export default function PdfViewer({
     0
   );
 
+  const totalTextEditsCount = Object.values(textEditsByPage).reduce(
+    (acc, arr) => acc + (arr?.length || 0),
+    0
+  );
+
+  const totalImageEditsCount = Object.values(imageReplacementsByPage).reduce(
+    (acc, arr) => acc + (arr?.length || 0),
+    0
+  );
+
+  const totalInDocEditsCount = totalTextEditsCount + totalImageEditsCount;
+
   const totalNotesCount = Object.values(notesByPage).reduce(
     (acc, arr) => acc + (arr?.length || 0),
     0
@@ -410,10 +440,7 @@ export default function PdfViewer({
     !isPro && !isEditingExistingNote && totalNotesCount >= maxNotes;
   const exportQuotaExceeded = !isPro && usedPdfExportsCount >= maxPdfExports;
   const canUseRedactionPro = isPro || !requireProForRedaction;
-
-  const currentOcrPage = Array.isArray(ocrPages)
-    ? ocrPages.find((p) => p.pageNumber === pageNum)
-    : null;
+  const activeRotation = (((rotation % 360) + 360) % 360);
 
   const ocrMatches = React.useMemo(() => {
     const q = ocrSearchQuery.trim().toLowerCase();
@@ -462,6 +489,21 @@ export default function PdfViewer({
       });
     },
     [onQuotaExceeded, isPro, totalRedactionsCount, fileName, pageNum]
+  );
+
+  const triggerInDocEditPaywall = useCallback(
+    (feature = "in_doc_edit") => {
+      onQuotaExceeded?.({
+        action: "in_doc_edit",
+        feature,
+        tier: isPro ? "pro" : "free",
+        currentCount: totalInDocEditsCount,
+        limit: 0,
+        fileName,
+        pageNum,
+      });
+    },
+    [onQuotaExceeded, isPro, totalInDocEditsCount, fileName, pageNum]
   );
 
   useEffect(() => {
@@ -529,11 +571,16 @@ export default function PdfViewer({
       setRotation(0);
       setHighlightsByPage(imported.highlightsByPage || {});
       setRedactionsByPage({});
+      setTextEditsByPage({});
+      setImageReplacementsByPage({});
+      setEditTool("none");
+      setPendingEditBox(null);
       setNotesByPage(imported.notesByPage || {});
       setActiveNoteTarget({ type: "page", highlightId: null, noteId: null });
       setNoteDraftText("");
       setDraftBox(null);
       setDraftRedaction(null);
+      setDraftEditBox(null);
       setFileName(label);
     } catch (err) {
       if (err?.name !== "RenderingCancelledException") {
@@ -689,7 +736,9 @@ export default function PdfViewer({
     if (!preset) return;
 
     setHighlightMode(false);
+    setEditTool("none");
     setDraftBox(null);
+    setDraftEditBox(null);
     setRedactMode(true);
     setRedactionFill(preset.fill);
     setRedactionLabel(preset.labelText);
@@ -728,10 +777,26 @@ export default function PdfViewer({
       const next = !prev;
       if (next) {
         setHighlightMode(false);
+        setEditTool("none");
         setDraftBox(null);
+        setDraftEditBox(null);
       }
       return next;
     });
+  };
+
+  const handleSelectEditTool = (tool) => {
+    if (!isPro) {
+      triggerInDocEditPaywall(tool === "image" ? "replace_image" : "edit_text");
+      return;
+    }
+    setEditTool((prev) => (prev === tool ? "none" : tool));
+    setHighlightMode(false);
+    setRedactMode(false);
+    setDraftBox(null);
+    setDraftRedaction(null);
+    setDraftEditBox(null);
+    setPendingEditBox(null);
   };
 
   const handleApplyRolePresetGated = (presetId) => {
@@ -812,6 +877,209 @@ export default function PdfViewer({
       }
       return next;
     });
+  };
+
+  const handlePointerDownStage = (e) => {
+    if (!pageStageRef.current) return;
+    const rect = pageStageRef.current.getBoundingClientRect();
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+
+    if (redactMode) {
+      setDraftRedaction({ startX: x, startY: y, x, y, w: 0, h: 0 });
+      return;
+    }
+
+    if (editTool !== "none") {
+      setDraftEditBox({ startX: x, startY: y, x, y, w: 0, h: 0 });
+      return;
+    }
+
+    if (highlightMode) {
+      const sel = window.getSelection();
+      if (sel && !sel.isCollapsed && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        const rects = Array.from(range.getClientRects())
+          .filter((r) => r.width > 2 && r.height > 2)
+          .map((r) => ({
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+            height: r.height,
+          }));
+        const merged = mergeHorizontalBoxes(rects, rect);
+        if (merged.length > 0) {
+          addHighlightsToCurrentPage(merged, highlightColor);
+          sel.removeAllRanges();
+          return;
+        }
+      }
+      setDraftBox({ startX: x, startY: y, x, y, w: 0, h: 0 });
+    }
+  };
+
+  const handlePointerMoveStage = (e) => {
+    if (!pageStageRef.current) return;
+    const rect = pageStageRef.current.getBoundingClientRect();
+    const curX = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const curY = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+
+    if (draftRedaction) {
+      setDraftRedaction((prev) => ({
+        ...prev,
+        x: Math.min(prev.startX, curX),
+        y: Math.min(prev.startY, curY),
+        w: Math.abs(curX - prev.startX),
+        h: Math.abs(curY - prev.startY),
+      }));
+      return;
+    }
+
+    if (draftEditBox) {
+      setDraftEditBox((prev) => ({
+        ...prev,
+        x: Math.min(prev.startX, curX),
+        y: Math.min(prev.startY, curY),
+        w: Math.abs(curX - prev.startX),
+        h: Math.abs(curY - prev.startY),
+      }));
+      return;
+    }
+
+    if (draftBox) {
+      setDraftBox((prev) => ({
+        ...prev,
+        x: Math.min(prev.startX, curX),
+        y: Math.min(prev.startY, curY),
+        w: Math.abs(curX - prev.startX),
+        h: Math.abs(curY - prev.startY),
+      }));
+    }
+  };
+
+  const handlePointerUpStage = () => {
+    if (draftRedaction) {
+      if (draftRedaction.w > 0.01 && draftRedaction.h > 0.01) {
+        const normalized = normalizeBoxForPageRotation(
+          draftRedaction,
+          activeRotation
+        );
+        setRedactionsByPage((prev) => ({
+          ...prev,
+          [pageNum]: [
+            ...(prev[pageNum] || []),
+            {
+              id: `${Date.now()}-${pageNum}-${Math.random().toString(36).slice(2, 7)}`,
+              x: normalized.x,
+              y: normalized.y,
+              w: normalized.w,
+              h: normalized.h,
+              fill: redactionFill,
+              label: redactionLabel,
+            },
+          ],
+        }));
+      }
+      setDraftRedaction(null);
+      return;
+    }
+
+    if (draftEditBox) {
+      if (draftEditBox.w > 0.015 && draftEditBox.h > 0.012) {
+        const box = {
+          pageNum,
+          x: draftEditBox.x,
+          y: draftEditBox.y,
+          w: draftEditBox.w,
+          h: draftEditBox.h,
+          viewerRotation: activeRotation,
+        };
+        if (editTool === "image") {
+          setPendingEditBox(box);
+          replacementImageInputRef.current?.click();
+        } else if (editTool === "text") {
+          setPendingEditBox(box);
+          setPendingTextValue("");
+        }
+      }
+      setDraftEditBox(null);
+      return;
+    }
+
+    if (draftBox) {
+      if (draftBox.w > 0.01 && draftBox.h > 0.01) {
+        addHighlightsToCurrentPage(
+          [
+            {
+              x: draftBox.x,
+              y: draftBox.y,
+              w: draftBox.w,
+              h: draftBox.h,
+            },
+          ],
+          highlightColor
+        );
+      }
+      setDraftBox(null);
+    }
+  };
+
+  const handleReplacementImagePicked = async (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file || !pendingEditBox) return;
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const targetPage = pendingEditBox.pageNum;
+    setImageReplacementsByPage((prev) => ({
+      ...prev,
+      [targetPage]: [
+        ...(prev[targetPage] || []),
+        {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          x: pendingEditBox.x,
+          y: pendingEditBox.y,
+          w: pendingEditBox.w,
+          h: pendingEditBox.h,
+          viewerRotation: pendingEditBox.viewerRotation,
+          bytes,
+          mimeType: file.type || "image/png",
+          bgFill: "#ffffff",
+        },
+      ],
+    }));
+    setPendingEditBox(null);
+  };
+
+  const handleCommitPendingTextEdit = (e) => {
+    e?.preventDefault();
+    if (!pendingEditBox) return;
+    const trimmed = pendingTextValue.trim();
+    if (trimmed) {
+      const targetPage = pendingEditBox.pageNum;
+      setTextEditsByPage((prev) => ({
+        ...prev,
+        [targetPage]: [
+          ...(prev[targetPage] || []),
+          {
+            id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            x: pendingEditBox.x,
+            y: pendingEditBox.y,
+            w: pendingEditBox.w,
+            h: pendingEditBox.h,
+            viewerRotation: pendingEditBox.viewerRotation,
+            text: trimmed,
+            fontSize: editFontSize,
+            color: editTextColor,
+            bgFill: "#ffffff",
+            mode: editModeType,
+          },
+        ],
+      }));
+    }
+    setPendingEditBox(null);
+    setPendingTextValue("");
   };
 
   const handleSelectHighlightForNote = (hl) => {
@@ -995,6 +1263,61 @@ export default function PdfViewer({
     }
   };
 
+  const handleExportEditedPdf = async () => {
+    setError("");
+
+    if (!isPro) {
+      triggerInDocEditPaywall("export_edited_pdf");
+      return;
+    }
+
+    if (!sourceBytes) {
+      setError("Original PDF bytes are unavailable for export.");
+      return;
+    }
+
+    setIsExporting(true);
+    try {
+      const {
+        bytes,
+        editedPages,
+        textEditCount,
+        reflowedStreamCount,
+        imageReplacementCount,
+      } = await applyInDocTextAndImageEdits(new Uint8Array(sourceBytes.slice()), {
+        textEditsByPage,
+        imageReplacementsByPage,
+      });
+
+      const blob = new Blob([bytes], { type: "application/pdf" });
+      const blobUrl = URL.createObjectURL(blob);
+      const baseName = (fileName || "document.pdf").replace(/\.pdf$/i, "");
+      const outName = `${baseName}-edited.pdf`;
+
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = outName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
+
+      onPdfExported?.({
+        fileName: outName,
+        mode: "in_doc_edit",
+        editedPages,
+        textEditCount,
+        reflowedStreamCount,
+        imageReplacementCount,
+      });
+      onOperationComplete?.();
+    } catch (err) {
+      setError(err?.message || "Failed to export edited PDF.");
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const handleExportRedactedPdf = async () => {
     setError("");
 
@@ -1083,831 +1406,586 @@ export default function PdfViewer({
       });
       onOperationComplete?.();
     } catch (err) {
-      setError(err?.message || "Failed to burn in redactions and export PDF.");
+      setError(
+        err?.message ||
+          "Failed to export redacted PDF. Encrypted files may not be editable."
+      );
     } finally {
       setIsExporting(false);
     }
   };
 
-  const getRelativePoint = (e) => {
-    const rect = pageStageRef.current?.getBoundingClientRect();
-    if (!rect || rect.width === 0 || rect.height === 0) return null;
-    return {
-      x: Math.min(Math.max(0, e.clientX - rect.left), rect.width),
-      y: Math.min(Math.max(0, e.clientY - rect.top), rect.height),
-      width: rect.width,
-      height: rect.height,
-    };
-  };
-
-  const handleStagePointerDown = (e) => {
-    if (e.button !== 0) return;
-    if (e.target && e.target.tagName === "SPAN") {
-      return;
-    }
-    const pt = getRelativePoint(e);
-    if (!pt) return;
-
-    if (redactMode) {
-      if (!canUseRedactionPro) {
-        triggerRedactionPaywall("draw_redaction");
-        return;
-      }
-      e.currentTarget.setPointerCapture?.(e.pointerId);
-      setDraftRedaction({
-        startX: pt.x,
-        startY: pt.y,
-        x: pt.x,
-        y: pt.y,
-        w: 0,
-        h: 0,
-      });
-      return;
-    }
-
-    if (!highlightMode) return;
-    e.currentTarget.setPointerCapture?.(e.pointerId);
-    setDraftBox({
-      startX: pt.x,
-      startY: pt.y,
-      x: pt.x,
-      y: pt.y,
-      w: 0,
-      h: 0,
-    });
-  };
-
-  const handleStagePointerMove = (e) => {
-    const pt = getRelativePoint(e);
-    if (!pt) return;
-
-    if (redactMode && draftRedaction) {
-      setDraftRedaction((prev) => ({
-        ...prev,
-        x: Math.min(prev.startX, pt.x),
-        y: Math.min(prev.startY, pt.y),
-        w: Math.abs(pt.x - prev.startX),
-        h: Math.abs(pt.y - prev.startY),
-      }));
-      return;
-    }
-
-    if (!highlightMode || !draftBox) return;
-    setDraftBox((prev) => ({
-      ...prev,
-      x: Math.min(prev.startX, pt.x),
-      y: Math.min(prev.startY, pt.y),
-      w: Math.abs(pt.x - prev.startX),
-      h: Math.abs(pt.y - prev.startY),
-    }));
-  };
-
-  const handleStagePointerUp = (e) => {
-    if (redactMode && draftRedaction) {
-      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      const rect = pageStageRef.current?.getBoundingClientRect();
-      if (
-        rect &&
-        rect.width > 0 &&
-        rect.height > 0 &&
-        draftRedaction.w > 6 &&
-        draftRedaction.h > 4
-      ) {
-        const entry = {
-          id: `${Date.now()}-${pageNum}-${Math.random().toString(36).slice(2, 7)}`,
-          x: draftRedaction.x / rect.width,
-          y: draftRedaction.y / rect.height,
-          w: draftRedaction.w / rect.width,
-          h: draftRedaction.h / rect.height,
-          fill: redactionFill,
-          label: redactionLabel.trim(),
-        };
-        setRedactionsByPage((prev) => ({
-          ...prev,
-          [pageNum]: [...(prev[pageNum] || []), entry],
-        }));
-      }
-      setDraftRedaction(null);
-      return;
-    }
-
-    if (!highlightMode) return;
-
-    if (draftBox) {
-      if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-      const rect = pageStageRef.current?.getBoundingClientRect();
-      if (
-        rect &&
-        rect.width > 0 &&
-        rect.height > 0 &&
-        draftBox.w > 6 &&
-        draftBox.h > 4
-      ) {
-        addHighlightsToCurrentPage([
-          {
-            x: draftBox.x / rect.width,
-            y: draftBox.y / rect.height,
-            w: draftBox.w / rect.width,
-            h: draftBox.h / rect.height,
-          },
-        ]);
-      }
-      setDraftBox(null);
-      return;
-    }
-
-    const selection = window.getSelection?.();
-    const stageEl = pageStageRef.current;
-    if (!selection || selection.isCollapsed || !stageEl) return;
-
-    const range = selection.getRangeAt(0);
-    if (
-      !stageEl.contains(range.commonAncestorContainer) &&
-      !textLayerRef.current?.contains(range.commonAncestorContainer)
-    ) {
-      return;
-    }
-
-    const stageRect = stageEl.getBoundingClientRect();
-    if (stageRect.width === 0 || stageRect.height === 0) return;
-
-    const clientRects = Array.from(range.getClientRects()).filter(
-      (r) => r.width > 1 && r.height > 1
-    );
-    const normalizedBoxes = clientRects.map((r) => ({
-      left: r.left,
-      top: r.top,
-      right: r.right,
-      bottom: r.bottom,
-      height: r.height,
-    }));
-
-    const merged = mergeHorizontalBoxes(normalizedBoxes, stageRect);
-    if (merged.length > 0) {
-      addHighlightsToCurrentPage(merged);
-      selection.removeAllRanges();
-    }
-  };
-
-  const handleDragEnter = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dragDepthRef.current += 1;
-    setIsDragging(true);
-  };
-
-  const handleDragOver = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (e.dataTransfer) {
-      e.dataTransfer.dropEffect = "copy";
-    }
-    if (!isDragging) {
-      setIsDragging(true);
-    }
-  };
-
-  const handleDragLeave = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) {
-      setIsDragging(false);
-    }
-  };
-
-  const handleDrop = (e) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dragDepthRef.current = 0;
-    setIsDragging(false);
-
-    const droppedFiles = Array.from(e.dataTransfer?.files || []);
-    if (droppedFiles.length === 0) {
-      setError("No file detected in drop event.");
-      return;
-    }
-
-    if (droppedFiles.length > 1) {
-      setError("Please drop a single PDF file at a time.");
-      return;
-    }
-
-    handleIncomingFile(droppedFiles[0]);
-  };
-
-  const handleInputChange = (e) => {
-    const selected = e.target.files?.[0];
-    handleIncomingFile(selected);
-    e.target.value = "";
-  };
-
-  const openFilePicker = () => {
-    setError("");
-    fileInputRef.current?.click();
-  };
-
-  const highlightNoteMap = Object.fromEntries(
-    currentPageNotes
-      .filter((n) => n.targetType === "highlight" && n.highlightId)
-      .map((n) => [n.highlightId, n])
-  );
-
   return (
     <div
-      onDragEnter={handleDragEnter}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
-      aria-label="PDF viewer dropzone"
-      className={`relative min-h-[420px] w-full rounded-xl border-2 border-dashed transition-colors ${
-        isDragging
-          ? "border-indigo-500 bg-indigo-50/70"
-          : "border-slate-300 bg-[#fdfbf7]"
-      }`}
+      className="flex h-full flex-col bg-slate-100 text-slate-900"
+      onDragEnter={(e) => {
+        e.preventDefault();
+        dragDepthRef.current += 1;
+        setIsDragging(true);
+      }}
+      onDragLeave={(e) => {
+        e.preventDefault();
+        dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+        if (dragDepthRef.current === 0) setIsDragging(false);
+      }}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        dragDepthRef.current = 0;
+        setIsDragging(false);
+        const file = e.dataTransfer?.files?.[0];
+        if (file) handleIncomingFile(file);
+      }}
     >
       <input
         ref={fileInputRef}
         type="file"
         accept="application/pdf,.pdf"
-        onChange={handleInputChange}
         className="hidden"
+        onChange={(e) => {
+          const f = e.target.files?.[0];
+          e.target.value = "";
+          if (f) handleIncomingFile(f);
+        }}
+      />
+      <input
+        ref={replacementImageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,.png,.jpg,.jpeg"
+        className="hidden"
+        onChange={handleReplacementImagePicked}
       />
 
-      {isDragging && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col items-center justify-center rounded-xl bg-indigo-500/10 backdrop-blur-[1px]">
-          <div className="rounded-lg border border-indigo-400 bg-white px-5 py-3 text-center shadow-sm">
-            <p className="text-sm font-semibold text-indigo-700">
-              Drop PDF to load
-            </p>
-            <p className="text-xs text-slate-500">
-              Release anywhere on the viewer
-            </p>
-          </div>
+      {/* Top Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-white px-3 py-2 text-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium hover:bg-slate-50"
+          >
+            Open PDF
+          </button>
+
+          <button
+            type="button"
+            disabled={pageNum <= 1}
+            onClick={() => setPageNum((p) => Math.max(1, p - 1))}
+            className="rounded border border-slate-300 px-2 py-1 disabled:opacity-40"
+          >
+            Prev
+          </button>
+          <span className="px-1 font-medium">
+            {numPages ? `${pageNum} / ${numPages}` : "0 / 0"}
+          </span>
+          <button
+            type="button"
+            disabled={pageNum >= numPages}
+            onClick={() => setPageNum((p) => Math.min(numPages, p + 1))}
+            className="rounded border border-slate-300 px-2 py-1 disabled:opacity-40"
+          >
+            Next
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setScale((s) => Math.max(0.6, +(s - 0.15).toFixed(2)))}
+            className="rounded border border-slate-300 px-2 py-1"
+          >
+            -
+          </button>
+          <span className="w-11 text-center">{Math.round(scale * 100)}%</span>
+          <button
+            type="button"
+            onClick={() => setScale((s) => Math.min(2.5, +(s + 0.15).toFixed(2)))}
+            className="rounded border border-slate-300 px-2 py-1"
+          >
+            +
+          </button>
+          <button
+            type="button"
+            onClick={() => setRotation((r) => (r + 90) % 360)}
+            className="rounded border border-slate-300 px-2 py-1"
+          >
+            Rotate ({activeRotation}°)
+          </button>
         </div>
-      )}
 
-      {pdfDoc ? (
-        <div className="space-y-4 p-4">
-          {/* Navigation, Zoom & Download Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
-            <div className="flex items-center gap-2 truncate">
-              <span className="font-semibold text-slate-800 truncate">
-                {fileName}
-              </span>
-              {isPro ? (
-                <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
-                  Pro
-                </span>
-              ) : (
-                <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                  Free · Notes {totalNotesCount}/{maxNotes} · Exports{" "}
-                  {usedPdfExportsCount}/{maxPdfExports}
-                </span>
-              )}
-            </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setHighlightMode((m) => !m);
+              setRedactMode(false);
+              setEditTool("none");
+            }}
+            className={`rounded border px-2 py-1 font-medium ${
+              highlightMode
+                ? "border-amber-600 bg-amber-100 text-amber-950"
+                : "border-slate-300 bg-white"
+            }`}
+          >
+            Highlight
+          </button>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={pageNum <= 1}
-                onClick={() => setPageNum((p) => Math.max(1, p - 1))}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 disabled:opacity-40"
-              >
-                Prev
-              </button>
-              <span className="text-slate-600">
-                Page <strong>{pageNum}</strong> of <strong>{numPages}</strong>
-              </span>
-              <button
-                type="button"
-                disabled={pageNum >= numPages}
-                onClick={() => setPageNum((p) => Math.min(numPages, p + 1))}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 disabled:opacity-40"
-              >
-                Next
-              </button>
-
-              <button
-                type="button"
-                onClick={() =>
-                  setScale((s) => Math.max(0.6, +(s - 0.2).toFixed(1)))
-                }
-                className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700"
-              >
-                -
-              </button>
-              <span className="text-slate-600">{Math.round(scale * 100)}%</span>
-              <button
-                type="button"
-                onClick={() =>
-                  setScale((s) => Math.min(2.5, +(s + 0.2).toFixed(1)))
-                }
-                className="rounded border border-slate-300 bg-white px-2 py-1 font-medium text-slate-700"
-              >
-                +
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setRotation((r) => (r + 90) % 360)}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700"
-              >
-                Rotate
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setNotesPanelOpen((o) => !o)}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
-              >
-                {notesPanelOpen
-                  ? `Hide Notes (${totalNotesCount})`
-                  : `Notes (${totalNotesCount})`}
-              </button>
-
-              <button
-                type="button"
-                onClick={openFilePicker}
-                className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium text-slate-700 hover:bg-slate-100"
-              >
-                Replace PDF
-              </button>
-
-              <button
-                type="button"
-                disabled={!sourceBytes || isExporting}
-                aria-disabled={exportQuotaExceeded}
-                onClick={handleDownloadHighlightedPdf}
-                className={`rounded px-3 py-1 font-semibold text-white disabled:opacity-40 ${
-                  exportQuotaExceeded
-                    ? "bg-amber-600 hover:bg-amber-700"
-                    : "bg-indigo-600 hover:bg-indigo-700"
-                }`}
-              >
-                {isExporting
-                  ? "Exporting..."
-                  : exportQuotaExceeded
-                  ? "Upgrade to Export"
-                  : "Download PDF"}
-              </button>
-            </div>
-          </div>
-
-          {/* Highlight Mode, Color Swatches & Clear Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-amber-50/40 px-3 py-2 text-xs">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                aria-pressed={highlightMode}
-                onClick={() => {
-                  setHighlightMode((prev) => {
-                    const next = !prev;
-                    if (next) setRedactMode(false);
-                    return next;
-                  });
-                }}
-                className={`rounded px-2.5 py-1 font-semibold ${
-                  highlightMode
-                    ? "bg-amber-500 text-white"
-                    : "border border-slate-300 bg-white text-slate-700"
-                }`}
-              >
-                {highlightMode ? "Highlighting (ON)" : "Highlight Text"}
-              </button>
-
-              {HIGHLIGHT_COLORS.map((c) => (
-                <button
-                  key={c.id}
-                  type="button"
-                  onClick={() => setHighlightColor(c.id)}
-                  className={`h-5 w-5 rounded-full border ${c.swatchClass} ${
-                    highlightColor === c.id ? "ring-2 ring-indigo-600" : ""
-                  }`}
-                  title={c.label}
-                />
-              ))}
-
-              <button
-                type="button"
-                disabled={currentPageHighlights.length === 0}
-                onClick={handleUndoHighlight}
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 disabled:opacity-40"
-              >
-                Undo
-              </button>
-              <button
-                type="button"
-                disabled={currentPageHighlights.length === 0}
-                onClick={handleClearPageHighlights}
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 disabled:opacity-40"
-              >
-                Clear Page
-              </button>
-              <button
-                type="button"
-                disabled={totalHighlightsCount === 0}
-                onClick={handleClearAllHighlights}
-                className="rounded border border-slate-300 bg-white px-2 py-1 text-slate-700 disabled:opacity-40"
-              >
-                Clear All ({totalHighlightsCount})
-              </button>
-            </div>
-          </div>
-
-          {/* Burn-In Redaction, Presets & Watermark Controls */}
-          <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  aria-pressed={redactMode}
-                  onClick={handleToggleRedactMode}
-                  className={`rounded px-2.5 py-1 font-semibold ${
-                    redactMode
-                      ? "bg-rose-600 text-white"
-                      : "bg-slate-800 text-slate-200 hover:bg-slate-700"
-                  }`}
-                >
-                  {!canUseRedactionPro
-                    ? "Pro: Burn-In Redact"
-                    : redactMode
-                    ? "Redacting (ON)"
-                    : "Burn-In Redact"}
-                </button>
-
-                {REDACTION_PRESETS.map((preset) => (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => handleApplyRolePresetGated(preset.id)}
-                    className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 font-medium text-slate-200 hover:bg-slate-700"
-                  >
-                    {preset.label}
-                  </button>
-                ))}
-
-                <select
-                  value={redactionFill}
-                  onChange={(e) => setRedactionFill(e.target.value)}
-                  aria-label="Redaction mask fill"
-                  className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-100"
-                >
-                  <option value="#000000">Black bar</option>
-                  <option value="#ffffff">White mask (CV)</option>
-                </select>
-
-                <input
-                  type="text"
-                  value={watermarkConfig.text}
-                  onChange={(e) => {
-                    if (!canUseRedactionPro) {
-                      triggerRedactionPaywall("watermark");
-                      return;
-                    }
-                    setWatermarkConfig((prev) => ({
-                      ...prev,
-                      enabled: true,
-                      text: e.target.value,
-                    }));
-                  }}
-                  placeholder="Watermark text"
-                  className="w-36 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-100"
-                />
-
-                <label className="flex items-center gap-1 text-slate-300">
-                  <input
-                    type="checkbox"
-                    checked={watermarkConfig.enabled}
-                    onChange={(e) => {
-                      if (!canUseRedactionPro) {
-                        triggerRedactionPaywall("watermark");
-                        return;
-                      }
-                      setWatermarkConfig((prev) => ({
-                        ...prev,
-                        enabled: e.target.checked,
-                      }));
-                    }}
-                  />
-                  <span>Watermark</span>
-                </label>
-
-                <label className="flex items-center gap-1 text-slate-300">
-                  <input
-                    type="checkbox"
-                    checked={stripMetadataOnRedact}
-                    onChange={(e) => {
-                      if (!canUseRedactionPro) {
-                        triggerRedactionPaywall("strip_metadata");
-                        return;
-                      }
-                      setStripMetadataOnRedact(e.target.checked);
-                    }}
-                  />
-                  <span>Strip meta</span>
-                </label>
-              </div>
-
-              <div className="flex items-center gap-2">
-                <span className="text-slate-300">
-                  Boxes: {totalRedactionsCount}
-                </span>
-                <button
-                  type="button"
-                  disabled={currentPageRedactions.length === 0}
-                  onClick={() =>
-                    setRedactionsByPage((prev) => {
-                      const list = prev[pageNum] || [];
-                      const next = { ...prev };
-                      if (list.length <= 1) delete next[pageNum];
-                      else next[pageNum] = list.slice(0, -1);
-                      return next;
-                    })
-                  }
-                  className="rounded border border-slate-700 bg-slate-800 px-2 py-1 disabled:opacity-40"
-                >
-                  Undo Box
-                </button>
-                <button
-                  type="button"
-                  disabled={
-                    !sourceBytes ||
-                    isExporting ||
-                    (totalRedactionsCount === 0 &&
-                      !watermarkConfig.enabled &&
-                      !stripMetadataOnRedact)
-                  }
-                  onClick={handleExportRedactedPdf}
-                  className={`rounded px-3 py-1 font-semibold text-white disabled:opacity-40 ${
-                    !canUseRedactionPro || exportQuotaExceeded
-                      ? "bg-amber-600 hover:bg-amber-500"
-                      : "bg-emerald-600 hover:bg-emerald-500"
-                  }`}
-                >
-                  {!canUseRedactionPro
-                    ? "Pro: Burn-In & Export"
-                    : exportQuotaExceeded
-                    ? "Upgrade to Export"
-                    : "Burn-In & Export"}
-                </button>
-              </div>
-            </div>
-            <p className="text-[11px] text-slate-400">
-              Redacted exports flatten pages into non-selectable 180 DPI images with
-              metadata stripped to prevent text-layer leaks.
-            </p>
-          </div>
-
-          {/* Canvas + Overlays */}
-          <div className="flex flex-col gap-4 lg:flex-row lg:items-start">
-            <div className="flex-1 overflow-auto rounded-lg border border-slate-200 bg-slate-100 p-3">
-              <div
-                ref={pageStageRef}
-                onPointerDown={handleStagePointerDown}
-                onPointerMove={handleStagePointerMove}
-                onPointerUp={handleStagePointerUp}
-                className={`relative mx-auto inline-block select-text ${
-                  redactMode
-                    ? "cursor-crosshair"
-                    : highlightMode
-                    ? "cursor-crosshair"
-                    : ""
-                }`}
-              >
-                <canvas ref={canvasRef} className="block" />
-                <div
-                  ref={textLayerRef}
-                  className="pointer-events-none absolute inset-0 overflow-hidden"
-                />
-
-                {currentPageHighlights.map((hl) => {
-                  const style = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
-                  const linkedNote = highlightNoteMap[hl.id];
-                  return (
-                    <button
-                      key={hl.id}
-                      type="button"
-                      onClick={() => handleSelectHighlightForNote(hl)}
-                      style={{
-                        left: `${hl.x * 100}%`,
-                        top: `${hl.y * 100}%`,
-                        width: `${hl.w * 100}%`,
-                        height: `${hl.h * 100}%`,
-                      }}
-                      className={`absolute z-10 ${style.overlayClass} ${
-                        linkedNote ? "ring-1 ring-indigo-600" : ""
-                      }`}
-                      title={linkedNote ? linkedNote.text : "Click to add note"}
-                    />
-                  );
-                })}
-
-                {draftBox && draftBox.w > 0 && draftBox.h > 0 && (
-                  <div
-                    style={{
-                      left: `${draftBox.x}px`,
-                      top: `${draftBox.y}px`,
-                      width: `${draftBox.w}px`,
-                      height: `${draftBox.h}px`,
-                    }}
-                    className={`pointer-events-none absolute z-10 border-2 ${activeColorStyle.draftClass}`}
-                  />
-                )}
-
-                {currentPageRedactions.map((box) => (
-                  <div
-                    key={box.id}
-                    style={{
-                      left: `${box.x * 100}%`,
-                      top: `${box.y * 100}%`,
-                      width: `${box.w * 100}%`,
-                      height: `${box.h * 100}%`,
-                      backgroundColor:
-                        box.fill === "#ffffff"
-                          ? "rgba(255,255,255,0.92)"
-                          : "rgba(15,23,42,0.88)",
-                    }}
-                    className="pointer-events-none absolute z-10 flex items-center justify-center border border-rose-500 text-[10px] font-bold tracking-wider"
-                  >
-                    <span
-                      className={
-                        box.fill === "#ffffff" ? "text-slate-700" : "text-white"
-                      }
-                    >
-                      {box.label || "REDACTED"}
-                    </span>
-                  </div>
-                ))}
-
-                {draftRedaction &&
-                  draftRedaction.w > 0 &&
-                  draftRedaction.h > 0 && (
-                    <div
-                      style={{
-                        left: `${draftRedaction.x}px`,
-                        top: `${draftRedaction.y}px`,
-                        width: `${draftRedaction.w}px`,
-                        height: `${draftRedaction.h}px`,
-                      }}
-                      className="pointer-events-none absolute z-10 border-2 border-dashed border-rose-500 bg-rose-500/20"
-                    />
-                  )}
-              </div>
-            </div>
-
-            {notesPanelOpen && (
-              <aside className="w-full space-y-3 rounded-lg border border-slate-200 bg-white p-3 text-xs lg:w-72">
-                <div className="flex items-center justify-between">
-                  <h3 className="font-bold text-slate-800">
-                    Page {pageNum} Notes
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={() => handleStartNewPageNote()}
-                    className="rounded bg-indigo-600 px-2 py-1 font-semibold text-white"
-                  >
-                    + Note
-                  </button>
-                </div>
-
-                <form onSubmit={handleSaveNote} className="space-y-2">
-                  <div className="flex gap-1">
-                    <button
-                      type="button"
-                      onClick={() => applyFormatSnippet("**", "**")}
-                      className="rounded border border-slate-300 bg-white px-1.5 py-0.5 font-bold"
-                    >
-                      B
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => applyFormatSnippet("*", "*")}
-                      className="rounded border border-slate-300 bg-white px-1.5 py-0.5 italic"
-                    >
-                      I
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => applyFormatSnippet("- ")}
-                      className="rounded border border-slate-300 bg-white px-1.5 py-0.5"
-                    >
-                      List
-                    </button>
-                  </div>
-                  <textarea
-                    rows={3}
-                    value={noteDraftText}
-                    onChange={(e) => setNoteDraftText(e.target.value)}
-                    placeholder="Add a note for this page or selected highlight..."
-                    className="w-full rounded border border-slate-300 bg-white p-2 text-slate-800"
-                  />
-                  <button
-                    type="submit"
-                    className="w-full rounded bg-slate-900 py-1.5 font-semibold text-white"
-                  >
-                    {isEditingExistingNote ? "Update Note" : "Save Note"}
-                  </button>
-                </form>
-
-                <div className="space-y-2">
-                  {currentPageNotes.map((n) => (
-                    <div
-                      key={n.id}
-                      className="rounded border border-slate-200 bg-white p-2"
-                    >
-                      {renderFormattedText(n.text)}
-                      <div className="mt-2 flex items-center justify-between text-[10px] text-slate-400">
-                        <span>{n.updatedAt}</span>
-                        <div className="flex gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleEditNote(n)}
-                            className="text-indigo-600 hover:underline"
-                          >
-                            Edit
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteNote(n.id)}
-                            className="text-rose-600 hover:underline"
-                          >
-                            Delete
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-
-                {(ocrFullText || currentOcrPage?.text) && (
-                  <div className="space-y-2 border-t border-slate-200 pt-2">
-                    <div className="flex items-center justify-between">
-                      <span className="font-semibold text-slate-700">
-                        OCR Search
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setShowFullOcrText((v) => !v)}
-                        className="text-indigo-600 hover:underline"
-                      >
-                        {showFullOcrText ? "Hide text" : "Show text"}
-                      </button>
-                    </div>
-                    <input
-                      type="text"
-                      value={ocrSearchQuery}
-                      onChange={(e) => setOcrSearchQuery(e.target.value)}
-                      placeholder="Search OCR pages..."
-                      className="w-full rounded border border-slate-300 bg-white px-2 py-1"
-                    />
-                    {ocrMatches.map((m) => (
-                      <button
-                        key={m.pageNumber}
-                        type="button"
-                        onClick={() => setPageNum(m.pageNumber)}
-                        className="block w-full rounded border border-amber-200 bg-amber-50 p-1.5 text-left"
-                      >
-                        <strong>Page {m.pageNumber}:</strong> {m.snippet}
-                      </button>
-                    ))}
-                    {showFullOcrText && (
-                      <pre className="max-h-40 overflow-auto rounded border border-slate-200 bg-white p-2 whitespace-pre-wrap text-[10px]">
-                        {ocrFullText || currentOcrPage?.text}
-                      </pre>
-                    )}
-                  </div>
-                )}
-              </aside>
-            )}
-          </div>
-        </div>
-      ) : (
-        <div className="flex min-h-[420px] flex-col items-center justify-center gap-3 p-6 text-center">
-          <p className="text-sm font-semibold text-slate-700">
-            {isLoading ? "Loading PDF..." : "Drag & drop a PDF here to view"}
-          </p>
-          {!isLoading && (
+          {HIGHLIGHT_COLORS.map((c) => (
             <button
+              key={c.id}
               type="button"
-              onClick={openFilePicker}
-              className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700"
+              aria-label={c.label}
+              onClick={() => setHighlightColor(c.id)}
+              className={`h-5 w-5 rounded-full border ${c.swatchClass} ${
+                highlightColor === c.id ? "ring-2 ring-slate-900" : ""
+              }`}
+            />
+          ))}
+
+          <button
+            type="button"
+            onClick={handleUndoHighlight}
+            disabled={currentPageHighlights.length === 0}
+            className="rounded border border-slate-300 px-2 py-1 disabled:opacity-40"
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            onClick={handleClearPageHighlights}
+            disabled={currentPageHighlights.length === 0}
+            className="rounded border border-slate-300 px-2 py-1 disabled:opacity-40"
+          >
+            Clear Page
+          </button>
+
+          <button
+            type="button"
+            onClick={handleToggleRedactMode}
+            className={`rounded border px-2 py-1 font-medium ${
+              redactMode
+                ? "border-slate-900 bg-slate-900 text-white"
+                : "border-slate-300 bg-white"
+            }`}
+          >
+            Redact ({totalRedactionsCount})
+          </button>
+
+          {REDACTION_PRESETS.map((preset) => (
+            <button
+              key={preset.id}
+              type="button"
+              onClick={() => handleApplyRolePresetGated(preset.id)}
+              className="rounded border border-slate-300 bg-white px-2 py-1 hover:bg-slate-50"
             >
-              Choose PDF File
+              {preset.label}
             </button>
-          )}
+          ))}
+
+          <button
+            type="button"
+            onClick={() => handleSelectEditTool("text")}
+            className={`rounded border px-2 py-1 font-medium ${
+              editTool === "text"
+                ? "border-blue-700 bg-blue-600 text-white"
+                : "border-slate-300 bg-white"
+            }`}
+          >
+            Edit Text ({totalTextEditsCount})
+          </button>
+          <button
+            type="button"
+            onClick={() => handleSelectEditTool("image")}
+            className={`rounded border px-2 py-1 font-medium ${
+              editTool === "image"
+                ? "border-blue-700 bg-blue-600 text-white"
+                : "border-slate-300 bg-white"
+            }`}
+          >
+            Replace Image ({totalImageEditsCount})
+          </button>
+
+          <button
+            type="button"
+            disabled={!sourceBytes || isExporting}
+            onClick={handleDownloadHighlightedPdf}
+            className="rounded border border-slate-300 bg-white px-2.5 py-1 font-medium disabled:opacity-40"
+          >
+            Export Annotated
+          </button>
+          <button
+            type="button"
+            disabled={!sourceBytes || isExporting || totalInDocEditsCount === 0}
+            onClick={handleExportEditedPdf}
+            className="rounded border border-blue-700 bg-blue-600 px-2.5 py-1 font-medium text-white disabled:opacity-40"
+          >
+            Export Edited
+          </button>
+          <button
+            type="button"
+            disabled={!sourceBytes || isExporting}
+            onClick={handleExportRedactedPdf}
+            className="rounded border border-slate-900 bg-slate-900 px-2.5 py-1 font-medium text-white disabled:opacity-40"
+          >
+            Export Redacted
+          </button>
         </div>
+      </div>
+
+      {/* Inline In-Doc Text Edit Bar */}
+      {pendingEditBox && editTool === "text" && (
+        <form
+          onSubmit={handleCommitPendingTextEdit}
+          className="flex flex-wrap items-center gap-2 border-b border-blue-200 bg-blue-50 px-3 py-2 text-xs"
+        >
+          <span className="font-semibold text-blue-950">
+            Page {pendingEditBox.pageNum} Text Edit:
+          </span>
+          <input
+            type="text"
+            value={pendingTextValue}
+            onChange={(e) => setPendingTextValue(e.target.value)}
+            placeholder="Replacement text..."
+            autoFocus
+            className="min-w-[220px] flex-1 rounded border border-blue-300 bg-white px-2 py-1"
+          />
+          <label className="flex items-center gap-1">
+            Size
+            <input
+              type="number"
+              min={6}
+              max={72}
+              value={editFontSize}
+              onChange={(e) => setEditFontSize(Number(e.target.value) || 12)}
+              className="w-14 rounded border border-blue-300 bg-white px-1.5 py-1"
+            />
+          </label>
+          <input
+            type="color"
+            value={editTextColor}
+            onChange={(e) => setEditTextColor(e.target.value)}
+            className="h-6 w-8 cursor-pointer rounded border border-blue-300 bg-white"
+          />
+          <select
+            value={editModeType}
+            onChange={(e) => setEditModeType(e.target.value)}
+            className="rounded border border-blue-300 bg-white px-2 py-1"
+          >
+            <option value="overlay">White-out + Redraw</option>
+            <option value="reflow">Reflow (ASCII Tj)</option>
+          </select>
+          <button
+            type="submit"
+            className="rounded bg-blue-700 px-3 py-1 font-medium text-white"
+          >
+            Apply
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setPendingEditBox(null);
+              setPendingTextValue("");
+            }}
+            className="rounded border border-slate-300 bg-white px-2 py-1"
+          >
+            Cancel
+          </button>
+        </form>
       )}
 
       {error && (
-        <div className="mx-4 mb-4 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
+        <div className="border-b border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
           {error}
         </div>
       )}
+
+      {/* Main Workspace */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* PDF Canvas Stage */}
+        <div className="relative flex flex-1 items-start justify-center overflow-auto p-4">
+          {isDragging && (
+            <div className="pointer-events-none fixed inset-0 z-40 flex items-center justify-center bg-slate-900/30">
+              <div className="rounded-lg border-2 border-dashed border-white bg-slate-900/80 px-6 py-4 text-sm font-medium text-white">
+                Drop PDF to open
+              </div>
+            </div>
+          )}
+
+          {isLoading ? (
+            <div className="mt-12 text-sm text-slate-600">Loading PDF…</div>
+          ) : !pdfDoc ? (
+            <div className="mt-12 rounded-lg border border-dashed border-slate-300 bg-white px-8 py-10 text-center">
+              <p className="text-sm font-medium text-slate-700">
+                Drop a PDF here or click Open PDF to start.
+              </p>
+            </div>
+          ) : (
+            <div
+              ref={pageStageRef}
+              onPointerDown={handlePointerDownStage}
+              onPointerMove={handlePointerMoveStage}
+              onPointerUp={handlePointerUpStage}
+              className={`relative select-none bg-white shadow-lg ${
+                redactMode || editTool !== "none"
+                  ? "cursor-crosshair"
+                  : highlightMode
+                  ? "cursor-text"
+                  : "cursor-default"
+              }`}
+            >
+              <canvas ref={canvasRef} className="block" />
+              <div
+                ref={textLayerRef}
+                className="pointer-events-none absolute inset-0 overflow-hidden"
+              />
+
+              {/* Highlights Overlay */}
+              {currentPageHighlights.map((hl) => {
+                const style = COLOR_MAP[hl.color] || HIGHLIGHT_COLORS[0];
+                return (
+                  <button
+                    key={hl.id}
+                    type="button"
+                    onClick={() => handleSelectHighlightForNote(hl)}
+                    style={{
+                      left: `${hl.x * 100}%`,
+                      top: `${hl.y * 100}%`,
+                      width: `${hl.w * 100}%`,
+                      height: `${hl.h * 100}%`,
+                    }}
+                    className={`absolute ${style.overlayClass} border border-transparent hover:border-slate-700`}
+                    title="Click to attach or view note"
+                  />
+                );
+              })}
+
+              {/* Redaction Overlays */}
+              {currentPageRedactions.map((box) => (
+                <div
+                  key={box.id}
+                  style={{
+                    left: `${box.x * 100}%`,
+                    top: `${box.y * 100}%`,
+                    width: `${box.w * 100}%`,
+                    height: `${box.h * 100}%`,
+                    backgroundColor: box.fill || "#000000",
+                  }}
+                  className="pointer-events-none absolute flex items-center justify-center border border-slate-700/60 text-[10px] font-bold tracking-wider text-slate-400"
+                >
+                  {box.label || "REDACTED"}
+                </div>
+              ))}
+
+              {/* In-Doc Text Edit Previews */}
+              {currentPageTextEdits.map((edit) => (
+                <div
+                  key={edit.id}
+                  style={{
+                    left: `${edit.x * 100}%`,
+                    top: `${edit.y * 100}%`,
+                    width: `${edit.w * 100}%`,
+                    height: `${edit.h * 100}%`,
+                    color: edit.color || "#0f172a",
+                    backgroundColor: edit.bgFill || "#ffffff",
+                    fontSize: `${Math.max(10, (edit.fontSize || 12) * scale * 0.75)}px`,
+                  }}
+                  className="pointer-events-none absolute overflow-hidden border border-blue-500/70 px-1 leading-tight"
+                >
+                  {edit.text}
+                </div>
+              ))}
+
+              {/* In-Doc Image Replacement Previews */}
+              {currentPageImageEdits.map((img) => (
+                <div
+                  key={img.id}
+                  style={{
+                    left: `${img.x * 100}%`,
+                    top: `${img.y * 100}%`,
+                    width: `${img.w * 100}%`,
+                    height: `${img.h * 100}%`,
+                  }}
+                  className="pointer-events-none absolute flex items-center justify-center border border-emerald-600/80 bg-emerald-500/15 text-[10px] font-semibold text-emerald-950"
+                >
+                  IMG REPLACED
+                </div>
+              ))}
+
+              {/* Draft Boxes */}
+              {draftBox && (
+                <div
+                  style={{
+                    left: `${draftBox.x * 100}%`,
+                    top: `${draftBox.y * 100}%`,
+                    width: `${draftBox.w * 100}%`,
+                    height: `${draftBox.h * 100}%`,
+                  }}
+                  className={`pointer-events-none absolute border ${activeColorStyle.draftClass}`}
+                />
+              )}
+              {draftRedaction && (
+                <div
+                  style={{
+                    left: `${draftRedaction.x * 100}%`,
+                    top: `${draftRedaction.y * 100}%`,
+                    width: `${draftRedaction.w * 100}%`,
+                    height: `${draftRedaction.h * 100}%`,
+                  }}
+                  className="pointer-events-none absolute border border-dashed border-red-600 bg-red-500/20"
+                />
+              )}
+              {draftEditBox && (
+                <div
+                  style={{
+                    left: `${draftEditBox.x * 100}%`,
+                    top: `${draftEditBox.y * 100}%`,
+                    width: `${draftEditBox.w * 100}%`,
+                    height: `${draftEditBox.h * 100}%`,
+                  }}
+                  className="pointer-events-none absolute border border-dashed border-blue-600 bg-blue-500/20"
+                />
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Right Side Panel: OCR Search & Notes */}
+        <aside className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white text-xs">
+          <div className="border-b border-slate-200 p-3">
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="font-semibold text-slate-800">OCR Search</span>
+              {ocrFullText && (
+                <button
+                  type="button"
+                  onClick={() => setShowFullOcrText((v) => !v)}
+                  className="text-blue-600 hover:underline"
+                >
+                  {showFullOcrText ? "Hide Full" : "Full Text"}
+                </button>
+              )}
+            </div>
+            <input
+              type="text"
+              value={ocrSearchQuery}
+              onChange={(e) => setOcrSearchQuery(e.target.value)}
+              placeholder="Search OCR text..."
+              className="w-full rounded border border-slate-300 px-2 py-1"
+            />
+            {ocrMatches.length > 0 && (
+              <div className="mt-2 max-h-32 space-y-1 overflow-auto">
+                {ocrMatches.map((m, idx) => (
+                  <button
+                    key={`${m.pageNumber}-${idx}`}
+                    type="button"
+                    onClick={() => setPageNum(m.pageNumber)}
+                    className="block w-full rounded border border-slate-200 p-1.5 text-left hover:bg-slate-50"
+                  >
+                    <div className="font-semibold">Page {m.pageNumber}</div>
+                    <div className="text-slate-600">{m.snippet}</div>
+                  </button>
+                ))}
+              </div>
+            )}
+            {showFullOcrText && ocrFullText && (
+              <pre className="mt-2 max-h-40 overflow-auto rounded bg-slate-50 p-2 text-[11px] whitespace-pre-wrap">
+                {ocrFullText}
+              </pre>
+            )}
+          </div>
+
+          <div className="flex min-h-0 flex-1 flex-col p-3">
+            <div className="mb-2 flex items-center justify-between">
+              <span className="font-semibold text-slate-800">
+                Notes ({totalNotesCount}
+                {!isPro ? `/${maxNotes}` : ""})
+              </span>
+              <button
+                type="button"
+                onClick={() => handleStartNewPageNote()}
+                className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-50"
+              >
+                + Page Note
+              </button>
+            </div>
+
+            <div className="mb-2 flex gap-1">
+              <button
+                type="button"
+                onClick={() => applyFormatSnippet("**", "**")}
+                className="rounded border border-slate-200 px-1.5 py-0.5 font-bold"
+              >
+                B
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormatSnippet("*", "*")}
+                className="rounded border border-slate-200 px-1.5 py-0.5 italic"
+              >
+                I
+              </button>
+              <button
+                type="button"
+                onClick={() => applyFormatSnippet("- ")}
+                className="rounded border border-slate-200 px-1.5 py-0.5"
+              >
+                List
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveNote} className="mb-3 space-y-1.5">
+              <textarea
+                rows={3}
+                value={noteDraftText}
+                onChange={(e) => setNoteDraftText(e.target.value)}
+                placeholder={
+                  activeNoteTarget.type === "highlight"
+                    ? "Note for selected highlight..."
+                    : `Add note for page ${pageNum}...`
+                }
+                className="w-full rounded border border-slate-300 p-2"
+              />
+              <button
+                type="submit"
+                disabled={!noteDraftText.trim()}
+                className="w-full rounded bg-slate-900 py-1.5 font-medium text-white disabled:opacity-40"
+              >
+                {isEditingExistingNote ? "Update Note" : "Save Note"}
+              </button>
+            </form>
+
+            <div className="flex-1 space-y-2 overflow-auto">
+              {currentPageNotes.map((note) => (
+                <div
+                  key={note.id}
+                  className="rounded border border-slate-200 bg-slate-50 p-2"
+                >
+                  <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
+                    <span>
+                      {note.targetType === "highlight" ? "Highlight Note" : "Page Note"} •{" "}
+                      {note.updatedAt}
+                    </span>
+                    <div className="flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleEditNote(note)}
+                        className="text-blue-600 hover:underline"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteNote(note.id)}
+                        className="text-red-600 hover:underline"
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                  {renderFormattedText(note.text)}
+                </div>
+              ))}
+            </div>
+          </div>
+        </aside>
+      </div>
     </div>
   );
 }
