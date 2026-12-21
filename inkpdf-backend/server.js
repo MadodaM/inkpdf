@@ -3,11 +3,21 @@ import cors from 'cors';
 import dotenv from 'dotenv';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
-import fetch from 'node-fetch'; // Ensure node-fetch is installed or use global fetch (Node 18+)
+import crypto from 'node:crypto';
+import multer from 'multer';
+import { PDFDocument } from 'pdf-lib';
+import sharp from 'sharp';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import pool from './db.js';
-import { sendPaymentReceiptEmail, sendPopiaErasureCertificate } from './emailService.js'; // <-- 1. IMPORT EMAIL HELPERS
+import { sendPaymentReceiptEmail, sendPopiaErasureCertificate } from './emailService.js';
 
 dotenv.config();
+
+const execFileAsync = promisify(execFile);
 
 // --- PRODUCTION ENV VALIDATION ---
 const requiredEnv = ['DATABASE_URL', 'JWT_SECRET'];
@@ -28,10 +38,15 @@ const PORT = process.env.PORT || 8787;
 
 app.set('trust proxy', 1);
 
-// Walletdoc Configuration
-const WALLETDOC_API_URL = process.env.NODE_ENV === 'production' 
-  ? 'https://www.walletdoc.com/v1/payments' 
-  : 'https://sandbox.walletdoc.com/v1/payments';
+const YOCO_CHECKOUTS_URL = 'https://payments.yoco.com/api/checkouts';
+const MAX_PDF_BYTES = 25 * 1024 * 1024;
+const PRO_ONLY_OPERATIONS = new Set([
+  'redact_watermark',
+  'burn_in_redact',
+  'blind_cv_redact',
+  'watermark_pdf',
+  'pdf_to_office',
+]);
 
 // --- CORS CONFIGURATION FOR inkpdf.co ---
 const defaultOrigins =
@@ -57,10 +72,99 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: '1mb' }));
+// Preserve raw request body for Yoco Standard Webhooks signature verification
+app.use(
+  express.json({
+    limit: '1mb',
+    verify(req, _res, buf) {
+      req.rawBody = buf.toString('utf8');
+    },
+  })
+);
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: MAX_PDF_BYTES },
+});
+
+function startsWithPdfHeader(buf) {
+  return (
+    Buffer.isBuffer(buf) &&
+    buf.length >= 5 &&
+    buf[0] === 0x25 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x44 &&
+    buf[3] === 0x46 &&
+    buf[4] === 0x2d
+  );
+}
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function verifyYocoSignature(rawBody, headers, secret) {
+  const webhookId = headers['webhook-id'];
+  const webhookTimestamp = headers['webhook-timestamp'];
+  const webhookSignature = headers['webhook-signature'];
+
+  if (!rawBody || !webhookId || !webhookTimestamp || !webhookSignature || !secret) {
+    return false;
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const tsSec = Number(webhookTimestamp);
+  if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > 300) {
+    return false;
+  }
+
+  try {
+    const base64Secret = secret.startsWith('whsec_') ? secret.slice(6) : secret;
+    const secretKey = Buffer.from(base64Secret, 'base64');
+    const signedContent = `${webhookId}.${webhookTimestamp}.${rawBody}`;
+    const computedBase64 = crypto
+      .createHmac('sha256', secretKey)
+      .update(signedContent, 'utf8')
+      .digest('base64');
+
+    const candidates = String(webhookSignature).split(/\s+/);
+    for (const candidate of candidates) {
+      const idx = candidate.indexOf(',');
+      if (idx === -1) continue;
+      const version = candidate.slice(0, idx);
+      const sig = candidate.slice(idx + 1);
+      if (version === 'v1' && sig && timingSafeEqualStr(computedBase64, sig)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function evaluateProSubscription(row) {
+  if (!row || row.status !== 'active') return false;
+  if (!String(row.plan_type || '').toLowerCase().includes('pro')) return false;
+  if (!row.current_period_end) return true;
+  const endMs = new Date(row.current_period_end).getTime();
+  return !Number.isNaN(endMs) && endMs > Date.now();
+}
+
+async function isActiveProUser(userId) {
+  const subResult = await pool.query(
+    'SELECT plan_type, status, current_period_end FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+    [userId]
+  );
+  return evaluateProSubscription(subResult.rows[0]);
+}
 
 /**
-- JWT Authentication Middleware
+ * JWT Authentication Middleware
  */
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
@@ -75,45 +179,59 @@ function authenticateToken(req, res, next) {
   });
 }
 
+function requirePro(featureCode) {
+  return async (req, res, next) => {
+    try {
+      const active = await isActiveProUser(req.user.userId);
+      if (!active) {
+        return res.status(403).json({
+          error: 'InkPDF Pro subscription is required for this operation.',
+          code: 'PRO_REQUIRED',
+          feature: featureCode,
+          plan: 'InkPDF Pro (ZAR)',
+          amountZar: 150,
+          checkoutEndpoint: '/api/create-checkout-session',
+        });
+      }
+      req.isPro = true;
+      next();
+    } catch (err) {
+      console.error('Pro Check Error:', err);
+      res.status(500).json({ error: 'Unable to verify subscription status.' });
+    }
+  };
+}
+
 /**
-- Express Middleware: Enforces 24-hour daily operation limits for Free-tier users.
-- Allows Pro subscribers unlimited operations.
+ * Express Middleware: Enforces 24-hour daily operation limits for Free-tier users.
+ * Allows Pro subscribers unlimited operations.
  */
 async function checkUsageLimit(req, res, next) {
   try {
     const userId = req.user.userId;
+    const isPro = await isActiveProUser(userId);
 
-    // 1. Check user's current subscription status
-    const subResult = await pool.query(
-      "SELECT plan_type, status FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
-      [userId]
-    );
-
-    const subscription = subResult.rows[0];
-    const isPro = subscription && subscription.status === 'active' && subscription.plan_type.toLowerCase().includes('pro');
-
-    // Pro subscribers bypass usage limits
     if (isPro) {
       req.isPro = true;
       return next();
     }
 
-    // 2. Count operations logged in the past 24 hours for Free users
     const usageResult = await pool.query(
-      `SELECT COUNT(*) FROM usage_logs 
+      `SELECT COUNT(*) FROM usage_logs
        WHERE user_id = $1 AND logged_at >= NOW() - INTERVAL '24 hours'`,
       [userId]
     );
 
     const dailyUsageCount = parseInt(usageResult.rows[0].count, 10);
-    const DAILY_LIMIT = 3; // Maximum allowed free daily operations
+    const DAILY_LIMIT = 3;
 
     if (dailyUsageCount >= DAILY_LIMIT) {
       return res.status(429).json({
         error: 'Daily free-tier limit reached (3 operations per 24 hours). Upgrade to InkPDF Pro for unlimited access.',
+        code: 'QUOTA_EXCEEDED',
         dailyUsageCount,
         dailyLimit: DAILY_LIMIT,
-        isQuotaExceeded: true
+        isQuotaExceeded: true,
       });
     }
 
@@ -127,7 +245,7 @@ async function checkUsageLimit(req, res, next) {
 }
 
 /**
-- Database Migrations
+ * Database Migrations
  */
 async function runMigrations() {
   const queryText = `
@@ -160,7 +278,7 @@ async function runMigrations() {
 
   try {
     await pool.query(queryText);
-    console.log('Database tables migrated successfully (Walletdoc + Quota mode).');
+    console.log('Database tables migrated successfully (Yoco + Quota mode).');
   } catch (err) {
     console.error('Database migration failed:', err);
   }
@@ -173,7 +291,7 @@ app.get('/api/health', async (req, res) => {
     res.json({
       status: 'success',
       domain: 'inkpdf.co',
-      message: 'InkPDF API is running with Walletdoc ZAR gateway and Quota Tracking',
+      message: 'InkPDF API is running with Yoco ZAR gateway and Quota Tracking',
       timestamp: dbResult.rows[0].now,
     });
   } catch (err) {
@@ -191,9 +309,7 @@ app.post('/api/auth/register', async (req, res) => {
   }
 
   try {
-    const saltRounds = 10;
-    const passwordHash = await bcrypt.hash(password, saltRounds);
-
+    const passwordHash = await bcrypt.hash(password, 10);
     const result = await pool.query(
       `INSERT INTO users (email, password_hash) VALUES ($1, $2) RETURNING id, email, created_at`,
       [email, passwordHash]
@@ -241,16 +357,22 @@ app.post('/api/auth/login', async (req, res) => {
 
 // --- USAGE TRACKING & QUOTA ROUTES ---
 
-/**
-- POST /api/usage/log
-- Checks daily limit and records a successful WASM action.
- */
 app.post('/api/usage/log', authenticateToken, checkUsageLimit, async (req, res) => {
-  const { actionType } = req.body; // 'edit', 'merge', 'sign', 'split', 'compress'
+  const actionType = req.body?.actionType || req.body?.operation;
   const userId = req.user.userId;
 
   if (!actionType) {
     return res.status(400).json({ error: 'Action type is required.' });
+  }
+
+  if (PRO_ONLY_OPERATIONS.has(actionType) && !req.isPro) {
+    return res.status(403).json({
+      error: 'Burn-in redaction, blind-CV scrubbing, and watermarks require InkPDF Pro (R150/month ZAR).',
+      code: 'PRO_REQUIRED',
+      plan: 'InkPDF Pro (ZAR)',
+      amountZar: 150,
+      checkoutEndpoint: '/api/create-checkout-session',
+    });
   }
 
   try {
@@ -263,7 +385,7 @@ app.post('/api/usage/log', authenticateToken, checkUsageLimit, async (req, res) 
       success: true,
       message: 'Usage action logged successfully.',
       isPro: req.isPro,
-      remainingQuota: req.isPro ? 'Unlimited' : req.remainingQuota - 1
+      remainingQuota: req.isPro ? 'Unlimited' : req.remainingQuota - 1,
     });
   } catch (err) {
     console.error('Usage Log Error:', err);
@@ -271,20 +393,10 @@ app.post('/api/usage/log', authenticateToken, checkUsageLimit, async (req, res) 
   }
 });
 
-/**
-- GET /api/usage/status
-- Fetches current 24-hour quota status for UI rendering.
- */
 app.get('/api/usage/status', authenticateToken, async (req, res) => {
   try {
     const userId = req.user.userId;
-
-    const subResult = await pool.query(
-      "SELECT plan_type, status FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1",
-      [userId]
-    );
-
-    const isPro = subResult.rows[0]?.status === 'active' && subResult.rows[0]?.plan_type.toLowerCase().includes('pro');
+    const isPro = await isActiveProUser(userId);
 
     const usageResult = await pool.query(
       `SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND logged_at >= NOW() - INTERVAL '24 hours'`,
@@ -295,10 +407,10 @@ app.get('/api/usage/status', authenticateToken, async (req, res) => {
     const DAILY_LIMIT = 3;
 
     res.json({
-      isPro: !!isPro,
+      isPro,
       usedToday: count,
       dailyLimit: DAILY_LIMIT,
-      remaining: isPro ? 'Unlimited' : Math.max(0, DAILY_LIMIT - count)
+      remaining: isPro ? 'Unlimited' : Math.max(0, DAILY_LIMIT - count),
     });
   } catch (err) {
     console.error('Fetch Usage Status Error:', err);
@@ -306,7 +418,98 @@ app.get('/api/usage/status', authenticateToken, async (req, res) => {
   }
 });
 
-// --- SUBSCRIPTION & WALLETDOC BILLING ROUTES ---
+// --- TIER 3 REDACTION FLATTENING (PRO-GATED) ---
+
+app.post('/api/redact/flatten', authenticateToken, requirePro('burn_in_redact'), upload.single('file'), async (req, res) => {
+  if (!req.file || !startsWithPdfHeader(req.file.buffer)) {
+    return res.status(400).json({ error: 'Valid PDF file is required.' });
+  }
+
+  let redactionsByPage = {};
+  try {
+    const parsed = JSON.parse(req.body?.redactions || '{}');
+    if (parsed && typeof parsed === 'object') redactionsByPage = parsed;
+  } catch {
+    redactionsByPage = {};
+  }
+
+  const stripMetadata = String(req.body?.stripMetadata ?? 'true') === 'true';
+  const dpi = Math.min(300, Math.max(72, Number(req.body?.dpi) || 180));
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inkpdf-redact-'));
+  const inputPdf = path.join(tmpDir, 'input.pdf');
+  const outPrefix = path.join(tmpDir, 'page');
+
+  try {
+    await fs.writeFile(inputPdf, req.file.buffer);
+    await execFileAsync('pdftoppm', ['-png', '-r', String(dpi), inputPdf, outPrefix]);
+
+    const files = (await fs.readdir(tmpDir))
+      .filter((f) => f.startsWith('page-') && f.endsWith('.png'))
+      .sort();
+
+    const outPdf = await PDFDocument.create();
+    if (stripMetadata) {
+      outPdf.setTitle('');
+      outPdf.setAuthor('');
+      outPdf.setSubject('');
+      outPdf.setKeywords([]);
+      outPdf.setProducer('InkPDF Server Flattener');
+      outPdf.setCreator('InkPDF');
+    }
+
+    for (let i = 0; i < files.length; i++) {
+      const pageNum = i + 1;
+      const imgPath = path.join(tmpDir, files[i]);
+      const meta = await sharp(imgPath).metadata();
+      const width = meta.width || 1200;
+      const height = meta.height || 1600;
+
+      const boxes = redactionsByPage[pageNum] || redactionsByPage[String(pageNum)] || [];
+      const composites = boxes.map((box) => {
+        const left = Math.max(0, Math.round((box.x || 0) * width));
+        const top = Math.max(0, Math.round((box.y || 0) * height));
+        const boxW = Math.min(width - left, Math.max(1, Math.round((box.w || 0) * width)));
+        const boxH = Math.min(height - top, Math.max(1, Math.round((box.h || 0) * height)));
+        const fill = box.fill === '#ffffff' ? '#ffffff' : '#000000';
+        return {
+          input: Buffer.from(
+            `<svg width="${boxW}" height="${boxH}"><rect width="100%" height="100%" fill="${fill}"/></svg>`
+          ),
+          left,
+          top,
+        };
+      });
+
+      const pipeline = sharp(imgPath);
+      if (composites.length > 0) pipeline.composite(composites);
+
+      const flattenedJpg = await pipeline.jpeg({ quality: 88 }).toBuffer();
+      const embedded = await outPdf.embedJpg(flattenedJpg);
+      const pageWidthPt = (width * 72) / dpi;
+      const pageHeightPt = (height * 72) / dpi;
+      const page = outPdf.addPage([pageWidthPt, pageHeightPt]);
+      page.drawImage(embedded, { x: 0, y: 0, width: pageWidthPt, height: pageHeightPt });
+    }
+
+    const pdfBytes = await outPdf.save();
+    res
+      .status(200)
+      .set({
+        'Content-Type': 'application/pdf',
+        'Cache-Control': 'no-store, private',
+        'X-Content-Type-Options': 'nosniff',
+      })
+      .send(Buffer.from(pdfBytes));
+  } catch (err) {
+    console.error('Redaction flatten error:', err);
+    res.status(500).json({ error: 'Failed to flatten redacted PDF.' });
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+// --- SUBSCRIPTION & YOCO BILLING ROUTES ---
 
 app.get('/api/subscription', authenticateToken, async (req, res) => {
   try {
@@ -315,7 +518,7 @@ app.get('/api/subscription', authenticateToken, async (req, res) => {
       'SELECT plan_type AS plan_name, status, current_period_end FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
       [userId]
     );
-    
+
     if (subResult.rows.length === 0) {
       return res.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
     }
@@ -329,6 +532,10 @@ app.get('/api/subscription', authenticateToken, async (req, res) => {
 
 app.post('/api/create-checkout-session', authenticateToken, async (req, res) => {
   try {
+    if (!process.env.YOCO_SECRET_KEY) {
+      return res.status(501).json({ error: 'Yoco payment gateway is not configured.' });
+    }
+
     const userId = req.user.userId;
     const userRes = await pool.query('SELECT email FROM users WHERE id = $1', [userId]);
     const email = userRes.rows[0]?.email;
@@ -340,83 +547,112 @@ app.post('/api/create-checkout-session', authenticateToken, async (req, res) => 
             ? req.headers.origin
             : 'https://inkpdf.co');
 
-    const payload = {
-      merchantId: process.env.WALLETDOC_MERCHANT_ID,
-      amount: 15000, // R150.00 expressed in cents
-      currency: 'ZAR',
-      reference: `INKPDF-PRO-${userId}-${Date.now()}`,
-      description: 'InkPDF Pro Monthly Subscription',
-      successUrl: `${appOrigin}/?payment=success`,
-      cancelUrl: `${appOrigin}/?payment=cancelled`,
-      customer: { email }
-    };
+    const reference = `INKPDF-PRO-${userId}-${Date.now()}`;
 
-    const response = await fetch(WALLETDOC_API_URL, {
+    const response = await fetch(YOCO_CHECKOUTS_URL, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${process.env.WALLETDOC_API_KEY}`
+        Authorization: `Bearer ${process.env.YOCO_SECRET_KEY}`,
       },
-      body: JSON.stringify(payload)
+      body: JSON.stringify({
+        amount: 15000, // R150.00 in ZAR cents
+        currency: 'ZAR',
+        successUrl: `${appOrigin}/?payment=success`,
+        cancelUrl: `${appOrigin}/?payment=cancelled`,
+        failureUrl: `${appOrigin}/?payment=cancelled`,
+        metadata: {
+          userId: String(userId),
+          email: email || '',
+          plan: 'InkPDF Pro (ZAR)',
+          provider: 'yoco',
+          reference,
+        },
+      }),
     });
 
-    const data = await response.json();
-    if (!response.ok) {
-      throw new Error(data.message || 'Failed to initialize Walletdoc payment');
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.redirectUrl) {
+      throw new Error(data.displayMessage || data.message || 'Failed to initialize Yoco payment');
     }
 
-    res.json({ url: data.paymentUrl || data.url });
+    res.json({
+      url: data.redirectUrl,
+      checkoutId: data.id || null,
+      reference,
+      provider: 'yoco',
+    });
   } catch (err) {
-    console.error('Walletdoc Checkout Error:', err);
+    console.error('Yoco Checkout Error:', err);
     res.status(500).json({ error: 'Failed to create payment session.' });
   }
 });
 
 app.post('/api/webhook', async (req, res) => {
-  const event = req.body;
+  const rawBody = req.rawBody || JSON.stringify(req.body || {});
+  const validSig = verifyYocoSignature(rawBody, req.headers, process.env.YOCO_WEBHOOK_SECRET);
+  if (!validSig) {
+    return res.status(401).json({ error: 'Invalid webhook signature' });
+  }
+
+  const event = req.body || {};
+  const eventType = String(event.type || '').toLowerCase();
+  const payload = event.payload || {};
+  const metadata = payload.metadata || {};
   const client = await pool.connect();
 
   try {
-    if (event.status === 'successful' || event.type === 'payment.successful') {
-      const { reference, id: transactionId, customer } = event;
-      
-      const parts = reference ? reference.split('-') : [];
-      const userId = parts[2];
+    if (eventType === 'payment.succeeded') {
+      const userId = metadata.userId;
+      const currency = String(payload.currency || '').toUpperCase();
+      const amount = Number(payload.amount || 0);
+      const transactionId = String(payload.id || metadata.checkoutId || metadata.reference || '');
 
-      if (userId) {
+      if (userId && transactionId && currency === 'ZAR' && amount >= 15000) {
         await client.query('BEGIN');
-        
+
         await client.query(
           `INSERT INTO subscriptions (user_id, walletdoc_transaction_id, plan_type, status, current_period_end)
            VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days')
-           ON CONFLICT (walletdoc_transaction_id) DO UPDATE 
+           ON CONFLICT (walletdoc_transaction_id) DO UPDATE
            SET status = EXCLUDED.status, current_period_end = NOW() + INTERVAL '30 days'`,
-          [userId, transactionId || reference, 'InkPDF Pro (ZAR)', 'active']
+          [userId, transactionId, 'InkPDF Pro (ZAR)', 'active']
         );
 
         await client.query('COMMIT');
 
-        // <-- 2. SEND ZAR PAYMENT RECEIPT AFTER COMMIT
         const userRow = await pool.query('SELECT email FROM users WHERE id = $1', [userId]);
-        const customerEmail = userRow.rows[0]?.email || customer?.email;
+        const customerEmail = userRow.rows[0]?.email || metadata.email;
         if (customerEmail) {
           try {
             await sendPaymentReceiptEmail({
               toEmail: customerEmail,
-              transactionId: transactionId || reference,
-              reference,
+              transactionId,
+              reference: metadata.reference || transactionId,
             });
           } catch (emailErr) {
             console.error('Payment receipt email error:', emailErr);
           }
         }
       }
+    } else if (eventType === 'payment.failed' || eventType === 'refund.succeeded') {
+      const customerEmail = String(metadata.email || '').toLowerCase().trim();
+      if (customerEmail) {
+        await client.query(
+          `UPDATE subscriptions s
+           SET status = 'inactive'
+           FROM users u
+           WHERE s.user_id = u.id
+             AND LOWER(u.email) = $1`,
+          [customerEmail]
+        );
+      }
     }
 
     res.json({ received: true });
   } catch (err) {
-    await client.query('ROLLBACK');
-    console.error('Walletdoc Webhook Processing Error:', err);
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('Yoco Webhook Processing Error:', err);
     res.status(500).json({ error: 'Webhook handling failed.' });
   } finally {
     client.release();
@@ -440,7 +676,6 @@ app.delete('/api/account', authenticateToken, async (req, res) => {
 
     await client.query('COMMIT');
 
-    // <-- 3. SEND POPIA ERASURE CERTIFICATE AFTER COMMIT
     const deletedUser = result.rows[0];
     try {
       await sendPopiaErasureCertificate({
@@ -453,7 +688,7 @@ app.delete('/api/account', authenticateToken, async (req, res) => {
 
     res.json({ message: 'Account and associated personal data permanently deleted in compliance with POPIA.' });
   } catch (err) {
-    await client.query('ROLLBACK');
+    await client.query('ROLLBACK').catch(() => {});
     console.error('POPIA Account Deletion Error:', err);
     res.status(500).json({ error: 'Server error while deleting account data.' });
   } finally {
