@@ -101,6 +101,12 @@ function isAllowedOrigin(origin, allowedList) {
   return false;
 }
 
+function buildServiceUrl(baseUrl, path) {
+  const normalizedBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
+  const normalizedPath = path.replace(/^\/+/, '');
+  return new URL(normalizedPath, normalizedBase).toString();
+}
+
 function isBlockedProxyHostname(hostname) {
   const host = (hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
   if (!host) return true;
@@ -161,6 +167,12 @@ async function requireJwtPayload(c, env) {
   }
 }
 
+async function getDb(env) {
+  const client = new Client({ connectionString: env.DATABASE_URL });
+  await client.connect();
+  return client;
+}
+
 async function isActiveProUser(env, userId) {
   let client;
   try {
@@ -210,6 +222,18 @@ async function enforceProRoute(c, featureCode, errorMessage) {
   }
 }
 
+async function parseUpstreamError(upstream, fallback) {
+  try {
+    const data = await upstream.clone().json();
+    if (typeof data?.error === 'string' && data.error.trim()) {
+      return data.error;
+    }
+  } catch {
+    // non-JSON body
+  }
+  return `${fallback} (${upstream.status})`;
+}
+
 // CORS Middleware (includes Chrome Extension origins)
 app.use('*', async (c, next) => {
   const allowed = (
@@ -221,23 +245,16 @@ app.use('*', async (c, next) => {
     .filter(Boolean);
 
   const origin = c.req.header('Origin') || '';
-  const allowOrigin = isAllowedOrigin(origin, allowed) ? origin : allowed[0] || '*';
+  const matchedOrigin = isAllowedOrigin(origin, allowed) ? origin : '';
 
   const corsMiddleware = cors({
-    origin: allowOrigin,
+    origin: matchedOrigin,
     allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
     allowHeaders: ['Content-Type', 'Authorization'],
-    credentials: !allowOrigin.startsWith('chrome-extension://'),
+    credentials: Boolean(matchedOrigin) && !matchedOrigin.startsWith('chrome-extension://'),
   });
   return corsMiddleware(c, next);
 });
-
-// Database Helper
-async function getDb(env) {
-  const client = new Client({ connectionString: env.DATABASE_URL });
-  await client.connect();
-  return client;
-}
 
 // OAuth User Lookup / Creation Helper
 async function findOrCreateOAuthUser(client, { email, provider, providerSub }) {
@@ -433,17 +450,23 @@ app.post('/api/convert/url-to-pdf', async (c) => {
       headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
     }
 
-    const upstream = await fetch(`${c.env.CONVERTER_SERVICE_URL}/forms/chromium/convert/url`, {
-      method: 'POST',
-      headers,
-      body: formData,
-      signal: controller.signal,
-    });
+    const upstream = await fetch(
+      buildServiceUrl(c.env.CONVERTER_SERVICE_URL, '/forms/chromium/convert/url'),
+      {
+        method: 'POST',
+        headers,
+        body: formData,
+        signal: controller.signal,
+      }
+    );
 
     clearTimeout(timeoutId);
 
     if (!upstream.ok) {
-      return c.json({ error: `Web page renderer returned ${upstream.status}` }, 502);
+      return c.json(
+        { error: await parseUpstreamError(upstream, 'Web page renderer failed') },
+        502
+      );
     }
 
     const pdfBytes = new Uint8Array(await upstream.arrayBuffer());
@@ -536,17 +559,23 @@ app.post('/api/convert/pdf-to-office', async (c) => {
       headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
     }
 
-    const upstream = await fetch(`${c.env.CONVERTER_SERVICE_URL}/forms/libreoffice/convert`, {
-      method: 'POST',
-      headers,
-      body: forwardForm,
-      signal: controller.signal,
-    });
+    const upstream = await fetch(
+      buildServiceUrl(c.env.CONVERTER_SERVICE_URL, '/forms/libreoffice/convert'),
+      {
+        method: 'POST',
+        headers,
+        body: forwardForm,
+        signal: controller.signal,
+      }
+    );
 
     clearTimeout(timeoutId);
 
     if (!upstream.ok) {
-      return c.json({ error: `Office conversion service returned ${upstream.status}` }, 502);
+      return c.json(
+        { error: await parseUpstreamError(upstream, 'Office conversion service failed') },
+        502
+      );
     }
 
     const convertedBytes = new Uint8Array(await upstream.arrayBuffer());
@@ -641,17 +670,23 @@ app.post('/api/edit/apply', async (c) => {
       headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
     }
 
-    const upstream = await fetch(`${c.env.CONVERTER_SERVICE_URL}/edit/apply`, {
-      method: 'POST',
-      headers,
-      body: forwardForm,
-      signal: controller.signal,
-    });
+    const upstream = await fetch(
+      buildServiceUrl(c.env.CONVERTER_SERVICE_URL, '/edit/apply'),
+      {
+        method: 'POST',
+        headers,
+        body: forwardForm,
+        signal: controller.signal,
+      }
+    );
 
     clearTimeout(timeoutId);
 
     if (!upstream.ok) {
-      return c.json({ error: `Edit service returned ${upstream.status}` }, 502);
+      return c.json(
+        { error: await parseUpstreamError(upstream, 'Edit service failed') },
+        502
+      );
     }
 
     const editedBytes = new Uint8Array(await upstream.arrayBuffer());
@@ -741,17 +776,23 @@ app.post('/api/redact/flatten', async (c) => {
       headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
     }
 
-    const upstream = await fetch(`${c.env.CONVERTER_SERVICE_URL}/redact/flatten`, {
-      method: 'POST',
-      headers,
-      body: forwardForm,
-      signal: controller.signal,
-    });
+    const upstream = await fetch(
+      buildServiceUrl(c.env.CONVERTER_SERVICE_URL, '/redact/flatten'),
+      {
+        method: 'POST',
+        headers,
+        body: forwardForm,
+        signal: controller.signal,
+      }
+    );
 
     clearTimeout(timeoutId);
 
     if (!upstream.ok) {
-      return c.json({ error: `Redaction service returned ${upstream.status}` }, 502);
+      return c.json(
+        { error: await parseUpstreamError(upstream, 'Redaction service failed') },
+        502
+      );
     }
 
     const flattenedBytes = new Uint8Array(await upstream.arrayBuffer());
@@ -922,7 +963,7 @@ app.post('/api/auth/apple', async (c) => {
           : undefined,
       },
     });
-  } catch (err) {
+  } catch {
     return c.json({ error: 'Apple authentication failed' }, 401);
   } finally {
     if (client) await client.end().catch(() => {});
@@ -1016,7 +1057,7 @@ app.post('/api/usage/log', async (c) => {
   let body = {};
   try {
     body = await c.req.json();
-  } catch (_) {
+  } catch {
     body = {};
   }
   const operation =
@@ -1029,7 +1070,6 @@ app.post('/api/usage/log', async (c) => {
   try {
     client = await getDb(c.env);
     await client.query('BEGIN');
-    await client.query('SELECT id FROM users WHERE id = $1 FOR UPDATE', [payload.userId]);
 
     const subRes = await client.query(
       `SELECT plan_type, status, current_period_end
@@ -1039,21 +1079,15 @@ app.post('/api/usage/log', async (c) => {
        LIMIT 1`,
       [payload.userId]
     );
-
     const isPro = evaluateProSubscription(subRes.rows[0]);
 
     if (requiresPro && !isPro) {
       await client.query('ROLLBACK');
       return c.json(
         {
-          error:
-            'Burn-in redaction, blind-CV scrubbing, in-document editing, and watermarks require InkPDF Pro (R150/month ZAR).',
+          error: 'InkPDF Pro subscription is required for this feature.',
           code: 'PRO_REQUIRED',
           operation,
-          isPro: false,
-          plan: 'InkPDF Pro (ZAR)',
-          amountZar: 150,
-          checkoutEndpoint: '/api/create-checkout-session',
         },
         403
       );
@@ -1061,183 +1095,170 @@ app.post('/api/usage/log', async (c) => {
 
     const dailyLimit = 3;
     const usageRes = await client.query(
-      `SELECT COUNT(*)::int AS count
-       FROM usage_logs
-       WHERE user_id = $1
-         AND logged_at >= NOW() - INTERVAL '24 hours'`,
+      `SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND logged_at >= NOW() - INTERVAL '24 hours'`,
       [payload.userId]
     );
-    const usedToday = usageRes.rows[0].count;
+    const usedToday = parseInt(usageRes.rows[0].count, 10);
 
     if (!isPro && usedToday >= dailyLimit) {
       await client.query('ROLLBACK');
       return c.json(
         {
-          error:
-            'Daily free quota of 3 operations in 24 hours reached. Upgrade to InkPDF Pro for unlimited operations.',
+          error: 'Daily free limit of 3 operations reached.',
           code: 'QUOTA_EXCEEDED',
-          isPro: false,
           usedToday,
           dailyLimit,
-          remaining: 0,
         },
         429
       );
     }
 
     await client.query(
-      `INSERT INTO usage_logs (user_id, operation, logged_at)
-       VALUES ($1, $2, NOW())`,
+      'INSERT INTO usage_logs (user_id, operation) VALUES ($1, $2)',
       [payload.userId, operation]
     );
-
     await client.query('COMMIT');
 
-    const nextUsed = usedToday + 1;
     return c.json({
       allowed: true,
-      operation,
       isPro,
-      usedToday: nextUsed,
+      usedToday: usedToday + 1,
       dailyLimit,
-      remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - nextUsed),
+      remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - (usedToday + 1)),
     });
-  } catch (err) {
-    console.log('USAGE_LOG_500:', err?.message || String(err), 'CODE:', err?.code || 'none');
+  } catch {
     if (client) await client.query('ROLLBACK').catch(() => {});
-    return c.json({ error: 'Failed to record usage quota.' }, 500);
+    return c.json({ error: 'Failed to log usage.' }, 500);
   } finally {
     if (client) await client.end().catch(() => {});
   }
 });
 
-// Yoco Checkout Session Endpoint (R150.00 ZAR / month)
+// Yoco Checkout Session Creation (ZAR 150/month Pro)
 app.post('/api/create-checkout-session', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
 
   if (!c.env.YOCO_SECRET_KEY) {
-    return c.json({ error: 'Payment gateway is not configured' }, 501);
+    return c.json({ error: 'Payment gateway is not configured.' }, 501);
   }
 
-  let client;
+  let body = {};
   try {
-    client = await getDb(c.env);
-    const userRes = await client.query('SELECT email FROM users WHERE id = $1', [payload.userId]);
-    const email = userRes.rows[0]?.email;
-    if (!email) {
-      return c.json({ error: 'Account email not found for checkout' }, 400);
-    }
+    body = await c.req.json();
+  } catch {
+    body = {};
+  }
 
-    const appOrigin = c.env.APP_URL || 'https://inkpdf.co';
-    const reference = `INKPDF-PRO-${payload.userId}-${Date.now()}`;
+  const origin = c.req.header('Origin') || 'https://inkpdf.co';
+  const successUrl =
+    typeof body.successUrl === 'string' && body.successUrl.startsWith('http')
+      ? body.successUrl
+      : `${origin}/?checkout=success`;
+  const cancelUrl =
+    typeof body.cancelUrl === 'string' && body.cancelUrl.startsWith('http')
+      ? body.cancelUrl
+      : `${origin}/?checkout=cancelled`;
 
-    const response = await fetch('https://payments.yoco.com/api/checkouts', {
+  try {
+    const yocoRes = await fetch('https://payments.yoco.com/api/checkouts', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${c.env.YOCO_SECRET_KEY}`,
       },
       body: JSON.stringify({
-        amount: 15000, // R150.00 in ZAR cents
+        amount: 15000, // R150.00 in cents
         currency: 'ZAR',
-        successUrl: `${appOrigin}/?payment=success`,
-        cancelUrl: `${appOrigin}/?payment=cancelled`,
-        failureUrl: `${appOrigin}/?payment=cancelled`,
+        successUrl,
+        cancelUrl,
         metadata: {
           userId: String(payload.userId),
-          email,
-          plan: 'InkPDF Pro (ZAR)',
-          provider: 'yoco',
-          reference,
+          email: payload.email || '',
+          planType: 'pro',
         },
       }),
     });
 
-    const data = await response.json().catch(() => ({}));
-    const checkoutUrl = data.redirectUrl;
-
-    if (!response.ok || !checkoutUrl) {
+    if (!yocoRes.ok) {
       return c.json(
-        { error: data.displayMessage || data.message || 'Failed to initialize payment session' },
-        500
+        { error: await parseUpstreamError(yocoRes, 'Failed to create Yoco checkout') },
+        502
       );
     }
 
+    const checkout = await yocoRes.json();
     return c.json({
-      url: checkoutUrl,
-      checkoutId: data.id || null,
-      reference,
-      provider: 'yoco',
+      id: checkout.id,
+      redirectUrl: checkout.redirectUrl,
     });
-  } catch (err) {
-    console.log('YOCO_CHECKOUT_500:', err?.message || String(err));
-    return c.json({ error: 'Failed to create payment session.' }, 500);
-  } finally {
-    if (client) await client.end().catch(() => {});
+  } catch {
+    return c.json({ error: 'Unable to reach Yoco checkout service.' }, 502);
   }
 });
 
-// Yoco Webhook Endpoint (Standard Webhooks HMAC-SHA256 verified)
-app.post('/api/webhook', async (c) => {
+// Yoco Standard Webhooks Handler
+app.post('/api/webhooks/yoco', async (c) => {
   const rawBody = await c.req.text();
-  const isValid = await verifyYocoSignature(
-    rawBody,
-    c.req.raw.headers,
-    c.env.YOCO_WEBHOOK_SECRET
-  );
-  if (!isValid) {
+  const valid = await verifyYocoSignature(rawBody, c.req.raw.headers, c.env.YOCO_WEBHOOK_SECRET);
+  if (!valid) {
     return c.json({ error: 'Invalid webhook signature' }, 401);
   }
 
   let event;
   try {
     event = JSON.parse(rawBody);
-  } catch (_) {
+  } catch {
     return c.json({ error: 'Invalid JSON payload' }, 400);
   }
 
-  const eventType = String(event.type || '').toLowerCase();
-  const txData = event.payload || {};
-  const metadata = txData.metadata || {};
+  const eventId = String(event?.id || c.req.header('webhook-id') || '');
+  const eventType = String(event?.type || '');
+  const metadata = event?.payload?.metadata || event?.metadata || {};
+  const userId = metadata.userId;
+
+  if (!eventId) {
+    return c.json({ error: 'Missing webhook event id' }, 400);
+  }
 
   let client;
   try {
     client = await getDb(c.env);
+    await client.query('BEGIN');
 
-    if (eventType === 'payment.succeeded') {
-      const userId = metadata.userId;
-      const currency = String(txData.currency || '').toUpperCase();
-      const amount = Number(txData.amount || 0);
-      const txId = String(txData.id || metadata.checkoutId || metadata.reference || '');
-
-      if (userId && txId && currency === 'ZAR' && amount >= 15000) {
-        await client.query(
-          `INSERT INTO subscriptions (user_id, walletdoc_transaction_id, plan_type, status, current_period_end)
-           VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days')
-           ON CONFLICT (walletdoc_transaction_id) DO UPDATE
-           SET status = EXCLUDED.status, current_period_end = NOW() + INTERVAL '30 days'`,
-          [userId, txId, 'InkPDF Pro (ZAR)', 'active']
-        );
-      }
-    } else if (eventType === 'payment.failed' || eventType === 'refund.succeeded') {
-      const customerEmail = String(metadata.email || '').toLowerCase().trim();
-      if (customerEmail) {
-        await client.query(
-          `UPDATE subscriptions s
-           SET status = 'inactive'
-           FROM users u
-           WHERE s.user_id = u.id
-             AND LOWER(u.email) = $1`,
-          [customerEmail]
-        );
-      }
+    const seen = await client.query(
+      'SELECT event_id FROM webhook_events WHERE event_id = $1 LIMIT 1',
+      [eventId]
+    );
+    if (seen.rows.length > 0) {
+      await client.query('COMMIT');
+      return c.json({ received: true, duplicate: true });
     }
 
+    await client.query(
+      'INSERT INTO webhook_events (event_id, event_type, processed_at) VALUES ($1, $2, NOW())',
+      [eventId, eventType]
+    );
+
+    if (
+      userId &&
+      (eventType === 'payment.succeeded' || eventType === 'checkout.succeeded')
+    ) {
+      const periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
+      await client.query(
+        `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
+         VALUES ($1, 'pro', 'active', $2, NOW())
+         ON CONFLICT (user_id)
+         DO UPDATE SET plan_type = 'pro', status = 'active', current_period_end = EXCLUDED.current_period_end`,
+        [userId, periodEnd]
+      );
+    }
+
+    await client.query('COMMIT');
     return c.json({ received: true });
-  } catch (err) {
-    console.log('YOCO_WEBHOOK_500:', err?.message || String(err));
-    return c.json({ error: 'Webhook handling failed.' }, 500);
+  } catch {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    return c.json({ error: 'Webhook processing failed' }, 500);
   } finally {
     if (client) await client.end().catch(() => {});
   }

@@ -130,6 +130,55 @@ function mergeHorizontalBoxes(boxes, stageRect) {
     }));
 }
 
+function buildEditApplyFormData({
+  sourceBytes,
+  fileName,
+  textEditsByPage,
+  imageReplacementsByPage,
+}) {
+  const formData = new FormData();
+  const pdfBlob = new Blob([new Uint8Array(sourceBytes.slice())], {
+    type: "application/pdf",
+  });
+  formData.append("file", pdfBlob, fileName || "document.pdf");
+  formData.append("textEdits", JSON.stringify(textEditsByPage || {}));
+
+  const serializedImagesByPage = {};
+  for (const [pageKey, items] of Object.entries(imageReplacementsByPage || {})) {
+    const list = [];
+    for (const item of items || []) {
+      if (!item?.bytes?.byteLength) continue;
+      const ext = item.mimeType === "image/jpeg" ? "jpg" : "png";
+      const uniqueName = `${item.id || Date.now()}.${ext}`;
+
+      formData.append(
+        "images",
+        new Blob([new Uint8Array(item.bytes.slice())], {
+          type: item.mimeType || "image/png",
+        }),
+        uniqueName
+      );
+
+      list.push({
+        id: item.id,
+        x: item.x,
+        y: item.y,
+        w: item.w,
+        h: item.h,
+        viewerRotation: item.viewerRotation,
+        bgFill: item.bgFill || "#ffffff",
+        fileName: uniqueName,
+      });
+    }
+    if (list.length > 0) {
+      serializedImagesByPage[pageKey] = list;
+    }
+  }
+
+  formData.append("imageReplacements", JSON.stringify(serializedImagesByPage));
+  return formData;
+}
+
 async function verifyNoForbiddenTermsInBytes(pdfBytes, forbiddenTerms = []) {
   const terms = (forbiddenTerms || [])
     .map((t) => String(t || "").trim().toLowerCase())
@@ -325,6 +374,8 @@ export default function PdfViewer({
   onNoteCreated,
   onPdfExported,
   onOperationComplete,
+  apiBaseUrl = "",
+  authToken = "",
 }) {
   const fileInputRef = useRef(null);
   const replacementImageInputRef = useRef(null);
@@ -386,6 +437,7 @@ export default function PdfViewer({
   const [editFontSize, setEditFontSize] = useState(12);
   const [editTextColor, setEditTextColor] = useState("#0f172a");
   const [editModeType, setEditModeType] = useState("overlay"); // "overlay" | "reflow"
+  const [useServerEditExport, setUseServerEditExport] = useState(true);
 
   // Tier 1 Note-Taking & Comments state
   const [notesPanelOpen, setNotesPanelOpen] = useState(true);
@@ -863,22 +915,6 @@ export default function PdfViewer({
     removeNotesForHighlightIds(pageNum, removedIds);
   };
 
-  const handleClearAllHighlights = () => {
-    setHighlightsByPage({});
-    setNotesByPage((prev) => {
-      const next = {};
-      for (const [k, list] of Object.entries(prev)) {
-        const pageOnlyNotes = (list || []).filter(
-          (n) => n.targetType === "page"
-        );
-        if (pageOnlyNotes.length > 0) {
-          next[k] = pageOnlyNotes;
-        }
-      }
-      return next;
-    });
-  };
-
   const handlePointerDownStage = (e) => {
     if (!pageStageRef.current) return;
     const rect = pageStageRef.current.getBoundingClientRect();
@@ -1278,22 +1314,65 @@ export default function PdfViewer({
 
     setIsExporting(true);
     try {
-      const {
-        bytes,
-        editedPages,
-        textEditCount,
-        reflowedStreamCount,
-        imageReplacementCount,
-      } = await applyInDocTextAndImageEdits(new Uint8Array(sourceBytes.slice()), {
-        textEditsByPage,
-        imageReplacementsByPage,
-      });
+      const baseName = (fileName || "document.pdf").replace(/\.pdf$/i, "");
+      const outName = `${baseName}-edited.pdf`;
+      let bytes;
+      let exportMeta = { fileName: outName, mode: "in_doc_edit" };
+
+      if (useServerEditExport) {
+        const token =
+          authToken ||
+          (typeof window !== "undefined"
+            ? window.localStorage?.getItem("inkpdf_token") || ""
+            : "");
+
+        const formData = buildEditApplyFormData({
+          sourceBytes,
+          fileName,
+          textEditsByPage,
+          imageReplacementsByPage,
+        });
+
+        const endpoint = `${apiBaseUrl.replace(/\/$/, "")}/api/edit/apply`;
+        const res = await fetch(endpoint, {
+          method: "POST",
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          body: formData,
+        });
+
+        if (res.status === 403) {
+          const data = await res.json().catch(() => ({}));
+          if (data?.code === "PRO_REQUIRED") {
+            triggerInDocEditPaywall("export_edited_pdf");
+            return;
+          }
+        }
+
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data?.error || `Server edit failed (${res.status}).`);
+        }
+
+        bytes = new Uint8Array(await res.arrayBuffer());
+        exportMeta = { ...exportMeta, target: "server" };
+      } else {
+        const result = await applyInDocTextAndImageEdits(
+          new Uint8Array(sourceBytes.slice()),
+          { textEditsByPage, imageReplacementsByPage }
+        );
+        bytes = result.bytes;
+        exportMeta = {
+          ...exportMeta,
+          target: "client",
+          editedPages: result.editedPages,
+          textEditCount: result.textEditCount,
+          reflowedStreamCount: result.reflowedStreamCount,
+          imageReplacementCount: result.imageReplacementCount,
+        };
+      }
 
       const blob = new Blob([bytes], { type: "application/pdf" });
       const blobUrl = URL.createObjectURL(blob);
-      const baseName = (fileName || "document.pdf").replace(/\.pdf$/i, "");
-      const outName = `${baseName}-edited.pdf`;
-
       const link = document.createElement("a");
       link.href = blobUrl;
       link.download = outName;
@@ -1302,14 +1381,7 @@ export default function PdfViewer({
       link.remove();
       setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
 
-      onPdfExported?.({
-        fileName: outName,
-        mode: "in_doc_edit",
-        editedPages,
-        textEditCount,
-        reflowedStreamCount,
-        imageReplacementCount,
-      });
+      onPdfExported?.(exportMeta);
       onOperationComplete?.();
     } catch (err) {
       setError(err?.message || "Failed to export edited PDF.");
@@ -1611,6 +1683,15 @@ export default function PdfViewer({
           >
             Export Annotated
           </button>
+          <label className="flex items-center gap-1 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700">
+            <input
+              type="checkbox"
+              checked={useServerEditExport}
+              onChange={(e) => setUseServerEditExport(e.target.checked)}
+              className="accent-blue-600"
+            />
+            Server Export
+          </label>
           <button
             type="button"
             disabled={!sourceBytes || isExporting || totalInDocEditsCount === 0}

@@ -88,6 +88,18 @@ const upload = multer({
   limits: { fileSize: MAX_PDF_BYTES },
 });
 
+function runMulter(middleware) {
+  return (req, res, next) => {
+    middleware(req, res, (err) => {
+      if (!err) return next();
+      if (err.code === 'LIMIT_FILE_SIZE') {
+        return res.status(413).json({ error: 'File exceeds the 25 MB limit.' });
+      }
+      return res.status(400).json({ error: err.message || 'Invalid multipart upload.' });
+    });
+  };
+}
+
 function startsWithPdfHeader(buf) {
   return (
     Buffer.isBuffer(buf) &&
@@ -110,11 +122,31 @@ function parseHexRgb(hex, fallback = [0.06, 0.09, 0.16]) {
   return rgb(r, g, b);
 }
 
+function normalizeBoxForRotation(box, rotationDeg = 0) {
+  const rot = (((Number(rotationDeg) % 360) + 360) % 360);
+  const x = Math.max(0, Math.min(1, Number(box.x) || 0));
+  const y = Math.max(0, Math.min(1, Number(box.y) || 0));
+  const w = Math.max(0.01, Math.min(1, Number(box.w) || 0.1));
+  const h = Math.max(0.01, Math.min(1, Number(box.h) || 0.04));
+
+  if (rot === 90) {
+    return { x: y, y: Math.max(0, 1 - x - w), w: h, h: w };
+  }
+  if (rot === 180) {
+    return { x: Math.max(0, 1 - x - w), y: Math.max(0, 1 - y - h), w, h };
+  }
+  if (rot === 270) {
+    return { x: Math.max(0, 1 - y - h), y: x, w: h, h: w };
+  }
+  return { x, y, w, h };
+}
+
 function toPdfRect(box, pageWidth, pageHeight) {
-  const x = Math.max(0, Math.min(1, Number(box.x) || 0)) * pageWidth;
-  const w = Math.max(0.01, Math.min(1, Number(box.w) || 0.1)) * pageWidth;
-  const h = Math.max(0.01, Math.min(1, Number(box.h) || 0.04)) * pageHeight;
-  const topY = Math.max(0, Math.min(1, Number(box.y) || 0)) * pageHeight;
+  const norm = normalizeBoxForRotation(box, box.viewerRotation || 0);
+  const x = norm.x * pageWidth;
+  const w = norm.w * pageWidth;
+  const h = norm.h * pageHeight;
+  const topY = norm.y * pageHeight;
   const y = pageHeight - topY - h;
   return { x, y, w, h };
 }
@@ -183,9 +215,6 @@ async function isActiveProUser(userId) {
   return evaluateProSubscription(subResult.rows[0]);
 }
 
-/**
- * JWT Authentication Middleware
- */
 function authenticateToken(req, res, next) {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
@@ -222,10 +251,6 @@ function requirePro(featureCode) {
   };
 }
 
-/**
- * Express Middleware: Enforces 24-hour daily operation limits for Free-tier users.
- * Allows Pro subscribers unlimited operations.
- */
 async function checkUsageLimit(req, res, next) {
   try {
     const userId = req.user.userId;
@@ -264,15 +289,14 @@ async function checkUsageLimit(req, res, next) {
   }
 }
 
-/**
- * Database Migrations
- */
 async function runMigrations() {
   const queryText = `
     CREATE TABLE IF NOT EXISTS users (
         id SERIAL PRIMARY KEY,
         email VARCHAR(255) UNIQUE NOT NULL,
-        password_hash VARCHAR(255) NOT NULL,
+        password_hash VARCHAR(255),
+        auth_provider VARCHAR(32),
+        provider_sub VARCHAR(255),
         walletdoc_customer_id VARCHAR(255),
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
@@ -294,6 +318,12 @@ async function runMigrations() {
         quantity INT DEFAULT 1,
         logged_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+
+    CREATE TABLE IF NOT EXISTS webhook_events (
+        event_id VARCHAR(255) PRIMARY KEY,
+        event_type VARCHAR(100) NOT NULL,
+        processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
   `;
 
   try {
@@ -304,7 +334,6 @@ async function runMigrations() {
   }
 }
 
-// Health Check
 app.get('/api/health', async (req, res) => {
   try {
     const dbResult = await pool.query('SELECT NOW()');
@@ -361,6 +390,9 @@ app.post('/api/auth/login', async (req, res) => {
     }
 
     const user = result.rows[0];
+    if (!user.password_hash) {
+      return res.status(401).json({ error: 'This account uses OAuth sign-in.' });
+    }
     const isValidPassword = await bcrypt.compare(password, user.password_hash);
     if (!isValidPassword) {
       return res.status(401).json({ error: 'Invalid email or password' });
@@ -445,218 +477,230 @@ const editUpload = upload.fields([
   { name: 'images', maxCount: 25 },
 ]);
 
-app.post('/api/edit/apply', authenticateToken, requirePro('in_doc_edit'), editUpload, async (req, res) => {
-  const pdfFile = req.files?.file?.[0];
-  if (!pdfFile || !startsWithPdfHeader(pdfFile.buffer)) {
-    return res.status(400).json({ error: 'Valid PDF file is required.' });
-  }
-
-  let textEditsByPage = {};
-  let imageReplacementsByPage = {};
-  try {
-    const parsedText = JSON.parse(req.body?.textEdits || '{}');
-    if (parsedText && typeof parsedText === 'object') textEditsByPage = parsedText;
-  } catch {
-    return res.status(400).json({ error: 'Invalid textEdits JSON payload.' });
-  }
-
-  try {
-    const parsedImages = JSON.parse(req.body?.imageReplacements || '{}');
-    if (parsedImages && typeof parsedImages === 'object') imageReplacementsByPage = parsedImages;
-  } catch {
-    return res.status(400).json({ error: 'Invalid imageReplacements JSON payload.' });
-  }
-
-  const uploadedImagesByName = new Map();
-  for (const img of req.files?.images || []) {
-    uploadedImagesByName.set(img.originalname, img);
-  }
-
-  try {
-    const pdfDoc = await PDFDocument.load(pdfFile.buffer, { ignoreEncryption: false });
-    const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
-    const pages = pdfDoc.getPages();
-
-    for (let i = 0; i < pages.length; i++) {
-      const pageNum = i + 1;
-      const page = pages[i];
-      const { width, height } = page.getSize();
-
-      const pageImageEdits =
-        imageReplacementsByPage[pageNum] || imageReplacementsByPage[String(pageNum)] || [];
-
-      for (const item of pageImageEdits) {
-        const uploaded = uploadedImagesByName.get(item?.fileName);
-        if (!uploaded?.buffer?.length) continue;
-
-        const rect = toPdfRect(item, width, height);
-        page.drawRectangle({
-          x: rect.x,
-          y: rect.y,
-          width: rect.w,
-          height: rect.h,
-          color: parseHexRgb(item.bgFill || '#ffffff', [1, 1, 1]),
-        });
-
-        const isPng =
-          uploaded.mimetype === 'image/png' ||
-          (uploaded.buffer[0] === 0x89 && uploaded.buffer[1] === 0x50);
-        const embedded = isPng
-          ? await pdfDoc.embedPng(uploaded.buffer)
-          : await pdfDoc.embedJpg(uploaded.buffer);
-
-        page.drawImage(embedded, {
-          x: rect.x,
-          y: rect.y,
-          width: rect.w,
-          height: rect.h,
-        });
-      }
-
-      const pageTextEdits =
-        textEditsByPage[pageNum] || textEditsByPage[String(pageNum)] || [];
-
-      for (const edit of pageTextEdits) {
-        const rect = toPdfRect(edit, width, height);
-        page.drawRectangle({
-          x: rect.x,
-          y: rect.y,
-          width: rect.w,
-          height: rect.h,
-          color: parseHexRgb(edit.bgFill || '#ffffff', [1, 1, 1]),
-        });
-
-        const text = String(edit.text || '');
-        if (text.trim().length > 0) {
-          const fontSize = Math.max(
-            6,
-            Math.min(72, Number(edit.fontSize) || Math.max(10, rect.h * 0.72))
-          );
-          const color = parseHexRgb(edit.color || '#0f172a', [0.06, 0.09, 0.16]);
-          const lines = text.split('\n');
-          const lineHeight = fontSize * 1.2;
-
-          lines.forEach((line, idx) => {
-            const baselineY = rect.y + rect.h - fontSize - idx * lineHeight;
-            if (baselineY < rect.y - fontSize) return;
-            page.drawText(line, {
-              x: rect.x + 2,
-              y: Math.max(rect.y + 1, baselineY),
-              size: fontSize,
-              font,
-              color,
-              maxWidth: Math.max(10, rect.w - 4),
-            });
-          });
-        }
-      }
+app.post(
+  '/api/edit/apply',
+  authenticateToken,
+  requirePro('in_doc_edit'),
+  runMulter(editUpload),
+  async (req, res) => {
+    const pdfFile = req.files?.file?.[0];
+    if (!pdfFile || !startsWithPdfHeader(pdfFile.buffer)) {
+      return res.status(400).json({ error: 'Valid PDF file is required.' });
     }
 
-    const outBytes = await pdfDoc.save();
-    res
-      .status(200)
-      .set({
-        'Content-Type': 'application/pdf',
-        'Cache-Control': 'no-store, private',
-        'X-Content-Type-Options': 'nosniff',
-      })
-      .send(Buffer.from(outBytes));
-  } catch (err) {
-    console.error('In-doc edit error:', err);
-    res.status(500).json({ error: 'Failed to apply in-document edits.' });
+    let textEditsByPage = {};
+    let imageReplacementsByPage = {};
+    try {
+      const parsedText = JSON.parse(req.body?.textEdits || '{}');
+      if (parsedText && typeof parsedText === 'object') textEditsByPage = parsedText;
+    } catch {
+      return res.status(400).json({ error: 'Invalid textEdits JSON payload.' });
+    }
+
+    try {
+      const parsedImages = JSON.parse(req.body?.imageReplacements || '{}');
+      if (parsedImages && typeof parsedImages === 'object') imageReplacementsByPage = parsedImages;
+    } catch {
+      return res.status(400).json({ error: 'Invalid imageReplacements JSON payload.' });
+    }
+
+    const uploadedImagesByName = new Map();
+    for (const img of req.files?.images || []) {
+      uploadedImagesByName.set(img.originalname, img);
+    }
+
+    try {
+      const pdfDoc = await PDFDocument.load(pdfFile.buffer, { ignoreEncryption: false });
+      const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+      const pages = pdfDoc.getPages();
+
+      for (let i = 0; i < pages.length; i++) {
+        const pageNum = i + 1;
+        const page = pages[i];
+        const { width, height } = page.getSize();
+
+        const pageImageEdits =
+          imageReplacementsByPage[pageNum] || imageReplacementsByPage[String(pageNum)] || [];
+
+        for (const item of pageImageEdits) {
+          const uploaded = uploadedImagesByName.get(item?.fileName);
+          if (!uploaded?.buffer?.length) continue;
+
+          const rect = toPdfRect(item, width, height);
+          page.drawRectangle({
+            x: rect.x,
+            y: rect.y,
+            width: rect.w,
+            height: rect.h,
+            color: parseHexRgb(item.bgFill || '#ffffff', [1, 1, 1]),
+          });
+
+          const isPng =
+            uploaded.mimetype === 'image/png' ||
+            (uploaded.buffer[0] === 0x89 && uploaded.buffer[1] === 0x50);
+          const embedded = isPng
+            ? await pdfDoc.embedPng(uploaded.buffer)
+            : await pdfDoc.embedJpg(uploaded.buffer);
+
+          page.drawImage(embedded, {
+            x: rect.x,
+            y: rect.y,
+            width: rect.w,
+            height: rect.h,
+          });
+        }
+
+        const pageTextEdits =
+          textEditsByPage[pageNum] || textEditsByPage[String(pageNum)] || [];
+
+        for (const edit of pageTextEdits) {
+          const rect = toPdfRect(edit, width, height);
+          page.drawRectangle({
+            x: rect.x,
+            y: rect.y,
+            width: rect.w,
+            height: rect.h,
+            color: parseHexRgb(edit.bgFill || '#ffffff', [1, 1, 1]),
+          });
+
+          const text = String(edit.text || '');
+          if (text.trim().length > 0) {
+            const fontSize = Math.max(
+              6,
+              Math.min(72, Number(edit.fontSize) || Math.max(10, rect.h * 0.72))
+            );
+            const color = parseHexRgb(edit.color || '#0f172a', [0.06, 0.09, 0.16]);
+            const lines = text.split('\n');
+            const lineHeight = fontSize * 1.2;
+
+            lines.forEach((line, idx) => {
+              const baselineY = rect.y + rect.h - fontSize - idx * lineHeight;
+              if (baselineY < rect.y - fontSize) return;
+              page.drawText(line, {
+                x: rect.x + 2,
+                y: Math.max(rect.y + 1, baselineY),
+                size: fontSize,
+                font,
+                color,
+                maxWidth: Math.max(10, rect.w - 4),
+              });
+            });
+          }
+        }
+      }
+
+      const outBytes = await pdfDoc.save();
+      res
+        .status(200)
+        .set({
+          'Content-Type': 'application/pdf',
+          'Cache-Control': 'no-store, private',
+          'X-Content-Type-Options': 'nosniff',
+        })
+        .send(Buffer.from(outBytes));
+    } catch (err) {
+      console.error('In-doc edit error:', err);
+      res.status(500).json({ error: 'Failed to apply in-document edits.' });
+    }
   }
-});
+);
 
 // --- TIER 3 REDACTION FLATTENING (PRO-GATED) ---
 
-app.post('/api/redact/flatten', authenticateToken, requirePro('burn_in_redact'), upload.single('file'), async (req, res) => {
-  if (!req.file || !startsWithPdfHeader(req.file.buffer)) {
-    return res.status(400).json({ error: 'Valid PDF file is required.' });
-  }
-
-  let redactionsByPage = {};
-  try {
-    const parsed = JSON.parse(req.body?.redactions || '{}');
-    if (parsed && typeof parsed === 'object') redactionsByPage = parsed;
-  } catch {
-    redactionsByPage = {};
-  }
-
-  const stripMetadata = String(req.body?.stripMetadata ?? 'true') === 'true';
-  const dpi = Math.min(300, Math.max(72, Number(req.body?.dpi) || 180));
-
-  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inkpdf-redact-'));
-  const inputPdf = path.join(tmpDir, 'input.pdf');
-  const outPrefix = path.join(tmpDir, 'page');
-
-  try {
-    await fs.writeFile(inputPdf, req.file.buffer);
-    await execFileAsync('pdftoppm', ['-png', '-r', String(dpi), inputPdf, outPrefix]);
-
-    const files = (await fs.readdir(tmpDir))
-      .filter((f) => f.startsWith('page-') && f.endsWith('.png'))
-      .sort();
-
-    const outPdf = await PDFDocument.create();
-    if (stripMetadata) {
-      outPdf.setTitle('');
-      outPdf.setAuthor('');
-      outPdf.setSubject('');
-      outPdf.setKeywords([]);
-      outPdf.setProducer('InkPDF Server Flattener');
-      outPdf.setCreator('InkPDF');
+app.post(
+  '/api/redact/flatten',
+  authenticateToken,
+  requirePro('burn_in_redact'),
+  runMulter(upload.single('file')),
+  async (req, res) => {
+    if (!req.file || !startsWithPdfHeader(req.file.buffer)) {
+      return res.status(400).json({ error: 'Valid PDF file is required.' });
     }
 
-    for (let i = 0; i < files.length; i++) {
-      const pageNum = i + 1;
-      const imgPath = path.join(tmpDir, files[i]);
-      const meta = await sharp(imgPath).metadata();
-      const width = meta.width || 1200;
-      const height = meta.height || 1600;
-
-      const boxes = redactionsByPage[pageNum] || redactionsByPage[String(pageNum)] || [];
-      const composites = boxes.map((box) => {
-        const left = Math.max(0, Math.round((box.x || 0) * width));
-        const top = Math.max(0, Math.round((box.y || 0) * height));
-        const boxW = Math.min(width - left, Math.max(1, Math.round((box.w || 0) * width)));
-        const boxH = Math.min(height - top, Math.max(1, Math.round((box.h || 0) * height)));
-        const fill = box.fill === '#ffffff' ? '#ffffff' : '#000000';
-        return {
-          input: Buffer.from(
-            `<svg width="${boxW}" height="${boxH}"><rect width="100%" height="100%" fill="${fill}"/></svg>`
-          ),
-          left,
-          top,
-        };
-      });
-
-      const pipeline = sharp(imgPath);
-      if (composites.length > 0) pipeline.composite(composites);
-
-      const flattenedJpg = await pipeline.jpeg({ quality: 88 }).toBuffer();
-      const embedded = await outPdf.embedJpg(flattenedJpg);
-      const pageWidthPt = (width * 72) / dpi;
-      const pageHeightPt = (height * 72) / dpi;
-      const page = outPdf.addPage([pageWidthPt, pageHeightPt]);
-      page.drawImage(embedded, { x: 0, y: 0, width: pageWidthPt, height: pageHeightPt });
+    let redactionsByPage = {};
+    try {
+      const parsed = JSON.parse(req.body?.redactions || '{}');
+      if (parsed && typeof parsed === 'object') redactionsByPage = parsed;
+    } catch {
+      redactionsByPage = {};
     }
 
-    const pdfBytes = await outPdf.save();
-    res
-      .status(200)
-      .set({
-        'Content-Type': 'application/pdf',
-        'Cache-Control': 'no-store, private',
-        'X-Content-Type-Options': 'nosniff',
-      })
-      .send(Buffer.from(pdfBytes));
-  } catch (err) {
-    console.error('Redaction flatten error:', err);
-    res.status(500).json({ error: 'Failed to flatten redacted PDF.' });
-  } finally {
-    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    const stripMetadata = String(req.body?.stripMetadata ?? 'true') === 'true';
+    const dpi = Math.min(300, Math.max(72, Number(req.body?.dpi) || 180));
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'inkpdf-redact-'));
+    const inputPdf = path.join(tmpDir, 'input.pdf');
+    const outPrefix = path.join(tmpDir, 'page');
+
+    try {
+      await fs.writeFile(inputPdf, req.file.buffer);
+      await execFileAsync('pdftoppm', ['-png', '-r', String(dpi), inputPdf, outPrefix]);
+
+      const files = (await fs.readdir(tmpDir))
+        .filter((f) => f.startsWith('page-') && f.endsWith('.png'))
+        .sort();
+
+      const outPdf = await PDFDocument.create();
+      if (stripMetadata) {
+        outPdf.setTitle('');
+        outPdf.setAuthor('');
+        outPdf.setSubject('');
+        outPdf.setKeywords([]);
+        outPdf.setProducer('InkPDF Server Flattener');
+        outPdf.setCreator('InkPDF');
+      }
+
+      for (let i = 0; i < files.length; i++) {
+        const pageNum = i + 1;
+        const imgPath = path.join(tmpDir, files[i]);
+        const meta = await sharp(imgPath).metadata();
+        const width = meta.width || 1200;
+        const height = meta.height || 1600;
+
+        const boxes = redactionsByPage[pageNum] || redactionsByPage[String(pageNum)] || [];
+        const composites = boxes.map((box) => {
+          const left = Math.max(0, Math.round((box.x || 0) * width));
+          const top = Math.max(0, Math.round((box.y || 0) * height));
+          const boxW = Math.min(width - left, Math.max(1, Math.round((box.w || 0) * width)));
+          const boxH = Math.min(height - top, Math.max(1, Math.round((box.h || 0) * height)));
+          const fill = box.fill === '#ffffff' ? '#ffffff' : '#000000';
+          return {
+            input: Buffer.from(
+              `<svg width="${boxW}" height="${boxH}"><rect width="100%" height="100%" fill="${fill}"/></svg>`
+            ),
+            left,
+            top,
+          };
+        });
+
+        const pipeline = sharp(imgPath);
+        if (composites.length > 0) pipeline.composite(composites);
+
+        const flattenedJpg = await pipeline.jpeg({ quality: 88 }).toBuffer();
+        const embedded = await outPdf.embedJpg(flattenedJpg);
+        const pageWidthPt = (width * 72) / dpi;
+        const pageHeightPt = (height * 72) / dpi;
+        const page = outPdf.addPage([pageWidthPt, pageHeightPt]);
+        page.drawImage(embedded, { x: 0, y: 0, width: pageWidthPt, height: pageHeightPt });
+      }
+
+      const pdfBytes = await outPdf.save();
+      res
+        .status(200)
+        .set({
+          'Content-Type': 'application/pdf',
+          'Cache-Control': 'no-store, private',
+          'X-Content-Type-Options': 'nosniff',
+        })
+        .send(Buffer.from(pdfBytes));
+    } catch (err) {
+      console.error('Redaction flatten error:', err);
+      res.status(500).json({ error: 'Failed to flatten redacted PDF.' });
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
-});
+);
 
 // --- SUBSCRIPTION & YOCO BILLING ROUTES ---
 
@@ -672,7 +716,12 @@ app.get('/api/subscription', authenticateToken, async (req, res) => {
       return res.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
     }
 
-    res.json(subResult.rows[0]);
+    const row = subResult.rows[0];
+    const isPro = evaluateProSubscription(row);
+    res.json({
+      ...row,
+      status: !isPro && row.status === 'active' ? 'expired' : row.status,
+    });
   } catch (err) {
     console.error('Fetch Subscription Error:', err);
     res.status(500).json({ error: 'Failed to fetch subscription details.' });
@@ -745,12 +794,30 @@ app.post('/api/webhook', async (req, res) => {
   }
 
   const event = req.body || {};
+  const eventId = String(event.id || req.headers['webhook-id'] || '');
   const eventType = String(event.type || '').toLowerCase();
   const payload = event.payload || {};
   const metadata = payload.metadata || {};
   const client = await pool.connect();
 
   try {
+    await client.query('BEGIN');
+
+    if (eventId) {
+      const seen = await client.query(
+        'SELECT event_id FROM webhook_events WHERE event_id = $1 LIMIT 1',
+        [eventId]
+      );
+      if (seen.rows.length > 0) {
+        await client.query('COMMIT');
+        return res.json({ received: true, duplicate: true });
+      }
+      await client.query(
+        'INSERT INTO webhook_events (event_id, event_type, processed_at) VALUES ($1, $2, NOW())',
+        [eventId, eventType]
+      );
+    }
+
     if (eventType === 'payment.succeeded') {
       const userId = metadata.userId;
       const currency = String(payload.currency || '').toUpperCase();
@@ -758,8 +825,6 @@ app.post('/api/webhook', async (req, res) => {
       const transactionId = String(payload.id || metadata.checkoutId || metadata.reference || '');
 
       if (userId && transactionId && currency === 'ZAR' && amount >= 15000) {
-        await client.query('BEGIN');
-
         await client.query(
           `INSERT INTO subscriptions (user_id, walletdoc_transaction_id, plan_type, status, current_period_end)
            VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days')
@@ -783,6 +848,7 @@ app.post('/api/webhook', async (req, res) => {
             console.error('Payment receipt email error:', emailErr);
           }
         }
+        return res.json({ received: true });
       }
     } else if (eventType === 'payment.failed' || eventType === 'refund.succeeded') {
       const customerEmail = String(metadata.email || '').toLowerCase().trim();
@@ -798,6 +864,7 @@ app.post('/api/webhook', async (req, res) => {
       }
     }
 
+    await client.query('COMMIT');
     res.json({ received: true });
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});
