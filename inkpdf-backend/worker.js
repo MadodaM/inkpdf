@@ -21,7 +21,7 @@ const PRO_ONLY_OPERATIONS = new Set([
   'pdf_to_office',
 ]);
 
-// Constant-time string comparison for HMAC verification
+// Constant-time string comparison for signature verification
 function timingSafeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
     return false;
@@ -33,30 +33,64 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-// Verify Moment webhook HMAC-SHA256 signature using Web Crypto
-async function verifyMomentSignature(rawBody, signatureHeader, secretKey) {
-  if (!rawBody || !signatureHeader || !secretKey) return false;
+// Verify Yoco Standard Webhooks HMAC-SHA256 signature using Web Crypto
+async function verifyYocoSignature(rawBody, headers, secret) {
+  const webhookId = headers.get('webhook-id');
+  const webhookTimestamp = headers.get('webhook-timestamp');
+  const webhookSignature = headers.get('webhook-signature');
 
-  const cleanedSig = signatureHeader
-    .replace(/^sha256=/i, '')
-    .trim()
-    .toLowerCase();
+  if (!rawBody || !webhookId || !webhookTimestamp || !webhookSignature || !secret) {
+    return false;
+  }
 
-  const encoder = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    'raw',
-    encoder.encode(secretKey),
-    { name: 'HMAC', hash: 'SHA-256' },
-    false,
-    ['sign']
-  );
+  // Reject stale timestamps (> 5 minutes) to mitigate replay attacks
+  const nowSec = Math.floor(Date.now() / 1000);
+  const tsSec = Number(webhookTimestamp);
+  if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > 300) {
+    return false;
+  }
 
-  const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(rawBody));
-  const computedHex = Array.from(new Uint8Array(sigBuffer))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  try {
+    const base64Secret = secret.startsWith('whsec_') ? secret.slice(6) : secret;
+    const decoded = atob(base64Secret);
+    const secretBytes = new Uint8Array(decoded.length);
+    for (let i = 0; i < decoded.length; i++) {
+      secretBytes[i] = decoded.charCodeAt(i);
+    }
 
-  return timingSafeEqual(computedHex, cleanedSig);
+    const signedContent = `${webhookId}.${webhookTimestamp}.${rawBody}`;
+    const encoder = new TextEncoder();
+
+    const key = await crypto.subtle.importKey(
+      'raw',
+      secretBytes,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+
+    const sigBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(signedContent));
+    const computedBytes = new Uint8Array(sigBuffer);
+    let binary = '';
+    for (let i = 0; i < computedBytes.length; i++) {
+      binary += String.fromCharCode(computedBytes[i]);
+    }
+    const computedBase64 = btoa(binary);
+
+    const candidates = webhookSignature.split(/\s+/);
+    for (const candidate of candidates) {
+      const commaIdx = candidate.indexOf(',');
+      if (commaIdx === -1) continue;
+      const version = candidate.slice(0, commaIdx);
+      const sig = candidate.slice(commaIdx + 1);
+      if (version === 'v1' && sig && timingSafeEqual(computedBase64, sig)) {
+        return true;
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function isAllowedOrigin(origin, allowedList) {
@@ -850,91 +884,80 @@ app.post('/api/usage/log', async (c) => {
   }
 });
 
-// Moment Checkout Session Endpoint (R150.00 ZAR / month)
+// Yoco Checkout Session Endpoint (R150.00 ZAR / month)
 app.post('/api/create-checkout-session', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
 
-  if (!c.env.MOMENT_SECRET_KEY) {
-    return c.json({ error: 'Moment payment gateway is not configured' }, 501);
+  if (!c.env.YOCO_SECRET_KEY) {
+    return c.json({ error: 'Payment gateway is not configured' }, 501);
   }
 
   let client;
   try {
     client = await getDb(c.env);
     const userRes = await client.query('SELECT email FROM users WHERE id = $1', [payload.userId]);
-
     const email = userRes.rows[0]?.email;
     if (!email) {
       return c.json({ error: 'Account email not found for checkout' }, 400);
     }
 
     const appOrigin = c.env.APP_URL || 'https://inkpdf.co';
-    const momentBaseUrl = c.env.MOMENT_API_BASE_URL || 'https://api.momentpay.net';
     const reference = `INKPDF-PRO-${payload.userId}-${Date.now()}`;
 
-    const checkoutPayload = {
-      email,
-      amount: 15000, // R150.00 in ZAR cents — verify Moment amount units in docs
-      currency: 'ZAR',
-      reference,
-      callback_url: `${appOrigin}/?payment=success`,
-      metadata: {
-        userId: String(payload.userId),
-        plan: 'InkPDF Pro (ZAR)',
-        provider: 'moment',
-        cancel_action: `${appOrigin}/?payment=cancelled`,
-      },
-    };
-
-    if (c.env.MOMENT_PLAN_CODE) {
-      checkoutPayload.plan = c.env.MOMENT_PLAN_CODE;
-    }
-
-    const response = await fetch(`${momentBaseUrl}/v1/checkout/sessions`, {
+    const response = await fetch('https://payments.yoco.com/api/checkouts', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${c.env.MOMENT_SECRET_KEY}`,
+        Authorization: `Bearer ${c.env.YOCO_SECRET_KEY}`,
       },
-      body: JSON.stringify(checkoutPayload),
+      body: JSON.stringify({
+        amount: 15000, // R150.00 in ZAR cents
+        currency: 'ZAR',
+        successUrl: `${appOrigin}/?payment=success`,
+        cancelUrl: `${appOrigin}/?payment=cancelled`,
+        failureUrl: `${appOrigin}/?payment=cancelled`,
+        metadata: {
+          userId: String(payload.userId),
+          email,
+          plan: 'InkPDF Pro (ZAR)',
+          provider: 'yoco',
+          reference,
+        },
+      }),
     });
 
     const data = await response.json().catch(() => ({}));
-    const checkoutUrl =
-      data.checkout_url || data.url || data.data?.checkout_url || data.data?.url;
+    const checkoutUrl = data.redirectUrl;
 
     if (!response.ok || !checkoutUrl) {
       return c.json(
-        { error: data.message || data.error || 'Failed to initialize Moment payment' },
+        { error: data.displayMessage || data.message || 'Failed to initialize payment session' },
         500
       );
     }
 
     return c.json({
       url: checkoutUrl,
-      reference: data.reference || data.data?.reference || reference,
-      provider: 'moment',
+      checkoutId: data.id || null,
+      reference,
+      provider: 'yoco',
     });
   } catch (err) {
+    console.log('YOCO_CHECKOUT_500:', err?.message || String(err));
     return c.json({ error: 'Failed to create payment session.' }, 500);
   } finally {
     if (client) await client.end().catch(() => {});
   }
 });
 
-// Moment Webhook Endpoint (HMAC-SHA256 verified)
+// Yoco Webhook Endpoint (Standard Webhooks HMAC-SHA256 verified)
 app.post('/api/webhook', async (c) => {
   const rawBody = await c.req.text();
-  const signature =
-    c.req.header('x-moment-signature') ||
-    c.req.header('x-signature') ||
-    c.req.header('signature');
-
-  const isValid = await verifyMomentSignature(
+  const isValid = await verifyYocoSignature(
     rawBody,
-    signature,
-    c.env.MOMENT_WEBHOOK_SECRET
+    c.req.raw.headers,
+    c.env.YOCO_WEBHOOK_SECRET
   );
   if (!isValid) {
     return c.json({ error: 'Invalid webhook signature' }, 401);
@@ -947,34 +970,21 @@ app.post('/api/webhook', async (c) => {
     return c.json({ error: 'Invalid JSON payload' }, 400);
   }
 
-  const eventName = String(event.event || event.type || '').toLowerCase();
-  const txData = event.data || event.payload || {};
+  const eventType = String(event.type || '').toLowerCase();
+  const txData = event.payload || {};
+  const metadata = txData.metadata || {};
 
   let client;
   try {
     client = await getDb(c.env);
 
-    const isPaymentSucceeded =
-      eventName === 'charge.success' ||
-      eventName.includes('paid') ||
-      eventName.includes('succeeded') ||
-      eventName.includes('completed');
+    if (eventType === 'payment.succeeded') {
+      const userId = metadata.userId;
+      const currency = String(txData.currency || '').toUpperCase();
+      const amount = Number(txData.amount || 0);
+      const txId = String(txData.id || metadata.checkoutId || metadata.reference || '');
 
-    const isPaymentRevoked =
-      eventName === 'subscription.disable' ||
-      eventName === 'invoice.payment_failed' ||
-      eventName.includes('failed') ||
-      eventName.includes('cancelled') ||
-      eventName.includes('canceled') ||
-      eventName.includes('refunded');
-
-    if (isPaymentSucceeded) {
-      const reference = txData.reference;
-      const txId = txData.id ? String(txData.id) : reference;
-      const parts = reference ? String(reference).split('-') : [];
-      const userId = txData.metadata?.userId || parts[2];
-
-      if (userId && (!txData.currency || String(txData.currency).toUpperCase() === 'ZAR')) {
+      if (userId && txId && currency === 'ZAR' && amount >= 15000) {
         await client.query(
           `INSERT INTO subscriptions (user_id, walletdoc_transaction_id, plan_type, status, current_period_end)
            VALUES ($1, $2, $3, $4, NOW() + INTERVAL '30 days')
@@ -983,10 +993,8 @@ app.post('/api/webhook', async (c) => {
           [userId, txId, 'InkPDF Pro (ZAR)', 'active']
         );
       }
-    } else if (isPaymentRevoked) {
-      const customerEmail = (txData.customer?.email || txData.email || '')
-        .toLowerCase()
-        .trim();
+    } else if (eventType === 'payment.failed' || eventType === 'refund.succeeded') {
+      const customerEmail = String(metadata.email || '').toLowerCase().trim();
       if (customerEmail) {
         await client.query(
           `UPDATE subscriptions s
@@ -1001,6 +1009,7 @@ app.post('/api/webhook', async (c) => {
 
     return c.json({ received: true });
   } catch (err) {
+    console.log('YOCO_WEBHOOK_500:', err?.message || String(err));
     return c.json({ error: 'Webhook handling failed.' }, 500);
   } finally {
     if (client) await client.end().catch(() => {});

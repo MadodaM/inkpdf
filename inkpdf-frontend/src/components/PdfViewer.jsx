@@ -126,6 +126,137 @@ function mergeHorizontalBoxes(boxes, stageRect) {
     }));
 }
 
+async function verifyNoForbiddenTermsInBytes(pdfBytes, forbiddenTerms = []) {
+  const terms = (forbiddenTerms || [])
+    .map((t) => String(t || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (terms.length === 0) return { passed: true, hits: [] };
+
+  const task = pdfjsLib.getDocument({ data: new Uint8Array(pdfBytes.slice()) });
+  const doc = await task.promise;
+  try {
+    const pageTexts = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+      const page = await doc.getPage(i);
+      const content = await page.getTextContent();
+      pageTexts.push(
+        (content.items || [])
+          .map((item) => ("str" in item ? item.str : ""))
+          .join(" ")
+      );
+      page.cleanup();
+    }
+    const hay = pageTexts.join("\n").toLowerCase();
+    const hits = terms.filter((term) => hay.includes(term));
+    return { passed: hits.length === 0, hits };
+  } finally {
+    await doc.destroy().catch(() => {});
+  }
+}
+
+async function flattenRedactedDocToPdf({
+  pdfDoc,
+  redactionsByPage,
+  watermarkConfig,
+  stripMetadata,
+  dpi = 180,
+  jpegQuality = 0.88,
+}) {
+  const outPdf = await PDFDocument.create();
+  if (stripMetadata) {
+    outPdf.setTitle("");
+    outPdf.setAuthor("");
+    outPdf.setSubject("");
+    outPdf.setKeywords([]);
+    outPdf.setProducer("InkPDF Flattener");
+    outPdf.setCreator("InkPDF");
+  }
+
+  const scale = dpi / 72;
+  const redactedPages = [];
+
+  for (let p = 1; p <= pdfDoc.numPages; p++) {
+    const page = await pdfDoc.getPage(p);
+    const viewport = page.getViewport({ scale });
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.ceil(viewport.width);
+    canvas.height = Math.ceil(viewport.height);
+
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (!ctx) {
+      throw new Error("Could not initialize 2D canvas context for flattening.");
+    }
+
+    ctx.fillStyle = "#ffffff";
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+    await page.render({ canvasContext: ctx, viewport }).promise;
+
+    const boxes = redactionsByPage[p] || [];
+    if (boxes.length > 0) redactedPages.push(p);
+
+    for (const box of boxes) {
+      ctx.save();
+      ctx.fillStyle = box.fill || "#000000";
+      ctx.fillRect(
+        box.x * canvas.width,
+        box.y * canvas.height,
+        box.w * canvas.width,
+        box.h * canvas.height
+      );
+      ctx.restore();
+    }
+
+    if (watermarkConfig?.enabled && watermarkConfig?.text) {
+      ctx.save();
+      ctx.globalAlpha = watermarkConfig.opacity ?? 0.16;
+      ctx.fillStyle = watermarkConfig.color || "#0f172a";
+      ctx.font = `700 ${Math.round(
+        (watermarkConfig.fontSize || 42) * (dpi / 72)
+      )}px sans-serif`;
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      if (watermarkConfig.layout === "header") {
+        ctx.fillText(
+          watermarkConfig.text,
+          canvas.width / 2,
+          canvas.height * 0.04
+        );
+      } else {
+        ctx.translate(canvas.width / 2, canvas.height / 2);
+        ctx.rotate(-Math.PI / 4);
+        ctx.fillText(watermarkConfig.text, 0, 0);
+      }
+      ctx.restore();
+    }
+
+    const blob = await new Promise((resolve, reject) =>
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error("Canvas flattening failed."))),
+        "image/jpeg",
+        jpegQuality
+      )
+    );
+    const imgBytes = new Uint8Array(await blob.arrayBuffer());
+    const embedded = await outPdf.embedJpg(imgBytes);
+
+    const baseViewport = page.getViewport({ scale: 1 });
+    const outPage = outPdf.addPage([baseViewport.width, baseViewport.height]);
+    outPage.drawImage(embedded, {
+      x: 0,
+      y: 0,
+      width: baseViewport.width,
+      height: baseViewport.height,
+    });
+
+    canvas.width = 0;
+    canvas.height = 0;
+    page.cleanup();
+  }
+
+  return { bytes: await outPdf.save(), redactedPages };
+}
+
 function renderFormattedText(text) {
   if (!text) return null;
   const lines = text.split("\n");
@@ -179,6 +310,7 @@ export default function PdfViewer({
   initialFile = null,
   ocrPages = [],
   ocrFullText = "",
+  redactedTerms = [],
   onFileSelect,
   isPro = false,
   requireProForRedaction = true,
@@ -198,6 +330,7 @@ export default function PdfViewer({
   const renderTaskRef = useRef(null);
   const renderSeqRef = useRef(0);
   const lastInitialFileRef = useRef(null);
+  const pdfDocRef = useRef(null);
 
   const [pdfDoc, setPdfDoc] = useState(null);
   const [sourceBytes, setSourceBytes] = useState(null);
@@ -358,8 +491,9 @@ export default function PdfViewer({
         renderTaskRef.current = null;
       }
 
-      if (pdfDoc && typeof pdfDoc.destroy === "function") {
-        await pdfDoc.destroy().catch(() => {});
+      if (pdfDocRef.current && typeof pdfDocRef.current.destroy === "function") {
+        await pdfDocRef.current.destroy().catch(() => {});
+        pdfDocRef.current = null;
       }
 
       let bytesForPdfLib = null;
@@ -387,6 +521,7 @@ export default function PdfViewer({
 
       const imported = await importAnnotationsFromPdfJs(doc);
 
+      pdfDocRef.current = doc;
       setSourceBytes(bytesForPdfLib);
       setPdfDoc(doc);
       setNumPages(doc.numPages);
@@ -410,7 +545,7 @@ export default function PdfViewer({
     } finally {
       setIsLoading(false);
     }
-  }, [pdfDoc]);
+  }, []);
 
   useEffect(() => {
     if (!fileUrl) return;
@@ -885,14 +1020,43 @@ export default function PdfViewer({
 
     setIsExporting(true);
     try {
-      const { bytes, redactedPages } = await applyRedactionsAndWatermark(
-        new Uint8Array(sourceBytes.slice()),
-        {
+      let bytes;
+      let redactedPages = [];
+      let flattenedPermanent = false;
+      let auditPassed = true;
+
+      if (totalRedactionsCount > 0 && pdfDocRef.current) {
+        const result = await flattenRedactedDocToPdf({
+          pdfDoc: pdfDocRef.current,
           redactionsByPage,
-          watermark: watermarkConfig,
+          watermarkConfig,
           stripMetadata: stripMetadataOnRedact,
+          dpi: 180,
+          jpegQuality: 0.88,
+        });
+        bytes = result.bytes;
+        redactedPages = result.redactedPages;
+        flattenedPermanent = true;
+
+        const audit = await verifyNoForbiddenTermsInBytes(bytes, redactedTerms);
+        auditPassed = audit.passed;
+        if (!audit.passed) {
+          throw new Error(
+            `Redaction audit failed; residual text found: ${audit.hits.join(", ")}`
+          );
         }
-      );
+      } else {
+        const result = await applyRedactionsAndWatermark(
+          new Uint8Array(sourceBytes.slice()),
+          {
+            redactionsByPage,
+            watermark: watermarkConfig,
+            stripMetadata: stripMetadataOnRedact,
+          }
+        );
+        bytes = result.bytes;
+        redactedPages = result.redactedPages;
+      }
 
       const blob = new Blob([bytes], { type: "application/pdf" });
       const blobUrl = URL.createObjectURL(blob);
@@ -910,6 +1074,8 @@ export default function PdfViewer({
       onPdfExported?.({
         fileName: outName,
         mode: "redact_watermark",
+        flattenedPermanent,
+        auditPassed,
         redactedPages,
         totalRedactionsCount,
         watermarkEnabled: Boolean(watermarkConfig.enabled),
@@ -1161,7 +1327,7 @@ export default function PdfViewer({
       className={`relative min-h-[420px] w-full rounded-xl border-2 border-dashed transition-colors ${
         isDragging
           ? "border-indigo-500 bg-indigo-50/70"
-          : "border-slate-300 bg-white"
+          : "border-slate-300 bg-[#fdfbf7]"
       }`}
     >
       <input
@@ -1188,7 +1354,7 @@ export default function PdfViewer({
       {pdfDoc ? (
         <div className="space-y-4 p-4">
           {/* Navigation, Zoom & Download Toolbar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
             <div className="flex items-center gap-2 truncate">
               <span className="font-semibold text-slate-800 truncate">
                 {fileName}
@@ -1354,68 +1520,50 @@ export default function PdfViewer({
           </div>
 
           {/* Burn-In Redaction, Presets & Watermark Controls */}
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white">
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                aria-pressed={redactMode}
-                onClick={handleToggleRedactMode}
-                className={`rounded px-2.5 py-1 font-semibold ${
-                  redactMode
-                    ? "bg-rose-600 text-white"
-                    : "bg-slate-800 text-slate-200 hover:bg-slate-700"
-                }`}
-              >
-                {!canUseRedactionPro
-                  ? "Pro: Burn-In Redact"
-                  : redactMode
-                  ? "Redacting (ON)"
-                  : "Burn-In Redact"}
-              </button>
-
-              {REDACTION_PRESETS.map((preset) => (
+          <div className="space-y-2 rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 text-xs text-white">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
-                  key={preset.id}
                   type="button"
-                  onClick={() => handleApplyRolePresetGated(preset.id)}
-                  className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 font-medium text-slate-200 hover:bg-slate-700"
+                  aria-pressed={redactMode}
+                  onClick={handleToggleRedactMode}
+                  className={`rounded px-2.5 py-1 font-semibold ${
+                    redactMode
+                      ? "bg-rose-600 text-white"
+                      : "bg-slate-800 text-slate-200 hover:bg-slate-700"
+                  }`}
                 >
-                  {preset.label}
+                  {!canUseRedactionPro
+                    ? "Pro: Burn-In Redact"
+                    : redactMode
+                    ? "Redacting (ON)"
+                    : "Burn-In Redact"}
                 </button>
-              ))}
 
-              <select
-                value={redactionFill}
-                onChange={(e) => setRedactionFill(e.target.value)}
-                aria-label="Redaction mask fill"
-                className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-100"
-              >
-                <option value="#000000">Black bar</option>
-                <option value="#ffffff">White mask (CV)</option>
-              </select>
+                {REDACTION_PRESETS.map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() => handleApplyRolePresetGated(preset.id)}
+                    className="rounded border border-slate-700 bg-slate-800 px-2.5 py-1 font-medium text-slate-200 hover:bg-slate-700"
+                  >
+                    {preset.label}
+                  </button>
+                ))}
 
-              <input
-                type="text"
-                value={watermarkConfig.text}
-                onChange={(e) => {
-                  if (!canUseRedactionPro) {
-                    triggerRedactionPaywall("watermark");
-                    return;
-                  }
-                  setWatermarkConfig((prev) => ({
-                    ...prev,
-                    enabled: true,
-                    text: e.target.value,
-                  }));
-                }}
-                placeholder="Watermark text"
-                className="w-36 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-100"
-              />
+                <select
+                  value={redactionFill}
+                  onChange={(e) => setRedactionFill(e.target.value)}
+                  aria-label="Redaction mask fill"
+                  className="rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-100"
+                >
+                  <option value="#000000">Black bar</option>
+                  <option value="#ffffff">White mask (CV)</option>
+                </select>
 
-              <label className="flex items-center gap-1 text-slate-300">
                 <input
-                  type="checkbox"
-                  checked={watermarkConfig.enabled}
+                  type="text"
+                  value={watermarkConfig.text}
                   onChange={(e) => {
                     if (!canUseRedactionPro) {
                       triggerRedactionPaywall("watermark");
@@ -1423,72 +1571,96 @@ export default function PdfViewer({
                     }
                     setWatermarkConfig((prev) => ({
                       ...prev,
-                      enabled: e.target.checked,
+                      enabled: true,
+                      text: e.target.value,
                     }));
                   }}
+                  placeholder="Watermark text"
+                  className="w-36 rounded border border-slate-700 bg-slate-800 px-2 py-1 text-slate-100"
                 />
-                <span>Watermark</span>
-              </label>
 
-              <label className="flex items-center gap-1 text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={stripMetadataOnRedact}
-                  onChange={(e) => {
-                    if (!canUseRedactionPro) {
-                      triggerRedactionPaywall("strip_metadata");
-                      return;
-                    }
-                    setStripMetadataOnRedact(e.target.checked);
-                  }}
-                />
-                <span>Strip meta</span>
-              </label>
-            </div>
+                <label className="flex items-center gap-1 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={watermarkConfig.enabled}
+                    onChange={(e) => {
+                      if (!canUseRedactionPro) {
+                        triggerRedactionPaywall("watermark");
+                        return;
+                      }
+                      setWatermarkConfig((prev) => ({
+                        ...prev,
+                        enabled: e.target.checked,
+                      }));
+                    }}
+                  />
+                  <span>Watermark</span>
+                </label>
 
-            <div className="flex items-center gap-2">
-              <span className="text-slate-300">
-                Boxes: {totalRedactionsCount}
-              </span>
-              <button
-                type="button"
-                disabled={currentPageRedactions.length === 0}
-                onClick={() =>
-                  setRedactionsByPage((prev) => {
-                    const list = prev[pageNum] || [];
-                    const next = { ...prev };
-                    if (list.length <= 1) delete next[pageNum];
-                    else next[pageNum] = list.slice(0, -1);
-                    return next;
-                  })
-                }
-                className="rounded border border-slate-700 bg-slate-800 px-2 py-1 disabled:opacity-40"
-              >
-                Undo Box
-              </button>
-              <button
-                type="button"
-                disabled={
-                  !sourceBytes ||
-                  isExporting ||
-                  (totalRedactionsCount === 0 &&
-                    !watermarkConfig.enabled &&
-                    !stripMetadataOnRedact)
-                }
-                onClick={handleExportRedactedPdf}
-                className={`rounded px-3 py-1 font-semibold text-white disabled:opacity-40 ${
-                  !canUseRedactionPro || exportQuotaExceeded
-                    ? "bg-amber-600 hover:bg-amber-500"
-                    : "bg-emerald-600 hover:bg-emerald-500"
-                }`}
-              >
-                {!canUseRedactionPro
-                  ? "Pro: Burn-In & Export"
-                  : exportQuotaExceeded
-                  ? "Upgrade to Export"
-                  : "Burn-In & Export"}
-              </button>
+                <label className="flex items-center gap-1 text-slate-300">
+                  <input
+                    type="checkbox"
+                    checked={stripMetadataOnRedact}
+                    onChange={(e) => {
+                      if (!canUseRedactionPro) {
+                        triggerRedactionPaywall("strip_metadata");
+                        return;
+                      }
+                      setStripMetadataOnRedact(e.target.checked);
+                    }}
+                  />
+                  <span>Strip meta</span>
+                </label>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <span className="text-slate-300">
+                  Boxes: {totalRedactionsCount}
+                </span>
+                <button
+                  type="button"
+                  disabled={currentPageRedactions.length === 0}
+                  onClick={() =>
+                    setRedactionsByPage((prev) => {
+                      const list = prev[pageNum] || [];
+                      const next = { ...prev };
+                      if (list.length <= 1) delete next[pageNum];
+                      else next[pageNum] = list.slice(0, -1);
+                      return next;
+                    })
+                  }
+                  className="rounded border border-slate-700 bg-slate-800 px-2 py-1 disabled:opacity-40"
+                >
+                  Undo Box
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    !sourceBytes ||
+                    isExporting ||
+                    (totalRedactionsCount === 0 &&
+                      !watermarkConfig.enabled &&
+                      !stripMetadataOnRedact)
+                  }
+                  onClick={handleExportRedactedPdf}
+                  className={`rounded px-3 py-1 font-semibold text-white disabled:opacity-40 ${
+                    !canUseRedactionPro || exportQuotaExceeded
+                      ? "bg-amber-600 hover:bg-amber-500"
+                      : "bg-emerald-600 hover:bg-emerald-500"
+                  }`}
+                >
+                  {!canUseRedactionPro
+                    ? "Pro: Burn-In & Export"
+                    : exportQuotaExceeded
+                    ? "Upgrade to Export"
+                    : "Burn-In & Export"}
+                </button>
+              </div>
             </div>
+            <p className="text-[11px] text-slate-400">
+              Redacted exports flatten pages into non-selectable 180 DPI images with
+              metadata stripped to prevent text-layer leaks.
+            </p>
           </div>
 
           {/* Canvas + Overlays */}
@@ -1589,7 +1761,7 @@ export default function PdfViewer({
             </div>
 
             {notesPanelOpen && (
-              <aside className="w-full space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs lg:w-72">
+              <aside className="w-full space-y-3 rounded-lg border border-slate-200 bg-white p-3 text-xs lg:w-72">
                 <div className="flex items-center justify-between">
                   <h3 className="font-bold text-slate-800">
                     Page {pageNum} Notes
