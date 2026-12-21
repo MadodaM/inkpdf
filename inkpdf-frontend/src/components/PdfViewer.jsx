@@ -179,6 +179,14 @@ function buildEditApplyFormData({
   return formData;
 }
 
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw signal.reason instanceof Error
+      ? signal.reason
+      : new DOMException("Export cancelled.", "AbortError");
+  }
+}
+
 function postEditApplyWithProgress({
   endpoint,
   headers = {},
@@ -208,7 +216,11 @@ function postEditApplyWithProgress({
       } catch {
         // ignore abort errors
       }
-      fail(new DOMException("Export cancelled.", "AbortError"));
+      fail(
+        signal?.reason instanceof Error
+          ? signal.reason
+          : new DOMException("Export cancelled.", "AbortError")
+      );
     };
 
     if (signal?.aborted) {
@@ -243,7 +255,7 @@ function postEditApplyWithProgress({
 
     xhr.onerror = () => fail(new Error("Network error while uploading edited PDF."));
     xhr.ontimeout = () =>
-      fail(new Error(`Server edit timed out after ${Math.round(timeoutMs / 1000)}s.`));
+      fail(new DOMException(`Server edit timed out after ${Math.round(timeoutMs / 1000)}s.`, "TimeoutError"));
 
     xhr.onload = () => {
       if (settled) return;
@@ -284,7 +296,8 @@ function postEditApplyWithProgress({
   });
 }
 
-async function verifyNoForbiddenTermsInBytes(pdfBytes, forbiddenTerms = []) {
+async function verifyNoForbiddenTermsInBytes(pdfBytes, forbiddenTerms = [], signal) {
+  throwIfAborted(signal);
   const terms = (forbiddenTerms || [])
     .map((t) => String(t || "").trim().toLowerCase())
     .filter(Boolean);
@@ -295,6 +308,7 @@ async function verifyNoForbiddenTermsInBytes(pdfBytes, forbiddenTerms = []) {
   try {
     const pageTexts = [];
     for (let i = 1; i <= doc.numPages; i++) {
+      throwIfAborted(signal);
       const page = await doc.getPage(i);
       const content = await page.getTextContent();
       pageTexts.push(
@@ -304,6 +318,7 @@ async function verifyNoForbiddenTermsInBytes(pdfBytes, forbiddenTerms = []) {
       );
       page.cleanup();
     }
+    throwIfAborted(signal);
     const hay = pageTexts.join("\n").toLowerCase();
     const hits = terms.filter((term) => hay.includes(term));
     return { passed: hits.length === 0, hits };
@@ -319,7 +334,10 @@ async function flattenRedactedDocToPdf({
   stripMetadata,
   dpi = 180,
   jpegQuality = 0.88,
+  signal,
+  onProgress,
 }) {
+  throwIfAborted(signal);
   const outPdf = await PDFDocument.create();
   if (stripMetadata) {
     outPdf.setTitle("");
@@ -334,6 +352,7 @@ async function flattenRedactedDocToPdf({
   const redactedPages = [];
 
   for (let p = 1; p <= pdfDoc.numPages; p++) {
+    throwIfAborted(signal);
     const page = await pdfDoc.getPage(p);
     const viewport = page.getViewport({ scale });
     const canvas = document.createElement("canvas");
@@ -342,6 +361,7 @@ async function flattenRedactedDocToPdf({
 
     const ctx = canvas.getContext("2d", { alpha: false });
     if (!ctx) {
+      page.cleanup();
       throw new Error("Could not initialize 2D canvas context for flattening.");
     }
 
@@ -349,6 +369,7 @@ async function flattenRedactedDocToPdf({
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
     await page.render({ canvasContext: ctx, viewport }).promise;
+    throwIfAborted(signal);
 
     const boxes = redactionsByPage[p] || [];
     if (boxes.length > 0) redactedPages.push(p);
@@ -395,6 +416,7 @@ async function flattenRedactedDocToPdf({
         jpegQuality
       )
     );
+    throwIfAborted(signal);
     const imgBytes = new Uint8Array(await blob.arrayBuffer());
     const embedded = await outPdf.embedJpg(imgBytes);
 
@@ -410,8 +432,11 @@ async function flattenRedactedDocToPdf({
     canvas.width = 0;
     canvas.height = 0;
     page.cleanup();
+
+    onProgress?.(p, pdfDoc.numPages);
   }
 
+  throwIfAborted(signal);
   return { bytes: await outPdf.save(), redactedPages };
 }
 
@@ -492,7 +517,7 @@ export default function PdfViewer({
   const renderSeqRef = useRef(0);
   const lastInitialFileRef = useRef(null);
   const pdfDocRef = useRef(null);
-  const exportAbortRef = useRef(null);
+  const exportJobRef = useRef({ id: 0, kind: null, controller: null });
   const progressClearTimeoutRef = useRef(null);
 
   const [pdfDoc, setPdfDoc] = useState(null);
@@ -559,10 +584,44 @@ export default function PdfViewer({
 
   useEffect(() => {
     return () => {
-      exportAbortRef.current?.abort();
+      exportJobRef.current.controller?.abort(
+        new DOMException("Component unmounted.", "AbortError")
+      );
       if (progressClearTimeoutRef.current) {
         clearTimeout(progressClearTimeoutRef.current);
       }
+    };
+  }, []);
+
+  const beginExportJob = useCallback((kind, timeoutMs = 45000) => {
+    if (exportJobRef.current.controller) {
+      exportJobRef.current.controller.abort(
+        new DOMException("Superseded by a newer export.", "AbortError")
+      );
+    }
+    if (progressClearTimeoutRef.current) {
+      clearTimeout(progressClearTimeoutRef.current);
+      progressClearTimeoutRef.current = null;
+    }
+
+    const id = exportJobRef.current.id + 1;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => {
+      controller.abort(new DOMException("Export timed out.", "TimeoutError"));
+    }, timeoutMs);
+
+    exportJobRef.current = { id, kind, controller };
+
+    return {
+      jobId: id,
+      signal: controller.signal,
+      isCurrent: () => exportJobRef.current.id === id,
+      release: () => {
+        clearTimeout(timeoutId);
+        if (exportJobRef.current.id === id) {
+          exportJobRef.current = { id, kind: null, controller: null };
+        }
+      },
     };
   }, []);
 
@@ -1363,7 +1422,11 @@ export default function PdfViewer({
   };
 
   const handleCancelExport = useCallback(() => {
-    exportAbortRef.current?.abort();
+    const active = exportJobRef.current;
+    if (!active.controller) return;
+    active.controller.abort(
+      new DOMException("Export cancelled by user.", "AbortError")
+    );
   }, []);
 
   const handleDownloadHighlightedPdf = async () => {
@@ -1379,16 +1442,24 @@ export default function PdfViewer({
       return;
     }
 
+    const job = beginExportJob("annotated", 30000);
     setIsExporting(true);
+    setExportProgress({ phase: "processing", pct: 25 });
+
     try {
+      throwIfAborted(job.signal);
       const pdfLibDoc = await PDFDocument.load(new Uint8Array(sourceBytes.slice()));
+      throwIfAborted(job.signal);
       embedStandardsAnnotations(pdfLibDoc, {
         highlightsByPage,
         notesByPage,
         author: "InkPDF",
       });
 
+      setExportProgress({ phase: "downloading", pct: 80 });
       const exportedBytes = await pdfLibDoc.save();
+      throwIfAborted(job.signal);
+
       const blob = new Blob([exportedBytes], { type: "application/pdf" });
       const blobUrl = URL.createObjectURL(blob);
 
@@ -1403,6 +1474,9 @@ export default function PdfViewer({
 
       setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
 
+      if (!job.isCurrent()) return;
+      setExportProgress({ phase: "done", pct: 100 });
+
       onPdfExported?.({
         fileName: outName,
         mode: "annotated_pdf",
@@ -1411,12 +1485,26 @@ export default function PdfViewer({
       });
       onOperationComplete?.();
     } catch (err) {
-      setError(
-        err?.message ||
-          "Failed to export PDF with annotations. Encrypted files may not be editable."
-      );
+      if (!job.isCurrent()) return;
+      if (err?.name === "TimeoutError") {
+        setError("Annotated PDF export timed out.");
+      } else if (err?.name === "AbortError") {
+        setError("Annotated PDF export was cancelled.");
+      } else {
+        setError(
+          err?.message ||
+            "Failed to export PDF with annotations. Encrypted files may not be editable."
+        );
+      }
     } finally {
-      setIsExporting(false);
+      const wasCurrent = job.isCurrent();
+      job.release();
+      if (wasCurrent) {
+        setIsExporting(false);
+        progressClearTimeoutRef.current = setTimeout(() => {
+          setExportProgress(null);
+        }, 900);
+      }
     }
   };
 
@@ -1433,16 +1521,7 @@ export default function PdfViewer({
       return;
     }
 
-    if (progressClearTimeoutRef.current) {
-      clearTimeout(progressClearTimeoutRef.current);
-      progressClearTimeoutRef.current = null;
-    }
-
-    exportAbortRef.current?.abort();
-    const controller = new AbortController();
-    exportAbortRef.current = controller;
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
+    const job = beginExportJob("edited", timeoutMs);
     setIsExporting(true);
     setExportProgress({ phase: "uploading", pct: 5 });
 
@@ -1471,10 +1550,14 @@ export default function PdfViewer({
           endpoint,
           headers: token ? { Authorization: `Bearer ${token}` } : {},
           formData,
-          signal: controller.signal,
+          signal: job.signal,
           timeoutMs,
-          onProgress: (p) => setExportProgress(p),
+          onProgress: (p) => {
+            if (job.isCurrent()) setExportProgress(p);
+          },
         });
+
+        if (!job.isCurrent()) return;
 
         if (result.status === 403 && result.data?.code === "PRO_REQUIRED") {
           triggerInDocEditPaywall("export_edited_pdf");
@@ -1489,6 +1572,7 @@ export default function PdfViewer({
           new Uint8Array(sourceBytes.slice()),
           { textEditsByPage, imageReplacementsByPage }
         );
+        throwIfAborted(job.signal);
         bytes = result.bytes;
         setExportProgress({ phase: "done", pct: 100 });
         exportMeta = {
@@ -1511,27 +1595,31 @@ export default function PdfViewer({
       link.remove();
       setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
 
+      if (!job.isCurrent()) return;
       onPdfExported?.(exportMeta);
       onOperationComplete?.();
     } catch (err) {
-      if (err?.name === "AbortError") {
-        setError("Export timed out or was cancelled.");
+      if (!job.isCurrent()) return;
+      if (err?.name === "TimeoutError") {
+        setError(`Export timed out after ${Math.round(timeoutMs / 1000)}s.`);
+      } else if (err?.name === "AbortError") {
+        setError("Export was cancelled.");
       } else {
         setError(err?.message || "Failed to export edited PDF.");
       }
     } finally {
-      clearTimeout(timeoutId);
-      if (exportAbortRef.current === controller) {
-        exportAbortRef.current = null;
+      const wasCurrent = job.isCurrent();
+      job.release();
+      if (wasCurrent) {
+        setIsExporting(false);
+        progressClearTimeoutRef.current = setTimeout(() => {
+          setExportProgress(null);
+        }, 900);
       }
-      setIsExporting(false);
-      progressClearTimeoutRef.current = setTimeout(() => {
-        setExportProgress(null);
-      }, 900);
     }
   };
 
-  const handleExportRedactedPdf = async () => {
+  const handleExportRedactedPdf = async (timeoutMs = 45000) => {
     setError("");
 
     const hasRedactionOrWatermark =
@@ -1554,7 +1642,10 @@ export default function PdfViewer({
       return;
     }
 
+    const job = beginExportJob("redacted", timeoutMs);
     setIsExporting(true);
+    setExportProgress({ phase: "flattening", pct: 5 });
+
     try {
       let bytes;
       let redactedPages = [];
@@ -1569,12 +1660,28 @@ export default function PdfViewer({
           stripMetadata: stripMetadataOnRedact,
           dpi: 180,
           jpegQuality: 0.88,
+          signal: job.signal,
+          onProgress: (donePages, total) => {
+            if (!job.isCurrent()) return;
+            const pct = Math.min(
+              75,
+              5 + Math.round((donePages / Math.max(1, total)) * 70)
+            );
+            setExportProgress({ phase: "flattening", pct });
+          },
         });
+        throwIfAborted(job.signal);
+
         bytes = result.bytes;
         redactedPages = result.redactedPages;
         flattenedPermanent = true;
 
-        const audit = await verifyNoForbiddenTermsInBytes(bytes, redactedTerms);
+        setExportProgress({ phase: "verifying", pct: 85 });
+        const audit = await verifyNoForbiddenTermsInBytes(
+          bytes,
+          redactedTerms,
+          job.signal
+        );
         auditPassed = audit.passed;
         if (!audit.passed) {
           throw new Error(
@@ -1582,6 +1689,7 @@ export default function PdfViewer({
           );
         }
       } else {
+        setExportProgress({ phase: "processing", pct: 50 });
         const result = await applyRedactionsAndWatermark(
           new Uint8Array(sourceBytes.slice()),
           {
@@ -1590,10 +1698,12 @@ export default function PdfViewer({
             stripMetadata: stripMetadataOnRedact,
           }
         );
+        throwIfAborted(job.signal);
         bytes = result.bytes;
         redactedPages = result.redactedPages;
       }
 
+      setExportProgress({ phase: "downloading", pct: 96 });
       const blob = new Blob([bytes], { type: "application/pdf" });
       const blobUrl = URL.createObjectURL(blob);
       const baseName = (fileName || "document.pdf").replace(/\.pdf$/i, "");
@@ -1607,6 +1717,9 @@ export default function PdfViewer({
       link.remove();
       setTimeout(() => URL.revokeObjectURL(blobUrl), 1500);
 
+      if (!job.isCurrent()) return;
+      setExportProgress({ phase: "done", pct: 100 });
+
       onPdfExported?.({
         fileName: outName,
         mode: "redact_watermark",
@@ -1619,12 +1732,28 @@ export default function PdfViewer({
       });
       onOperationComplete?.();
     } catch (err) {
-      setError(
-        err?.message ||
-          "Failed to export redacted PDF. Encrypted files may not be editable."
-      );
+      if (!job.isCurrent()) return;
+      if (err?.name === "TimeoutError") {
+        setError(
+          `Redaction export timed out after ${Math.round(timeoutMs / 1000)}s.`
+        );
+      } else if (err?.name === "AbortError") {
+        setError("Redaction export was cancelled.");
+      } else {
+        setError(
+          err?.message ||
+            "Failed to export redacted PDF. Encrypted files may not be editable."
+        );
+      }
     } finally {
-      setIsExporting(false);
+      const wasCurrent = job.isCurrent();
+      job.release();
+      if (wasCurrent) {
+        setIsExporting(false);
+        progressClearTimeoutRef.current = setTimeout(() => {
+          setExportProgress(null);
+        }, 900);
+      }
     }
   };
 
@@ -1844,7 +1973,7 @@ export default function PdfViewer({
           <button
             type="button"
             disabled={!sourceBytes || isExporting}
-            onClick={handleExportRedactedPdf}
+            onClick={() => handleExportRedactedPdf()}
             className="rounded border border-slate-900 bg-slate-900 px-2.5 py-1 font-medium text-white disabled:opacity-40"
           >
             Export Redacted
@@ -1855,6 +1984,12 @@ export default function PdfViewer({
               <span className="whitespace-nowrap font-medium">
                 {exportProgress.phase === "uploading"
                   ? `Uploading ${exportProgress.pct}%`
+                  : exportProgress.phase === "flattening"
+                  ? `Flattening ${exportProgress.pct}%`
+                  : exportProgress.phase === "verifying"
+                  ? "Verifying redactions…"
+                  : exportProgress.phase === "downloading"
+                  ? "Preparing download…"
                   : exportProgress.phase === "processing"
                   ? "Applying edits…"
                   : "Done"}
@@ -1865,15 +2000,13 @@ export default function PdfViewer({
                   style={{ width: `${exportProgress.pct}%` }}
                 />
               </div>
-              {useServerEditExport && (
-                <button
-                  type="button"
-                  onClick={handleCancelExport}
-                  className="rounded border border-blue-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-900 hover:bg-blue-100"
-                >
-                  Cancel
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={handleCancelExport}
+                className="rounded border border-blue-300 bg-white px-1.5 py-0.5 text-[10px] font-medium text-blue-900 hover:bg-blue-100"
+              >
+                Cancel
+              </button>
             </div>
           )}
         </div>
@@ -2097,143 +2230,145 @@ export default function PdfViewer({
         </div>
 
         {/* Right Side Panel: OCR Search & Notes */}
-        <aside className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white text-xs">
-          <div className="border-b border-slate-200 p-3">
-            <div className="mb-1.5 flex items-center justify-between">
-              <span className="font-semibold text-slate-800">OCR Search</span>
-              {ocrFullText && (
-                <button
-                  type="button"
-                  onClick={() => setShowFullOcrText((v) => !v)}
-                  className="text-blue-600 hover:underline"
-                >
-                  {showFullOcrText ? "Hide Full" : "Full Text"}
-                </button>
+        {notesPanelOpen && (
+          <aside className="flex w-80 shrink-0 flex-col border-l border-slate-200 bg-white text-xs">
+            <div className="border-b border-slate-200 p-3">
+              <div className="mb-1.5 flex items-center justify-between">
+                <span className="font-semibold text-slate-800">OCR Search</span>
+                {ocrFullText && (
+                  <button
+                    type="button"
+                    onClick={() => setShowFullOcrText((v) => !v)}
+                    className="text-blue-600 hover:underline"
+                  >
+                    {showFullOcrText ? "Hide Full" : "Full Text"}
+                  </button>
+                )}
+              </div>
+              <input
+                type="text"
+                value={ocrSearchQuery}
+                onChange={(e) => setOcrSearchQuery(e.target.value)}
+                placeholder="Search OCR text..."
+                className="w-full rounded border border-slate-300 px-2 py-1"
+              />
+              {ocrMatches.length > 0 && (
+                <div className="mt-2 max-h-32 space-y-1 overflow-auto">
+                  {ocrMatches.map((m, idx) => (
+                    <button
+                      key={`${m.pageNumber}-${idx}`}
+                      type="button"
+                      onClick={() => setPageNum(m.pageNumber)}
+                      className="block w-full rounded border border-slate-200 p-1.5 text-left hover:bg-slate-50"
+                    >
+                      <div className="font-semibold">Page {m.pageNumber}</div>
+                      <div className="text-slate-600">{m.snippet}</div>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {showFullOcrText && ocrFullText && (
+                <pre className="mt-2 max-h-40 overflow-auto rounded bg-slate-50 p-2 text-[11px] whitespace-pre-wrap">
+                  {ocrFullText}
+                </pre>
               )}
             </div>
-            <input
-              type="text"
-              value={ocrSearchQuery}
-              onChange={(e) => setOcrSearchQuery(e.target.value)}
-              placeholder="Search OCR text..."
-              className="w-full rounded border border-slate-300 px-2 py-1"
-            />
-            {ocrMatches.length > 0 && (
-              <div className="mt-2 max-h-32 space-y-1 overflow-auto">
-                {ocrMatches.map((m, idx) => (
-                  <button
-                    key={`${m.pageNumber}-${idx}`}
-                    type="button"
-                    onClick={() => setPageNum(m.pageNumber)}
-                    className="block w-full rounded border border-slate-200 p-1.5 text-left hover:bg-slate-50"
+
+            <div className="flex min-h-0 flex-1 flex-col p-3">
+              <div className="mb-2 flex items-center justify-between">
+                <span className="font-semibold text-slate-800">
+                  Notes ({totalNotesCount}
+                  {!isPro ? `/${maxNotes}` : ""})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleStartNewPageNote()}
+                  className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-50"
+                >
+                  + Page Note
+                </button>
+              </div>
+
+              <div className="mb-2 flex gap-1">
+                <button
+                  type="button"
+                  onClick={() => applyFormatSnippet("**", "**")}
+                  className="rounded border border-slate-200 px-1.5 py-0.5 font-bold"
+                >
+                  B
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyFormatSnippet("*", "*")}
+                  className="rounded border border-slate-200 px-1.5 py-0.5 italic"
+                >
+                  I
+                </button>
+                <button
+                  type="button"
+                  onClick={() => applyFormatSnippet("- ")}
+                  className="rounded border border-slate-200 px-1.5 py-0.5"
+                >
+                  List
+                </button>
+              </div>
+
+              <form onSubmit={handleSaveNote} className="mb-3 space-y-1.5">
+                <textarea
+                  rows={3}
+                  value={noteDraftText}
+                  onChange={(e) => setNoteDraftText(e.target.value)}
+                  placeholder={
+                    activeNoteTarget.type === "highlight"
+                      ? "Note for selected highlight..."
+                      : `Add note for page ${pageNum}...`
+                  }
+                  className="w-full rounded border border-slate-300 p-2"
+                />
+                <button
+                  type="submit"
+                  disabled={!noteDraftText.trim()}
+                  className="w-full rounded bg-slate-900 py-1.5 font-medium text-white disabled:opacity-40"
+                >
+                  {isEditingExistingNote ? "Update Note" : "Save Note"}
+                </button>
+              </form>
+
+              <div className="flex-1 space-y-2 overflow-auto">
+                {currentPageNotes.map((note) => (
+                  <div
+                    key={note.id}
+                    className="rounded border border-slate-200 bg-slate-50 p-2"
                   >
-                    <div className="font-semibold">Page {m.pageNumber}</div>
-                    <div className="text-slate-600">{m.snippet}</div>
-                  </button>
+                    <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
+                      <span>
+                        {note.targetType === "highlight" ? "Highlight Note" : "Page Note"} •{" "}
+                        {note.updatedAt}
+                      </span>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => handleEditNote(note)}
+                          className="text-blue-600 hover:underline"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteNote(note.id)}
+                          className="text-red-600 hover:underline"
+                        >
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                    {renderFormattedText(note.text)}
+                  </div>
                 ))}
               </div>
-            )}
-            {showFullOcrText && ocrFullText && (
-              <pre className="mt-2 max-h-40 overflow-auto rounded bg-slate-50 p-2 text-[11px] whitespace-pre-wrap">
-                {ocrFullText}
-              </pre>
-            )}
-          </div>
-
-          <div className="flex min-h-0 flex-1 flex-col p-3">
-            <div className="mb-2 flex items-center justify-between">
-              <span className="font-semibold text-slate-800">
-                Notes ({totalNotesCount}
-                {!isPro ? `/${maxNotes}` : ""})
-              </span>
-              <button
-                type="button"
-                onClick={() => handleStartNewPageNote()}
-                className="rounded border border-slate-300 px-2 py-0.5 font-medium hover:bg-slate-50"
-              >
-                + Page Note
-              </button>
             </div>
-
-            <div className="mb-2 flex gap-1">
-              <button
-                type="button"
-                onClick={() => applyFormatSnippet("**", "**")}
-                className="rounded border border-slate-200 px-1.5 py-0.5 font-bold"
-              >
-                B
-              </button>
-              <button
-                type="button"
-                onClick={() => applyFormatSnippet("*", "*")}
-                className="rounded border border-slate-200 px-1.5 py-0.5 italic"
-              >
-                I
-              </button>
-              <button
-                type="button"
-                onClick={() => applyFormatSnippet("- ")}
-                className="rounded border border-slate-200 px-1.5 py-0.5"
-              >
-                List
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveNote} className="mb-3 space-y-1.5">
-              <textarea
-                rows={3}
-                value={noteDraftText}
-                onChange={(e) => setNoteDraftText(e.target.value)}
-                placeholder={
-                  activeNoteTarget.type === "highlight"
-                    ? "Note for selected highlight..."
-                    : `Add note for page ${pageNum}...`
-                }
-                className="w-full rounded border border-slate-300 p-2"
-              />
-              <button
-                type="submit"
-                disabled={!noteDraftText.trim()}
-                className="w-full rounded bg-slate-900 py-1.5 font-medium text-white disabled:opacity-40"
-              >
-                {isEditingExistingNote ? "Update Note" : "Save Note"}
-              </button>
-            </form>
-
-            <div className="flex-1 space-y-2 overflow-auto">
-              {currentPageNotes.map((note) => (
-                <div
-                  key={note.id}
-                  className="rounded border border-slate-200 bg-slate-50 p-2"
-                >
-                  <div className="mb-1 flex items-center justify-between text-[10px] text-slate-500">
-                    <span>
-                      {note.targetType === "highlight" ? "Highlight Note" : "Page Note"} •{" "}
-                      {note.updatedAt}
-                    </span>
-                    <div className="flex gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => handleEditNote(note)}
-                        className="text-blue-600 hover:underline"
-                      >
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDeleteNote(note.id)}
-                        className="text-red-600 hover:underline"
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  </div>
-                  {renderFormattedText(note.text)}
-                </div>
-              ))}
-            </div>
-          </div>
-        </aside>
+          </aside>
+        )}
       </div>
     </div>
   );
