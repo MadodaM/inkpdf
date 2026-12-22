@@ -1,5 +1,6 @@
 import express from 'express';
 import crypto from 'node:crypto';
+import { appendAuditCertificatePdf } from '../utils/envelopePdfCert.js';
 
 function hashToken(raw) {
   return crypto.createHash('sha256').update(String(raw)).digest('hex');
@@ -20,7 +21,14 @@ function resolveAppOrigin(req) {
   return reqOrigin ? String(reqOrigin).replace(/\/+$/, '') : 'http://localhost:5173';
 }
 
-export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigningInviteEmail }) {
+export function createEnvelopesRouter({
+  pool,
+  requireAuth,
+  requirePro,
+  sendSigningInviteEmail,
+  loadSourcePdf = null,
+  saveCertifiedPdf = null,
+}) {
   const router = express.Router();
 
   // --- TEMPLATES (Auth + Pro) ---
@@ -168,10 +176,13 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
       );
       const targetOrder = minOrderRes.rows[0]?.min_order;
 
-      const recRes = await client.query(
-        `SELECT * FROM envelope_recipients WHERE envelope_id = $1 AND routing_order = $2 AND status = 'pending'`,
-        [envelopeId, targetOrder]
-      );
+      const recRes =
+        targetOrder === null || targetOrder === undefined
+          ? { rows: [] }
+          : await client.query(
+              `SELECT * FROM envelope_recipients WHERE envelope_id = $1 AND routing_order = $2 AND status = 'pending'`,
+              [envelopeId, targetOrder]
+            );
 
       for (const r of recRes.rows) {
         const rawToken = generateRawToken();
@@ -318,18 +329,20 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
 
       for (const r of recRes.rows) {
         const rawToken = generateRawToken();
-        await client.query(
+        const updatedRes = await client.query(
           `UPDATE envelope_recipients
               SET access_token_hash = $2,
                   reminder_count = reminder_count + 1,
                   last_reminded_at = NOW()
-            WHERE id = $1`,
+            WHERE id = $1
+            RETURNING reminder_count`,
           [r.id, hashToken(rawToken)]
         );
+        const reminderNumber = updatedRes.rows[0]?.reminder_count ?? r.reminder_count + 1;
         await client.query(
           `INSERT INTO envelope_audit_events (envelope_id, recipient_id, event_type, ip_address, user_agent, meta)
            VALUES ($1, $2, 'reminded', $3, $4, $5::jsonb)`,
-          [envelopeId, r.id, req.ip || null, req.headers['user-agent'] || null, JSON.stringify({ reminderNumber: r.reminder_count + 1 })]
+          [envelopeId, r.id, req.ip || null, req.headers['user-agent'] || null, JSON.stringify({ reminderNumber })]
         );
         reminderEmails.push({
           toEmail: r.email,
@@ -405,12 +418,14 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
     const client = await pool.connect();
     const nextEmails = [];
     let envelopeCompleted = false;
+    let completedEnvelope = null;
 
     try {
       await client.query('BEGIN');
 
       const { rows } = await client.query(
-        `SELECT r.*, e.title, e.doc_hash, e.signed_values, e.status AS envelope_status, e.expires_at
+        `SELECT r.*, e.title, e.doc_hash, e.storage_key, e.routing_mode, e.signed_values,
+                e.status AS envelope_status, e.expires_at
            FROM envelope_recipients r
            JOIN envelopes e ON e.id = r.envelope_id
           WHERE r.access_token_hash = $1
@@ -500,15 +515,24 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
           }
         } else {
           envelopeCompleted = true;
+          const completedAt = new Date().toISOString();
           await client.query(
-            `UPDATE envelopes SET status = 'completed', completed_at = NOW(), updated_at = NOW() WHERE id = $1`,
-            [rec.envelope_id]
+            `UPDATE envelopes SET status = 'completed', completed_at = $2, updated_at = NOW() WHERE id = $1`,
+            [rec.envelope_id, completedAt]
           );
           await client.query(
-            `INSERT INTO envelope_audit_events (envelope_id, event_type, meta)
-             VALUES ($1, 'completed', '{"allSigned": true}'::jsonb)`,
-            [rec.envelope_id]
+            `INSERT INTO envelope_audit_events (envelope_id, event_type, ip_address, user_agent, meta)
+             VALUES ($1, 'completed', $2, $3, '{"allSigned": true}'::jsonb)`,
+            [rec.envelope_id, req.ip || null, req.headers['user-agent'] || null]
           );
+          completedEnvelope = {
+            id: rec.envelope_id,
+            title: rec.title,
+            routing_mode: rec.routing_mode,
+            doc_hash: rec.doc_hash,
+            storage_key: rec.storage_key,
+            completed_at: completedAt,
+          };
         }
       }
 
@@ -521,13 +545,67 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
       client.release();
     }
 
+    let certificateDocSha256 = null;
+    if (envelopeCompleted && completedEnvelope && typeof loadSourcePdf === 'function') {
+      try {
+        const sourcePdfBytes = await loadSourcePdf(completedEnvelope);
+        if (sourcePdfBytes?.length) {
+          const [recRows, evRows] = await Promise.all([
+            pool.query(
+              `SELECT name, email, role_name, routing_order, status, signed_at
+                 FROM envelope_recipients WHERE envelope_id = $1 ORDER BY routing_order ASC, id ASC`,
+              [completedEnvelope.id]
+            ),
+            pool.query(
+              `SELECT event_type, ip_address, created_at
+                 FROM envelope_audit_events WHERE envelope_id = $1 ORDER BY created_at ASC`,
+              [completedEnvelope.id]
+            ),
+          ]);
+
+          const cert = await appendAuditCertificatePdf({
+            sourcePdfBytes,
+            envelope: completedEnvelope,
+            recipients: recRows.rows,
+            auditEvents: evRows.rows,
+          });
+          certificateDocSha256 = cert.certificateDocSha256;
+
+          if (typeof saveCertifiedPdf === 'function') {
+            await saveCertifiedPdf({
+              envelope: completedEnvelope,
+              pdfBytes: cert.pdfBytes,
+              certificateDocSha256,
+            });
+          }
+
+          await pool.query(
+            `INSERT INTO envelope_audit_events (envelope_id, event_type, doc_hash_after, meta)
+             VALUES ($1, 'certificate_appended', $2, $3::jsonb)`,
+            [
+              completedEnvelope.id,
+              certificateDocSha256,
+              JSON.stringify({ bytes: cert.pdfBytes.length }),
+            ]
+          );
+        }
+      } catch (certErr) {
+        console.error('Audit certificate append failed:', certErr);
+      }
+    }
+
     if (sendSigningInviteEmail) {
       for (const mail of nextEmails) {
         sendSigningInviteEmail(mail).catch((err) => console.error('Next-order invite email failed:', err));
       }
     }
 
-    res.json({ signed: true, envelopeCompleted, advancedCount: nextEmails.length });
+    res.json({
+      signed: true,
+      envelopeCompleted,
+      advancedCount: nextEmails.length,
+      certificateDocSha256,
+    });
   });
 
   return router;
