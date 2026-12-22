@@ -886,8 +886,8 @@ app.post('/api/envelopes', async (c) => {
 
     await client.query('BEGIN');
     const envRes = await client.query(
-	  `INSERT INTO envelopes (owner_id, title, doc_hash, routing_mode, status, expires_at, field_schema, sent_at)
-	   VALUES ($1, $2, $3, $4, 'sent', $5, $6::jsonb, NOW())
+	  `INSERT INTO envelopes (owner_id, title, doc_hash, routing_mode, status, expires_at, field_schema)
+	   VALUES ($1, $2, $3, $4, 'sent', $5, $6::jsonb)
 	   RETURNING id, title, status, routing_mode, expires_at, created_at`,
 	  [
 		payload.userId,
