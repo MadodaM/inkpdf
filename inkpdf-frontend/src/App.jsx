@@ -52,6 +52,11 @@ const TAB_TO_PATH = {
   ocr: '/ocr',
 };
 
+function extractSignToken(pathname = '') {
+  const match = String(pathname || '').match(/^\/sign\/([^/]+)$/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
 const QUERY_TOOL_TO_TAB = {
   viewer: 'viewer',
   reader: 'viewer',
@@ -190,7 +195,11 @@ function SideAdSlot({ position }) {
 
 export default function App() {
   const [user, setUser] = useState(null);
-  const [activeTab, setActiveTab] = useState(() => PATH_TO_TAB[window.location.pathname] || 'viewer');
+  const [signToken, setSignToken] = useState(() => extractSignToken(window.location.pathname));
+  const [activeTab, setActiveTab] = useState(() => {
+    if (extractSignToken(window.location.pathname)) return 'signer';
+    return PATH_TO_TAB[window.location.pathname] || 'viewer';
+  });
   const [converterMode, setConverterMode] = useState(() =>
     resolveConverterMode('', '', window.location.pathname)
   );
@@ -215,6 +224,7 @@ export default function App() {
   }, []);
 
   const navigateTab = useCallback((nextTab, nextMode = null) => {
+    setSignToken(null);
     setActiveTab(nextTab);
     if (nextMode && CONVERSION_MODES.has(nextMode)) {
       setConverterMode(nextMode);
@@ -253,7 +263,9 @@ export default function App() {
   useEffect(() => {
     const handlePopState = () => {
       const path = window.location.pathname;
-      setActiveTab(PATH_TO_TAB[path] || 'viewer');
+      const token = extractSignToken(path);
+      setSignToken(token);
+      setActiveTab(token ? 'signer' : PATH_TO_TAB[path] || 'viewer');
       setConverterMode(resolveConverterMode('', '', path));
     };
     window.addEventListener('popstate', handlePopState);
@@ -617,7 +629,7 @@ export default function App() {
             )}
 
             {/* Attractive Home Showcase on Primary View */}
-            {activeTab === 'viewer' && (
+            {activeTab === 'viewer' && !signToken && (
               <section className="space-y-6">
                 <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-sm">
                   <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-6">
@@ -742,6 +754,7 @@ export default function App() {
                 <PdfSigner
                   user={user}
                   isPro={isPro}
+                  signingToken={signToken}
                   initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('signer')}
                   onOperationComplete={refreshQuota}
@@ -807,14 +820,19 @@ export default function App() {
                 />
               )}
             </div>
+
+            <Footer
+              onNavigate={(docType) => {
+                navigateTab(docType);
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+              }}
+            />
           </div>
 
           {/* Right Side Ad Placeholder (Free Users Only) */}
           {!isPro && <SideAdSlot position="Right" />}
         </div>
       )}
-
-      <Footer onNavigateLegal={(docType) => navigateTab(docType)} />
     </div>
   );
 }

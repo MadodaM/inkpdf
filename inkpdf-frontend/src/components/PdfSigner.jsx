@@ -11,15 +11,26 @@ import {
   Plus,
   Trash2,
   Lock,
+  ShieldCheck,
+  AlertCircle,
 } from 'lucide-react';
 import { signPDF } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
+
+const API_BASE = (import.meta.env?.VITE_API_URL || '').replace(/\/+$/, '');
 
 const TYPED_FONTS = [
   { id: 'cursive-1', label: 'Classic Script', css: 'italic Georgia, "Times New Roman", serif' },
   { id: 'cursive-2', label: 'Modern Brush', css: 'italic "Trebuchet MS", cursive, sans-serif' },
   { id: 'clean-1', label: 'Formal Serif', css: '"Palatino Linotype", "Book Antiqua", serif' },
 ];
+
+function extractSigningToken(explicitToken) {
+  if (explicitToken) return String(explicitToken);
+  if (typeof window === 'undefined') return null;
+  const match = window.location.pathname.match(/^\/sign\/([^/]+)$/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
 
 function renderTypedSignatureToPng(text, fontCss, inkColor = '#1e1b4b') {
   const canvas = document.createElement('canvas');
@@ -75,15 +86,26 @@ async function dataUrlToUint8Array(dataUrl) {
 
 export default function PdfSigner({
   initialFile = null,
+  signingToken: propSigningToken = null,
   onOperationComplete,
   onQuotaExceeded,
   onRequireAuth,
   isPro = false,
   tier = isPro ? 'pro' : 'free',
 }) {
+  const signingToken = extractSigningToken(propSigningToken);
+  const isEnvelopeMode = Boolean(signingToken);
+
   const [pdfFile, setPdfFile] = useState(null);
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
+
+  // Tier 6 envelope magic-link state
+  const [envelopeSession, setEnvelopeSession] = useState(null);
+  const [envelopeLoading, setEnvelopeLoading] = useState(isEnvelopeMode);
+  const [envelopeError, setEnvelopeError] = useState('');
+  const [envelopeSubmitted, setEnvelopeSubmitted] = useState(false);
+  const [envelopeResult, setEnvelopeResult] = useState(null);
 
   // Signature creation mode: 'draw' | 'type' | 'upload'
   const [sigMode, setSigMode] = useState('draw');
@@ -127,6 +149,71 @@ export default function PdfSigner({
   useEffect(() => {
     setSuccess(false);
   }, [sigMode, typedName, selectedFontId, uploadedSigDataUrl, formFields, pageIndex, sigX, sigY]);
+
+  // Load Tier 6 envelope session when on /sign/:token
+  useEffect(() => {
+    if (!signingToken) {
+      setEnvelopeLoading(false);
+      return;
+    }
+
+    let cancelled = false;
+    async function loadSession() {
+      setEnvelopeLoading(true);
+      setEnvelopeError('');
+      try {
+        const res = await fetch(`${API_BASE}/api/envelopes/sign/${encodeURIComponent(signingToken)}`);
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || 'Unable to load signing link.');
+        }
+        if (cancelled) return;
+
+        const session = data.signingSession;
+        setEnvelopeSession(session);
+        setFileName(`${session.title || 'Envelope'}.pdf`);
+
+        const schema = Array.isArray(session.field_schema) ? session.field_schema : [];
+        const existingValues = session.signed_values || {};
+        const roleSchema = schema.filter((f) => !f.role || f.role === session.role_name);
+
+        if (roleSchema.length > 0) {
+          setFormFields(
+            roleSchema.map((f, idx) => ({
+              id: f.id || `env-field-${idx}`,
+              label: f.label || f.type || `Field ${idx + 1}`,
+              type: f.type || 'text',
+              required: Boolean(f.required),
+              value: existingValues[f.id] ?? (f.type === 'date' ? new Date().toISOString().slice(0, 10) : ''),
+              x: Number(f.x) || 100,
+              y: Number(f.y) || 185 + idx * 28,
+              page: Number(f.page) || 1,
+              fontSize: Number(f.fontSize) || 11,
+            }))
+          );
+          const firstSig = roleSchema.find((f) => f.type === 'signature');
+          if (firstSig) {
+            setPageIndex(Math.max(0, (Number(firstSig.page) || 1) - 1));
+            if (firstSig.x != null) setSigX(Number(firstSig.x));
+            if (firstSig.y != null) setSigY(Number(firstSig.y));
+            if (firstSig.w != null) setSigWidth(Math.max(40, Number(firstSig.w)));
+            if (firstSig.h != null) setSigHeight(Math.max(24, Number(firstSig.h)));
+          }
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setEnvelopeError(err.message || 'Failed to load signing session.');
+        }
+      } finally {
+        if (!cancelled) setEnvelopeLoading(false);
+      }
+    }
+
+    loadSession();
+    return () => {
+      cancelled = true;
+    };
+  }, [signingToken]);
 
   const loadPdfFile = useCallback(async (file) => {
     if (!file || file.type !== 'application/pdf') return;
@@ -270,7 +357,57 @@ export default function PdfSigner({
     return null;
   };
 
+  const handleSubmitEnvelope = async () => {
+    if (!signingToken || signing) return;
+
+    const sigDataUrl = await resolveSignaturePngDataUrl();
+    const fieldValues = {};
+    for (const f of formFields) {
+      if (f.type === 'signature') {
+        if (sigDataUrl) fieldValues[f.id] = sigDataUrl;
+      } else if (String(f.value || '').trim()) {
+        fieldValues[f.id] = String(f.value).trim();
+      }
+    }
+
+    const hasSigField = formFields.some((f) => f.type === 'signature');
+    if (hasSigField && !sigDataUrl) {
+      alert('Please draw, type, or upload your signature before submitting.');
+      return;
+    }
+    if (!hasSigField && sigDataUrl) {
+      fieldValues.signature = sigDataUrl;
+    }
+
+    setSigning(true);
+    setEnvelopeError('');
+    try {
+      const res = await fetch(`${API_BASE}/api/envelopes/sign/${encodeURIComponent(signingToken)}/submit`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fieldValues }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to submit envelope signature.');
+      }
+      setEnvelopeSubmitted(true);
+      setEnvelopeResult(data);
+      setSuccess(true);
+      onOperationComplete?.();
+    } catch (err) {
+      setEnvelopeError(err.message || 'Failed to submit signature.');
+    } finally {
+      setSigning(false);
+    }
+  };
+
   const handleApplySignature = async () => {
+    if (isEnvelopeMode) {
+      await handleSubmitEnvelope();
+      return;
+    }
+
     if (!pdfBytes || signing) return;
 
     const sigDataUrl = await resolveSignaturePngDataUrl();
@@ -333,6 +470,7 @@ export default function PdfSigner({
   };
 
   const activeTypedFont = TYPED_FONTS.find((f) => f.id === selectedFontId) || TYPED_FONTS[0];
+  const hasWorkspaceReady = isEnvelopeMode ? Boolean(envelopeSession) : Boolean(pdfFile);
 
   return (
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
@@ -340,24 +478,55 @@ export default function PdfSigner({
       <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200 gap-4 flex-wrap">
         <div>
           <div className="flex items-center gap-2">
-            <h2 className="text-xl font-bold text-indigo-600">Fill &amp; Sign Studio</h2>
+            <h2 className="text-xl font-bold text-indigo-600">
+              {isEnvelopeMode ? 'Multi-Signer Envelope' : 'Fill & Sign Studio'}
+            </h2>
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
-              Tier 2 E-Signature
+              {isEnvelopeMode ? 'Tier 6 ECT Act Signing' : 'Tier 2 E-Signature'}
             </span>
           </div>
           <p className="text-sm text-slate-600">
-            Draw, type, or upload a signature and fill form fields securely in the browser.
+            {isEnvelopeMode
+              ? 'Complete your assigned fields and submit your signature under ECT Act audit logging.'
+              : 'Draw, type, or upload a signature and fill form fields securely in the browser.'}
           </p>
         </div>
 
-        <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
-          <Upload className="w-4 h-4" />
-          <span>Upload PDF</span>
-          <input type="file" accept="application/pdf" onChange={handleFileUpload} className="hidden" />
-        </label>
+        {!isEnvelopeMode && (
+          <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
+            <Upload className="w-4 h-4" />
+            <span>Upload PDF</span>
+            <input type="file" accept="application/pdf" onChange={handleFileUpload} className="hidden" />
+          </label>
+        )}
       </div>
 
-      {!pdfFile ? (
+      {envelopeLoading ? (
+        <div className="w-full p-8 text-center text-sm text-slate-600 bg-white rounded-xl border border-slate-200">
+          Verifying signing link…
+        </div>
+      ) : isEnvelopeMode && envelopeError && !envelopeSession ? (
+        <div className="w-full p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 flex items-start gap-3">
+          <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+          <div>
+            <h3 className="font-semibold text-base">Signing Link Unavailable</h3>
+            <p className="text-sm mt-1">{envelopeError}</p>
+          </div>
+        </div>
+      ) : envelopeSubmitted ? (
+        <div className="w-full p-6 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-900 space-y-2">
+          <div className="flex items-center gap-2 font-semibold text-base">
+            <ShieldCheck className="w-5 h-5 text-emerald-700" />
+            <span>Signature Recorded</span>
+          </div>
+          <p className="text-sm">
+            Your signature for <strong>{envelopeSession?.title}</strong> has been logged under ECT Act audit rules.
+          </p>
+          {envelopeResult?.envelopeCompleted && (
+            <p className="text-sm font-medium">All parties have completed signing this envelope.</p>
+          )}
+        </div>
+      ) : !hasWorkspaceReady ? (
         <div className="flex flex-col items-center justify-center w-full h-48 border-2 border-dashed border-slate-300 rounded-xl bg-slate-50 text-slate-400 p-6 text-center">
           <FileText className="w-10 h-10 mb-2 text-indigo-400" />
           <p className="text-sm font-medium text-slate-700">No PDF document loaded</p>
@@ -367,28 +536,43 @@ export default function PdfSigner({
         </div>
       ) : (
         <div className="w-full space-y-6">
-          {/* File Status Bar */}
+          {/* File / Envelope Status Bar */}
           <div className="flex items-center justify-between p-3 bg-white border border-slate-200 rounded-xl shadow-sm gap-2 flex-wrap">
-            <div className="flex items-center gap-2 text-sm font-medium text-slate-700 truncate">
-              <FileText className="w-4 h-4 text-indigo-600 flex-shrink-0" />
-              <span className="truncate">{fileName}</span>
+            <div className="space-y-0.5 min-w-0">
+              <div className="flex items-center gap-2 text-sm font-medium text-slate-700 truncate">
+                <FileText className="w-4 h-4 text-indigo-600 flex-shrink-0" />
+                <span className="truncate">{isEnvelopeMode ? envelopeSession.title : fileName}</span>
+              </div>
+              {isEnvelopeMode && (
+                <p className="text-xs text-slate-500">
+                  Signing as <strong>{envelopeSession.name}</strong> ({envelopeSession.role_name} · {envelopeSession.email}) · SHA-256: <span className="font-mono">{String(envelopeSession.doc_hash || '').slice(0, 16)}…</span>
+                </p>
+              )}
             </div>
             <div className="flex items-center gap-2">
-              <label className="text-xs text-slate-600 flex items-center gap-1.5">
-                Page index:
-                <input
-                  type="number"
-                  min={0}
-                  value={pageIndex}
-                  onChange={(e) => setPageIndex(Math.max(0, Number(e.target.value) || 0))}
-                  className="w-16 px-2 py-1 border border-slate-300 rounded-md text-xs text-slate-800 bg-white"
-                />
-              </label>
+              {!isEnvelopeMode && (
+                <label className="text-xs text-slate-600 flex items-center gap-1.5">
+                  Page index:
+                  <input
+                    type="number"
+                    min={0}
+                    value={pageIndex}
+                    onChange={(e) => setPageIndex(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-16 px-2 py-1 border border-slate-300 rounded-md text-xs text-slate-800 bg-white"
+                  />
+                </label>
+              )}
               <span className="text-xs px-2.5 py-1 bg-emerald-50 text-emerald-600 border border-emerald-200 rounded-lg font-medium shrink-0">
-                Ready for Fill &amp; Sign
+                {isEnvelopeMode ? `Status: ${envelopeSession.recipient_status}` : 'Ready for Fill & Sign'}
               </span>
             </div>
           </div>
+
+          {envelopeError && (
+            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700">
+              {envelopeError}
+            </div>
+          )}
 
           {/* Signature Mode Selector (Draw / Type / Upload) */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-4">
@@ -521,56 +705,57 @@ export default function PdfSigner({
               </div>
             )}
 
-            {/* Placement Controls */}
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100 text-xs">
-              <label className="flex flex-col gap-1 text-slate-600 font-medium">
-                X Position
-                <input
-                  type="number"
-                  value={sigX}
-                  onChange={(e) => setSigX(Number(e.target.value) || 0)}
-                  className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-slate-600 font-medium">
-                Y Position
-                <input
-                  type="number"
-                  value={sigY}
-                  onChange={(e) => setSigY(Number(e.target.value) || 0)}
-                  className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-slate-600 font-medium">
-                Width
-                <input
-                  type="number"
-                  min={40}
-                  value={sigWidth}
-                  onChange={(e) => setSigWidth(Math.max(40, Number(e.target.value) || 160))}
-                  className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-slate-600 font-medium">
-                Height
-                <input
-                  type="number"
-                  min={24}
-                  value={sigHeight}
-                  onChange={(e) => setSigHeight(Math.max(24, Number(e.target.value) || 70))}
-                  className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
-                />
-              </label>
-            </div>
+            {!isEnvelopeMode && (
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100 text-xs">
+                <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                  X Position
+                  <input
+                    type="number"
+                    value={sigX}
+                    onChange={(e) => setSigX(Number(e.target.value) || 0)}
+                    className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                  Y Position
+                  <input
+                    type="number"
+                    value={sigY}
+                    onChange={(e) => setSigY(Number(e.target.value) || 0)}
+                    className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                  Width
+                  <input
+                    type="number"
+                    min={40}
+                    value={sigWidth}
+                    onChange={(e) => setSigWidth(Math.max(40, Number(e.target.value) || 160))}
+                    className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                  Height
+                  <input
+                    type="number"
+                    min={24}
+                    value={sigHeight}
+                    onChange={(e) => setSigHeight(Math.max(24, Number(e.target.value) || 70))}
+                    className="px-2.5 py-1.5 border border-slate-300 rounded-md text-slate-800 bg-white"
+                  />
+                </label>
+              </div>
+            )}
           </div>
 
           {/* Fillable Form / Text Fields Section */}
           <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-4">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                Fill Form &amp; Text Fields
+                {isEnvelopeMode ? 'Assigned Envelope Fields' : 'Fill Form & Text Fields'}
               </h3>
-              {tier === 'free' && (
+              {!isEnvelopeMode && tier === 'free' && (
                 <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full font-medium">
                   <Lock className="w-3 h-3" /> Pro unlocks multi-field &amp; audit trail
                 </span>
@@ -578,86 +763,97 @@ export default function PdfSigner({
             </div>
 
             <div className="space-y-2.5">
-              {formFields.map((field) => (
-                <div
-                  key={field.id}
-                  className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-lg bg-slate-50 border border-slate-200"
-                >
-                  <input
-                    type="text"
-                    value={field.label}
-                    onChange={(e) => updateFormField(field.id, { label: e.target.value })}
-                    placeholder="Label"
-                    className="sm:col-span-3 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
-                  />
-                  <input
-                    type="text"
-                    value={field.value}
-                    onChange={(e) => updateFormField(field.id, { value: e.target.value })}
-                    placeholder="Field value..."
-                    className="sm:col-span-5 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
-                  />
-                  <input
-                    type="number"
-                    value={field.x}
-                    onChange={(e) => updateFormField(field.id, { x: Number(e.target.value) || 0 })}
-                    title="X coordinate"
-                    className="sm:col-span-1 px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
-                  />
-                  <input
-                    type="number"
-                    value={field.y}
-                    onChange={(e) => updateFormField(field.id, { y: Number(e.target.value) || 0 })}
-                    title="Y coordinate"
-                    className="sm:col-span-2 px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => removeFormField(field.id)}
-                    aria-label="Remove field"
-                    className="sm:col-span-1 flex items-center justify-center p-1.5 text-slate-500 hover:text-rose-600 rounded-md transition"
+              {formFields
+                .filter((f) => f.type !== 'signature')
+                .map((field) => (
+                  <div
+                    key={field.id}
+                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-lg bg-slate-50 border border-slate-200"
                   >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              ))}
+                    <input
+                      type="text"
+                      value={field.label}
+                      readOnly={isEnvelopeMode}
+                      onChange={(e) => updateFormField(field.id, { label: e.target.value })}
+                      placeholder="Label"
+                      className="sm:col-span-3 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                    />
+                    <input
+                      type={field.type === 'date' ? 'date' : 'text'}
+                      value={field.value}
+                      onChange={(e) => updateFormField(field.id, { value: e.target.value })}
+                      placeholder="Field value..."
+                      className="sm:col-span-5 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                    />
+                    {!isEnvelopeMode && (
+                      <>
+                        <input
+                          type="number"
+                          value={field.x}
+                          onChange={(e) => updateFormField(field.id, { x: Number(e.target.value) || 0 })}
+                          title="X coordinate"
+                          className="sm:col-span-1 px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                        />
+                        <input
+                          type="number"
+                          value={field.y}
+                          onChange={(e) => updateFormField(field.id, { y: Number(e.target.value) || 0 })}
+                          title="Y coordinate"
+                          className="sm:col-span-2 px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => removeFormField(field.id)}
+                          aria-label="Remove field"
+                          className="sm:col-span-1 flex items-center justify-center p-1.5 text-slate-500 hover:text-rose-600 rounded-md transition"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                ))}
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-2 border-t border-slate-100">
-              <input
-                type="text"
-                value={newFieldLabel}
-                onChange={(e) => setNewFieldLabel(e.target.value)}
-                placeholder="Field name (e.g. Full Name, Reg No)"
-                className="sm:col-span-4 px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-800"
-              />
-              <input
-                type="text"
-                value={newFieldValue}
-                onChange={(e) => setNewFieldValue(e.target.value)}
-                placeholder="Value to stamp onto PDF..."
-                className="sm:col-span-6 px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-800"
-              />
-              <button
-                type="button"
-                onClick={addFormField}
-                className="sm:col-span-2 flex items-center justify-center gap-1 px-3 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-semibold transition"
-              >
-                <Plus className="w-3.5 h-3.5" /> Add Field
-              </button>
-            </div>
+            {!isEnvelopeMode && (
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-2 pt-2 border-t border-slate-100">
+                <input
+                  type="text"
+                  value={newFieldLabel}
+                  onChange={(e) => setNewFieldLabel(e.target.value)}
+                  placeholder="Field name (e.g. Full Name, Reg No)"
+                  className="sm:col-span-4 px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-800"
+                />
+                <input
+                  type="text"
+                  value={newFieldValue}
+                  onChange={(e) => setNewFieldValue(e.target.value)}
+                  placeholder="Value to stamp onto PDF..."
+                  className="sm:col-span-6 px-3 py-2 border border-slate-300 rounded-lg text-xs text-slate-800"
+                />
+                <button
+                  type="button"
+                  onClick={addFormField}
+                  className="sm:col-span-2 flex items-center justify-center gap-1 px-3 py-2 bg-slate-800 hover:bg-slate-900 text-white rounded-lg text-xs font-semibold transition"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Field
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Footer Action */}
           <div className="flex items-center justify-between pt-4 border-t border-slate-200 gap-4 flex-wrap">
-            {success ? (
+            {success && !isEnvelopeMode ? (
               <div className="flex items-center gap-2 text-emerald-600 text-sm font-medium">
                 <CheckCircle2 className="w-4 h-4" />
                 <span>Signed &amp; filled PDF downloaded successfully!</span>
               </div>
             ) : (
               <span className="text-xs text-slate-500">
-                Signature and {formFields.filter((f) => f.value.trim()).length} filled field(s) will be embedded on page {pageIndex + 1}.
+                {isEnvelopeMode
+                  ? 'Submission invalidates your magic link and records your IP/timestamp for the ECT Act certificate.'
+                  : `Signature and ${formFields.filter((f) => String(f.value || '').trim()).length} filled field(s) will be embedded on page ${pageIndex + 1}.`}
               </span>
             )}
 
@@ -668,7 +864,15 @@ export default function PdfSigner({
               className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-semibold rounded-lg transition shadow-md shadow-indigo-600/20"
             >
               <Download className="w-4 h-4" />
-              <span>{signing ? 'Applying...' : 'Sign & Download PDF'}</span>
+              <span>
+                {signing
+                  ? isEnvelopeMode
+                    ? 'Submitting...'
+                    : 'Applying...'
+                  : isEnvelopeMode
+                  ? 'Agree & Submit Signature'
+                  : 'Sign & Download PDF'}
+              </span>
             </button>
           </div>
         </div>
