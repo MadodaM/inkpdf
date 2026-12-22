@@ -234,6 +234,10 @@ async function parseUpstreamError(upstream, fallback) {
   return `${fallback} (${upstream.status})`;
 }
 
+function generateSigningToken() {
+  return `${crypto.randomUUID().replace(/-/g, '')}${crypto.randomUUID().replace(/-/g, '')}`;
+}
+
 // CORS Middleware (includes Chrome Extension origins)
 app.use('*', async (c, next) => {
   const allowed = (
@@ -819,6 +823,280 @@ app.post('/api/redact/flatten', async (c) => {
   }
 });
 
+// Tier 6 Multi-Signer Envelope Creation & Magic-Link Signing Routes
+app.post('/api/envelopes', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  let body;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON request body' }, 400);
+  }
+
+  const title = String(body?.title || '').trim();
+  const docHash = String(body?.doc_hash || '').trim();
+  const routingMode = body?.routing_mode === 'parallel' ? 'parallel' : 'sequential';
+  const expiresAt = body?.expires_at ? new Date(body.expires_at) : null;
+  const recipients = Array.isArray(body?.recipients) ? body.recipients : [];
+  const fieldSchema = Array.isArray(body?.field_schema) ? body.field_schema : [];
+
+  if (!title || !docHash) {
+    return c.json({ error: 'title and doc_hash are required' }, 400);
+  }
+
+  const cleanRecipients = recipients
+    .map((r, i) => ({
+      name: String(r?.name || '').trim(),
+      email: String(r?.email || '').trim().toLowerCase(),
+      role_name: String(r?.role_name || 'signer').trim() || 'signer',
+      routing_order: Math.max(1, Number(r?.routing_order) || i + 1),
+    }))
+    .filter((r) => r.email);
+
+  if (cleanRecipients.length < 2) {
+    return c.json({ error: 'At least 2 recipients with valid emails are required' }, 400);
+  }
+
+  if (expiresAt && Number.isNaN(expiresAt.getTime())) {
+    return c.json({ error: 'Invalid expires_at timestamp' }, 400);
+  }
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const subRes = await client.query(
+      `SELECT plan_type, status, current_period_end
+       FROM subscriptions
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [payload.userId]
+    );
+    if (!evaluateProSubscription(subRes.rows[0])) {
+      return c.json(
+        {
+          error: 'InkPDF Pro subscription is required to create multi-signer envelopes.',
+          code: 'PRO_REQUIRED',
+        },
+        403
+      );
+    }
+
+    await client.query('BEGIN');
+    const envRes = await client.query(
+      `INSERT INTO envelopes (owner_id, title, subject, doc_hash, routing_mode, status, expires_at, field_schema, sent_at)
+       VALUES ($1, $2, $2, $3, $4, 'sent', $5, $6::jsonb, NOW())
+       RETURNING id, title, status, routing_mode, expires_at, created_at`,
+      [
+        payload.userId,
+        title,
+        docHash,
+        routingMode,
+        expiresAt ? expiresAt.toISOString() : null,
+        JSON.stringify(fieldSchema),
+      ]
+    );
+    const envelope = envRes.rows[0];
+
+    const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
+    const insertedRecipients = [];
+
+    for (const r of cleanRecipients) {
+      const token = generateSigningToken();
+      const recRes = await client.query(
+        `INSERT INTO envelope_recipients (envelope_id, name, email, role_name, routing_order, status, signing_token, sent_at)
+         VALUES ($1, $2, $3, $4, $5, 'sent', $6, NOW())
+         RETURNING id, name, email, role_name, routing_order, status`,
+        [envelope.id, r.name || r.email, r.email, r.role_name, r.routing_order, token]
+      );
+      const rec = recRes.rows[0];
+      const signUrl = `${appBaseUrl}/sign/${encodeURIComponent(token)}`;
+
+      if (c.env.RESEND_API_KEY) {
+        const fromAddr = c.env.EMAIL_FROM || 'noreply@inkpdf.co';
+        await fetch('https://api.resend.com/emails', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            from: fromAddr,
+            to: [r.email],
+            subject: `Signature requested: ${title}`,
+            html: `<p>Hi ${r.name || r.email},</p><p>You have been invited to sign <strong>${title}</strong>: <a href="${signUrl}">${signUrl}</a></p>`,
+          }),
+        }).catch((err) => {
+          console.error('Envelope invite email error:', err);
+        });
+      }
+
+      insertedRecipients.push(rec);
+    }
+
+    await client.query(
+      `INSERT INTO envelope_audit_events (envelope_id, event_type, meta)
+       VALUES ($1, 'envelope_sent', $2::jsonb)`,
+      [
+        envelope.id,
+        JSON.stringify({
+          actorEmail: payload.email,
+          recipientCount: insertedRecipients.length,
+          routingMode,
+        }),
+      ]
+    );
+
+    await client.query('COMMIT');
+    return c.json({ envelope: { ...envelope, recipients: insertedRecipients } }, 201);
+  } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    console.error('Create envelope error:', err);
+    return c.json({ error: 'Failed to create envelope' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+app.get('/api/envelopes/sign/:token', async (c) => {
+  const token = String(c.req.param('token') || '').trim();
+  if (!token) return c.json({ error: 'Missing signing token' }, 400);
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const res = await client.query(
+      `SELECT r.id AS recipient_id,
+              r.name,
+              r.email,
+              r.role_name,
+              r.routing_order,
+              r.status AS recipient_status,
+              r.signed_values,
+              e.id AS envelope_id,
+              e.title,
+              e.doc_hash,
+              e.routing_mode,
+              e.status AS envelope_status,
+              e.expires_at,
+              e.field_schema
+       FROM envelope_recipients r
+       JOIN envelopes e ON e.id = r.envelope_id
+       WHERE r.signing_token = $1
+       LIMIT 1`,
+      [token]
+    );
+    if (res.rows.length === 0) {
+      return c.json({ error: 'Signing link not found or already used' }, 404);
+    }
+
+    const row = res.rows[0];
+    if (row.envelope_status === 'expired' || (row.expires_at && new Date(row.expires_at) <= new Date())) {
+      return c.json({ error: 'This signing link has expired' }, 410);
+    }
+    if (row.recipient_status === 'signed') {
+      return c.json({ error: 'This signing link has already been used' }, 409);
+    }
+
+    return c.json({ signingSession: row });
+  } catch (err) {
+    console.error('Load signing session error:', err);
+    return c.json({ error: 'Unable to load signing session' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+app.post('/api/envelopes/sign/:token/submit', async (c) => {
+  const token = String(c.req.param('token') || '').trim();
+  if (!token) return c.json({ error: 'Missing signing token' }, 400);
+
+  let body;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON request body' }, 400);
+  }
+
+  const fieldValues = body?.fieldValues && typeof body.fieldValues === 'object' ? body.fieldValues : {};
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    await client.query('BEGIN');
+
+    const recRes = await client.query(
+      `SELECT r.id, r.envelope_id, r.email, r.status, r.routing_order, e.routing_mode
+       FROM envelope_recipients r
+       JOIN envelopes e ON e.id = r.envelope_id
+       WHERE r.signing_token = $1
+       FOR UPDATE`,
+      [token]
+    );
+    if (recRes.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return c.json({ error: 'Invalid signing link' }, 404);
+    }
+
+    const rec = recRes.rows[0];
+    if (rec.status === 'signed') {
+      await client.query('ROLLBACK');
+      return c.json({ error: 'Signature already submitted' }, 409);
+    }
+
+    await client.query(
+      `UPDATE envelope_recipients
+       SET status = 'signed',
+           signed_values = $1::jsonb,
+           signed_at = NOW(),
+           signing_token = NULL
+       WHERE id = $2`,
+      [JSON.stringify(fieldValues), rec.id]
+    );
+
+    const remainingRes = await client.query(
+      `SELECT COUNT(*) AS remaining
+       FROM envelope_recipients
+       WHERE envelope_id = $1 AND status <> 'signed'`,
+      [rec.envelope_id]
+    );
+    const envelopeCompleted = Number(remainingRes.rows[0]?.remaining || 0) === 0;
+
+    await client.query(
+      `UPDATE envelopes
+       SET status = $1, updated_at = NOW()
+       WHERE id = $2`,
+      [envelopeCompleted ? 'completed' : 'in_progress', rec.envelope_id]
+    );
+
+    await client.query(
+      `INSERT INTO envelope_audit_events (envelope_id, recipient_id, event_type, meta)
+       VALUES ($1, $2, 'recipient_signed', $3::jsonb)`,
+      [
+        rec.envelope_id,
+        rec.id,
+        JSON.stringify({
+          actorEmail: rec.email,
+          envelopeCompleted,
+          ip: c.req.header('CF-Connecting-IP') || null,
+        }),
+      ]
+    );
+
+    await client.query('COMMIT');
+    return c.json({ ok: true, envelopeCompleted });
+  } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    console.error('Submit envelope signature error:', err);
+    return c.json({ error: 'Failed to submit signature' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+// Envelope Maintenance (Single Canonical Definition)
 async function runWorkerEnvelopeMaintenance(env, { maxReminders = 3, reminderIntervalHours = 48 } = {}) {
   let client;
   const summary = { expiredCount: 0, remindersSent: 0, errors: [] };
@@ -952,6 +1230,7 @@ app.post('/api/envelopes/maintenance/run', async (c) => {
     return c.json({ error: 'Maintenance run failed.' }, 500);
   }
 });
+
 // Health Check
 app.get('/api/health', async (c) => {
   let client;
