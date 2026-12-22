@@ -8,5 +8,8 @@
 	],
 	"vars": {
 		"EMAIL_FROM": "noreply@inkpdf.co"
+	},
+	"triggers": {
+		"crons": ["0 */6 * * *"]
 	}
 }

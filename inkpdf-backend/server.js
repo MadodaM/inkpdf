@@ -289,6 +289,119 @@ function evaluateProSubscription(row) {
   return !Number.isNaN(endMs) && endMs > Date.now();
 }
 
+async function runWorkerEnvelopeMaintenance(env, { maxReminders = 3, reminderIntervalHours = 48 } = {}) {
+  let client;
+  const summary = { expiredCount: 0, remindersSent: 0, errors: [] };
+
+  try {
+    client = await getDb(env);
+
+    // 1. Expire envelopes past expires_at
+    const expiredRes = await client.query(
+      `UPDATE envelopes
+          SET status = 'expired', updated_at = NOW()
+        WHERE status IN ('draft', 'sent', 'in_progress')
+          AND expires_at IS NOT NULL
+          AND expires_at <= NOW()
+        RETURNING id, owner_id`
+    );
+    summary.expiredCount = expiredRes.rowCount || 0;
+
+    for (const envRow of expiredRes.rows) {
+      await client
+        .query(
+          `INSERT INTO envelope_audit_events (envelope_id, event_type, actor_email, metadata_json)
+           VALUES ($1, 'envelope_expired', 'system@inkpdf.co', $2::jsonb)`,
+          [envRow.id, JSON.stringify({ runner: 'cloudflare_worker' })]
+        )
+        .catch(() => {});
+    }
+
+    // 2. Find eligible recipients (48h cadence, max 3 reminders, sequential turn aware)
+    const dueRecipients = await client.query(
+      `SELECT r.id AS recipient_id,
+              r.envelope_id,
+              r.email,
+              r.name,
+              r.signing_token,
+              r.reminder_count,
+              e.subject,
+              e.sent_at
+         FROM envelope_recipients r
+         JOIN envelopes e ON e.id = r.envelope_id
+        WHERE e.status IN ('sent', 'in_progress')
+          AND (e.expires_at IS NULL OR e.expires_at > NOW())
+          AND r.status IN ('pending', 'sent', 'viewed')
+          AND COALESCE(r.reminder_count, 0) < $1
+          AND COALESCE(r.last_reminded_at, e.sent_at, e.created_at) <= NOW() - ($2 || ' hours')::interval
+          AND (
+            e.routing_mode <> 'sequential'
+            OR r.routing_order = (
+              SELECT MIN(r2.routing_order)
+                FROM envelope_recipients r2
+               WHERE r2.envelope_id = e.id
+                 AND r2.status <> 'signed'
+            )
+          )
+        LIMIT 100`,
+      [maxReminders, String(reminderIntervalHours)]
+    );
+
+    const appBaseUrl = (env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
+
+    for (const row of dueRecipients.rows) {
+      try {
+        const signUrl = `${appBaseUrl}/sign/${encodeURIComponent(row.signing_token)}`;
+        const nextReminderNumber = (row.reminder_count || 0) + 1;
+
+        if (env.RESEND_API_KEY) {
+          const fromAddr = env.EMAIL_FROM || 'noreply@inkpdf.co';
+          const emailRes = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${env.RESEND_API_KEY}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: fromAddr,
+              to: [row.email],
+              subject: `Reminder (${nextReminderNumber}/${maxReminders}): ${row.subject || 'Document awaiting your signature'}`,
+              html: `<p>Hi ${row.name || row.email},</p><p>This is a reminder to review and sign your document: <a href="${signUrl}">${signUrl}</a></p>`,
+            }),
+          });
+          if (!emailRes.ok) {
+            throw new Error(`Resend failed (${emailRes.status})`);
+          }
+        }
+
+        await client.query(
+          `UPDATE envelope_recipients
+              SET reminder_count = COALESCE(reminder_count, 0) + 1,
+                  last_reminded_at = NOW()
+            WHERE id = $1`,
+          [row.recipient_id]
+        );
+
+        await client
+          .query(
+            `INSERT INTO envelope_audit_events (envelope_id, event_type, actor_email, metadata_json)
+             VALUES ($1, 'reminder_sent', $2, $3::jsonb)`,
+            [row.envelope_id, row.email, JSON.stringify({ reminderNumber: nextReminderNumber })]
+          )
+          .catch(() => {});
+
+        summary.remindersSent += 1;
+      } catch (err) {
+        summary.errors.push({ recipientId: row.recipient_id, error: err.message });
+      }
+    }
+
+    return summary;
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+}
+
 async function isActiveProUser(userId) {
   const subResult = await pool.query(
     'SELECT plan_type, status, current_period_end FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
@@ -443,6 +556,24 @@ app.get('/api/health', async (req, res) => {
   } catch (err) {
     console.error('Database connection error:', err);
     res.status(500).json({ status: 'error', message: 'Database connection failed' });
+  }
+});
+
+app.post('/api/envelopes/maintenance/run', async (c) => {
+  const expected = c.env?.CRON_SECRET;
+  const auth = c.req.header('Authorization') || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+
+  if (!expected || !timingSafeEqual(token, expected)) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  try {
+    const result = await runWorkerEnvelopeMaintenance(c.env);
+    return c.json({ ok: true, ...result });
+  } catch (err) {
+    console.error('Worker envelope maintenance error:', err);
+    return c.json({ error: 'Maintenance run failed.' }, 500);
   }
 });
 
@@ -1098,4 +1229,21 @@ startServer().catch((err) => {
   process.exit(1);
 });
 
-export default app;
+export default {
+  fetch: app.fetch,
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      (async () => {
+        try {
+          const result = await runWorkerEnvelopeMaintenance(env);
+          console.log('Scheduled envelope maintenance complete:', {
+            cron: event.cron,
+            ...result,
+          });
+        } catch (err) {
+          console.error('Scheduled envelope maintenance failed:', err);
+        }
+      })()
+    );
+  },
+};
