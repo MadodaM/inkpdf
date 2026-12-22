@@ -18,8 +18,10 @@ import {
   sendPopiaErasureCertificate,
   sendSigningInviteEmail,
 } from './emailService.js';
+import { runEnvelopeLifecycleMaintenance } from './envelopeLifecycleRunner.js';
 import { createSyncRouter } from './Routes/sync.js';
 import { createEnvelopesRouter } from './Routes/envelopes.js';
+
 
 dotenv.config();
 
@@ -443,6 +445,30 @@ app.get('/api/health', async (req, res) => {
     res.status(500).json({ status: 'error', message: 'Database connection failed' });
   }
 });
+
+// --- cron job - runEnvelopeLifecycleMaintenance
+
+app.post('/api/envelopes/maintenance/run', async (req, res) => {
+  const expected = process.env.CRON_SECRET;
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
+
+  if (!expected || !timingSafeEqualStr(token, expected)) {
+    return res.status(401).json({ error: 'Unauthorized' });
+  }
+
+  try {
+    const result = await runEnvelopeLifecycleMaintenance({
+      pool,
+      sendSigningInviteEmail,
+    });
+    return res.json({ ok: true, ...result });
+  } catch (err) {
+    console.error('Envelope maintenance runner error:', err);
+    return res.status(500).json({ error: 'Maintenance run failed.' });
+  }
+});
+
 
 // --- TIER 4 CROSS-DEVICE SYNC & CLOUD OAUTH ---
 app.use(
