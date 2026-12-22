@@ -55,6 +55,80 @@ const PRO_ONLY_OPERATIONS = new Set([
   'in_doc_edit',
 ]);
 
+// --- ENVELOPE CERTIFICATE STORAGE HOOKS ---
+const ENVELOPE_STORAGE_DIR =
+  process.env.ENVELOPE_STORAGE_DIR || path.join(os.tmpdir(), 'inkpdf-envelopes');
+
+function resolveSafeStoragePath(storageKey) {
+  if (!storageKey || typeof storageKey !== 'string') return null;
+  const resolvedRoot = path.resolve(ENVELOPE_STORAGE_DIR);
+  const resolvedTarget = path.resolve(resolvedRoot, storageKey);
+  if (!resolvedTarget.startsWith(resolvedRoot + path.sep)) return null;
+  return resolvedTarget;
+}
+
+async function loadSourcePdf(envelope) {
+  // 1. Optional remote/presigned source URL (e.g., R2/S3 signed GET)
+  if (process.env.ENVELOPE_SOURCE_FETCH_URL && envelope?.storage_key) {
+    const url = `${process.env.ENVELOPE_SOURCE_FETCH_URL.replace(/\/+$/, '')}/${encodeURIComponent(
+      envelope.storage_key
+    )}`;
+    const res = await fetch(url);
+    if (res.ok) {
+      return Buffer.from(await res.arrayBuffer());
+    }
+  }
+
+  // 2. Local/mounted storage fallback
+  const localPath = resolveSafeStoragePath(envelope?.storage_key);
+  if (!localPath) return null;
+  try {
+    return await fs.readFile(localPath);
+  } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    throw err;
+  }
+}
+
+async function saveCertifiedPdf({ envelope, pdfBytes, certificateDocSha256 }) {
+  const certKey = envelope?.storage_key
+    ? `${envelope.storage_key.replace(/\.pdf$/i, '')}.certified.pdf`
+    : `${envelope.id}.certified.pdf`;
+
+  const localPath = resolveSafeStoragePath(certKey);
+  if (localPath) {
+    await fs.mkdir(path.dirname(localPath), { recursive: true });
+    await fs.writeFile(localPath, pdfBytes);
+  }
+
+  await pool.query(
+    `UPDATE envelopes
+        SET updated_at = NOW()
+      WHERE id = $1`,
+    [envelope.id]
+  );
+
+  // Optional webhook/bucket push if configured
+  if (process.env.ENVELOPE_CERT_UPLOAD_URL) {
+    try {
+      await fetch(process.env.ENVELOPE_CERT_UPLOAD_URL, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/pdf',
+          'X-Envelope-Id': String(envelope.id),
+          'X-Cert-Sha256': String(certificateDocSha256),
+          'X-Storage-Key': certKey,
+        },
+        body: pdfBytes,
+      });
+    } catch (err) {
+      console.error('Certified PDF remote upload failed:', err);
+    }
+  }
+
+  return certKey;
+}
+
 // --- CORS CONFIGURATION FOR inkpdf.co ---
 const defaultOrigins =
   process.env.NODE_ENV === 'production'
@@ -388,6 +462,8 @@ app.use(
     requireAuth: requireSyncAuth,
     requirePro,
     sendSigningInviteEmail,
+    loadSourcePdf,
+    saveCertifiedPdf,
   })
 );
 
@@ -974,24 +1050,26 @@ let server;
 
 async function startServer() {
   await runMigrations();
-  server = app.listen(PORT, () => {
-    console.log(`InkPDF backend server running on port ${PORT} for inkpdf.co`);
-  });
-}
 
-function shutdown(signal) {
-  console.log(`Received ${signal}. Closing InkPDF backend cleanly...`);
-  if (server) {
-    server.close(async () => {
-      await pool.end();
+  server = app.listen(PORT, () => {
+    console.log(`InkPDF API listening on port ${PORT}`);
+  });
+
+  const shutdown = (signal) => {
+    console.log(`Received ${signal}, closing HTTP server...`);
+    server?.close(() => {
+      pool.end().catch(() => {});
       process.exit(0);
     });
-  } else {
-    process.exit(0);
-  }
+  };
+
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
 }
 
-process.on('SIGTERM', () => shutdown('SIGTERM'));
-process.on('SIGINT', () => shutdown('SIGINT'));
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
 
-startServer();
+export default app;
