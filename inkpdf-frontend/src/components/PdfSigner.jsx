@@ -6,6 +6,7 @@ import {
   Image as ImageIcon,
   Eraser,
   Download,
+  Send,
   CheckCircle2,
   FileText,
   Plus,
@@ -17,7 +18,12 @@ import {
 import { signPDF } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
 
-const API_BASE = (import.meta.env?.VITE_API_URL || '').replace(/\/+$/, '');
+const RAW_API_BASE = (import.meta.env?.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const API_BASE =
+  RAW_API_BASE ||
+  (typeof window !== 'undefined' && window.location.hostname === 'inkpdf.co'
+    ? 'https://api.inkpdf.co'
+    : '');
 
 const TYPED_FONTS = [
   { id: 'cursive-1', label: 'Classic Script', css: 'italic Georgia, "Times New Roman", serif' },
@@ -37,6 +43,8 @@ function renderTypedSignatureToPng(text, fontCss, inkColor = '#1e1b4b') {
   canvas.width = 500;
   canvas.height = 160;
   const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
   ctx.clearRect(0, 0, canvas.width, canvas.height);
 
   const cleanText = (text || '').trim();
@@ -51,14 +59,40 @@ function renderTypedSignatureToPng(text, fontCss, inkColor = '#1e1b4b') {
   return canvas.toDataURL('image/png');
 }
 
-function loadImageToPng(dataUrl) {
+function loadImageToPng(dataUrl, signal) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('Signature load cancelled.'));
+      return;
+    }
+
     const img = new Image();
+    const timer = window.setTimeout(() => {
+      img.src = '';
+      reject(new Error('Timed out loading signature image.'));
+    }, 10000);
+
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      img.src = '';
+      reject(new Error('Signature load cancelled.'));
+    };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
+
     img.onload = () => {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+
       const canvas = document.createElement('canvas');
       canvas.width = 500;
       canvas.height = 160;
       const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        reject(new Error('Canvas context unavailable.'));
+        return;
+      }
+
       ctx.clearRect(0, 0, canvas.width, canvas.height);
 
       const pad = 12;
@@ -73,7 +107,13 @@ function loadImageToPng(dataUrl) {
       ctx.drawImage(img, dx, dy, drawW, drawH);
       resolve(canvas.toDataURL('image/png'));
     };
-    img.onerror = () => reject(new Error('Could not load signature image.'));
+
+    img.onerror = () => {
+      window.clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('Could not load signature image.'));
+    };
+
     img.src = dataUrl;
   });
 }
@@ -90,8 +130,7 @@ export default function PdfSigner({
   onOperationComplete,
   onQuotaExceeded,
   onRequireAuth,
-  isPro = false,
-  tier = isPro ? 'pro' : 'free',
+  tier = 'free',
 }) {
   const signingToken = extractSigningToken(propSigningToken);
   const isEnvelopeMode = Boolean(signingToken);
@@ -127,14 +166,17 @@ export default function PdfSigner({
   const [sigWidth, setSigWidth] = useState(160);
   const [sigHeight, setSigHeight] = useState(70);
 
-  // Fillable form / text fields (e.g., Full Name, ID/Reg No, Date, Initials)
+  // Fillable form / text fields
   const [formFields, setFormFields] = useState([
     {
       id: 'field-date',
       label: 'Date',
+      type: 'date',
+      required: false,
       value: new Date().toISOString().slice(0, 10),
       x: 100,
       y: 185,
+      page: 1,
       fontSize: 11,
     },
   ]);
@@ -143,12 +185,34 @@ export default function PdfSigner({
 
   const [signing, setSigning] = useState(false);
   const [success, setSuccess] = useState(false);
+  const [actionError, setActionError] = useState('');
 
   const sigCanvasRef = useRef(null);
+  const imageAbortRef = useRef(null);
 
   useEffect(() => {
     setSuccess(false);
+    setActionError('');
   }, [sigMode, typedName, selectedFontId, uploadedSigDataUrl, formFields, pageIndex, sigX, sigY]);
+
+  useEffect(() => {
+    return () => {
+      imageAbortRef.current?.abort();
+    };
+  }, []);
+
+  const handleSigModeChange = (nextMode) => {
+    if (sigMode === 'draw' && nextMode !== 'draw') {
+      const canvas = sigCanvasRef.current;
+      const ctx = canvas?.getContext('2d');
+      if (canvas && ctx) {
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+      }
+      setHasDrawnSignature(false);
+      setIsDrawing(false);
+    }
+    setSigMode(nextMode);
+  };
 
   // Load Tier 6 envelope session when on /sign/:token
   useEffect(() => {
@@ -170,6 +234,10 @@ export default function PdfSigner({
         if (cancelled) return;
 
         const session = data.signingSession;
+        if (!session || typeof session !== 'object') {
+          throw new Error('Signing session payload was missing.');
+        }
+
         setEnvelopeSession(session);
         setFileName(`${session.title || 'Envelope'}.pdf`);
 
@@ -184,7 +252,9 @@ export default function PdfSigner({
               label: f.label || f.type || `Field ${idx + 1}`,
               type: f.type || 'text',
               required: Boolean(f.required),
-              value: existingValues[f.id] ?? (f.type === 'date' ? new Date().toISOString().slice(0, 10) : ''),
+              value:
+                existingValues[f.id] ??
+                (f.type === 'date' ? new Date().toISOString().slice(0, 10) : ''),
               x: Number(f.x) || 100,
               y: Number(f.y) || 185 + idx * 28,
               page: Number(f.page) || 1,
@@ -219,6 +289,7 @@ export default function PdfSigner({
     if (!file || file.type !== 'application/pdf') return;
 
     try {
+      setActionError('');
       setFileName(file.name);
       setPdfFile(file);
       const buffer = await file.arrayBuffer();
@@ -227,7 +298,7 @@ export default function PdfSigner({
       setSuccess(false);
     } catch (err) {
       console.error('Error loading PDF for signing:', err);
-      alert('Failed to load PDF document.');
+      setActionError('Failed to load PDF document.');
     }
   }, []);
 
@@ -244,6 +315,7 @@ export default function PdfSigner({
   const handleSignatureImageUpload = (e) => {
     const file = e.target.files?.[0];
     if (!file || !file.type.startsWith('image/')) return;
+    setActionError('');
     setUploadedSigName(file.name);
     const reader = new FileReader();
     reader.onload = () => {
@@ -270,17 +342,20 @@ export default function PdfSigner({
     canvas.setPointerCapture?.(e.pointerId);
 
     const ctx = canvas.getContext('2d');
+    if (!ctx) return;
     const { x, y } = getCanvasPoint(e, canvas);
     ctx.beginPath();
     ctx.moveTo(x, y);
     setIsDrawing(true);
     setSuccess(false);
+    setActionError('');
   };
 
   const draw = (e) => {
     if (!isDrawing || !sigCanvasRef.current) return;
     const canvas = sigCanvasRef.current;
     const ctx = canvas.getContext('2d');
+    if (!ctx) return;
     const { x, y } = getCanvasPoint(e, canvas);
 
     ctx.lineTo(x, y);
@@ -304,6 +379,7 @@ export default function PdfSigner({
     const canvas = sigCanvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
+    if (!ctx) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     setHasDrawnSignature(false);
     setSuccess(false);
@@ -318,9 +394,12 @@ export default function PdfSigner({
       {
         id: `field-${Date.now()}-${nextIdx}`,
         label: newFieldLabel.trim() || `Field ${nextIdx + 1}`,
+        type: 'text',
+        required: false,
         value: val,
         x: 100,
         y: Math.max(40, 220 + nextIdx * 28),
+        page: 1,
         fontSize: 11,
       },
     ]);
@@ -329,9 +408,7 @@ export default function PdfSigner({
   };
 
   const updateFormField = (id, patch) => {
-    setFormFields((prev) =>
-      prev.map((f) => (f.id === id ? { ...f, ...patch } : f))
-    );
+    setFormFields((prev) => prev.map((f) => (f.id === id ? { ...f, ...patch } : f)));
   };
 
   const removeFormField = (id) => {
@@ -351,7 +428,10 @@ export default function PdfSigner({
 
     if (sigMode === 'upload') {
       if (!uploadedSigDataUrl) return null;
-      return loadImageToPng(uploadedSigDataUrl);
+      imageAbortRef.current?.abort();
+      const controller = new AbortController();
+      imageAbortRef.current = controller;
+      return loadImageToPng(uploadedSigDataUrl, controller.signal);
     }
 
     return null;
@@ -360,7 +440,24 @@ export default function PdfSigner({
   const handleSubmitEnvelope = async () => {
     if (!signingToken || signing) return;
 
-    const sigDataUrl = await resolveSignaturePngDataUrl();
+    const missingRequired = formFields.filter(
+      (f) => f.required && f.type !== 'signature' && !String(f.value || '').trim()
+    );
+    if (missingRequired.length > 0) {
+      setEnvelopeError(
+        `Please complete required field(s): ${missingRequired.map((f) => f.label).join(', ')}.`
+      );
+      return;
+    }
+
+    let sigDataUrl = null;
+    try {
+      sigDataUrl = await resolveSignaturePngDataUrl();
+    } catch (err) {
+      setEnvelopeError(err.message || 'Unable to process signature image.');
+      return;
+    }
+
     const fieldValues = {};
     for (const f of formFields) {
       if (f.type === 'signature') {
@@ -372,7 +469,7 @@ export default function PdfSigner({
 
     const hasSigField = formFields.some((f) => f.type === 'signature');
     if (hasSigField && !sigDataUrl) {
-      alert('Please draw, type, or upload your signature before submitting.');
+      setEnvelopeError('Please draw, type, or upload your signature before submitting.');
       return;
     }
     if (!hasSigField && sigDataUrl) {
@@ -382,11 +479,14 @@ export default function PdfSigner({
     setSigning(true);
     setEnvelopeError('');
     try {
-      const res = await fetch(`${API_BASE}/api/envelopes/sign/${encodeURIComponent(signingToken)}/submit`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ fieldValues }),
-      });
+      const res = await fetch(
+        `${API_BASE}/api/envelopes/sign/${encodeURIComponent(signingToken)}/submit`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fieldValues }),
+        }
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || 'Failed to submit envelope signature.');
@@ -410,9 +510,16 @@ export default function PdfSigner({
 
     if (!pdfBytes || signing) return;
 
-    const sigDataUrl = await resolveSignaturePngDataUrl();
+    let sigDataUrl = null;
+    try {
+      sigDataUrl = await resolveSignaturePngDataUrl();
+    } catch (err) {
+      setActionError(err.message || 'Unable to process signature image.');
+      return;
+    }
+
     if (!sigDataUrl) {
-      alert(
+      setActionError(
         sigMode === 'draw'
           ? 'Please draw your signature in the box first.'
           : sigMode === 'type'
@@ -424,6 +531,7 @@ export default function PdfSigner({
 
     setSigning(true);
     setSuccess(false);
+    setActionError('');
 
     try {
       await trackPdfOperation('sign');
@@ -462,7 +570,7 @@ export default function PdfSigner({
       } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
       } else {
-        alert(err.message || 'Failed to apply signature to PDF.');
+        setActionError(err.message || 'Failed to apply signature to PDF.');
       }
     } finally {
       setSigning(false);
@@ -471,6 +579,7 @@ export default function PdfSigner({
 
   const activeTypedFont = TYPED_FONTS.find((f) => f.id === selectedFontId) || TYPED_FONTS[0];
   const hasWorkspaceReady = isEnvelopeMode ? Boolean(envelopeSession) : Boolean(pdfFile);
+  const activeError = isEnvelopeMode ? envelopeError : actionError;
 
   return (
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
@@ -545,7 +654,11 @@ export default function PdfSigner({
               </div>
               {isEnvelopeMode && (
                 <p className="text-xs text-slate-500">
-                  Signing as <strong>{envelopeSession.name}</strong> ({envelopeSession.role_name} · {envelopeSession.email}) · SHA-256: <span className="font-mono">{String(envelopeSession.doc_hash || '').slice(0, 16)}…</span>
+                  Signing as <strong>{envelopeSession.name}</strong> ({envelopeSession.role_name} ·{' '}
+                  {envelopeSession.email}) · SHA-256:{' '}
+                  <span className="font-mono">
+                    {String(envelopeSession.doc_hash || '').slice(0, 16)}…
+                  </span>
                 </p>
               )}
             </div>
@@ -568,9 +681,10 @@ export default function PdfSigner({
             </div>
           </div>
 
-          {envelopeError && (
-            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700">
-              {envelopeError}
+          {activeError && (
+            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700 flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{activeError}</span>
             </div>
           )}
 
@@ -580,7 +694,7 @@ export default function PdfSigner({
               <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200">
                 <button
                   type="button"
-                  onClick={() => setSigMode('draw')}
+                  onClick={() => handleSigModeChange('draw')}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
                     sigMode === 'draw'
                       ? 'bg-white text-indigo-700 shadow-sm'
@@ -591,7 +705,7 @@ export default function PdfSigner({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSigMode('type')}
+                  onClick={() => handleSigModeChange('type')}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
                     sigMode === 'type'
                       ? 'bg-white text-indigo-700 shadow-sm'
@@ -602,7 +716,7 @@ export default function PdfSigner({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSigMode('upload')}
+                  onClick={() => handleSigModeChange('upload')}
                   className={`flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs font-semibold transition ${
                     sigMode === 'upload'
                       ? 'bg-white text-indigo-700 shadow-sm'
@@ -776,14 +890,22 @@ export default function PdfSigner({
                       readOnly={isEnvelopeMode}
                       onChange={(e) => updateFormField(field.id, { label: e.target.value })}
                       placeholder="Label"
-                      className="sm:col-span-3 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                      className={
+                        isEnvelopeMode
+                          ? 'sm:col-span-4 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800'
+                          : 'sm:col-span-3 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800'
+                      }
                     />
                     <input
                       type={field.type === 'date' ? 'date' : 'text'}
                       value={field.value}
                       onChange={(e) => updateFormField(field.id, { value: e.target.value })}
-                      placeholder="Field value..."
-                      className="sm:col-span-5 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                      placeholder={field.required ? 'Required value...' : 'Field value...'}
+                      className={
+                        isEnvelopeMode
+                          ? 'sm:col-span-8 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800'
+                          : 'sm:col-span-4 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800'
+                      }
                     />
                     {!isEnvelopeMode && (
                       <>
@@ -792,7 +914,7 @@ export default function PdfSigner({
                           value={field.x}
                           onChange={(e) => updateFormField(field.id, { x: Number(e.target.value) || 0 })}
                           title="X coordinate"
-                          className="sm:col-span-1 px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
+                          className="sm:col-span-2 px-2 py-1.5 bg-white border border-slate-300 rounded-md text-xs text-slate-800"
                         />
                         <input
                           type="number"
@@ -853,7 +975,9 @@ export default function PdfSigner({
               <span className="text-xs text-slate-500">
                 {isEnvelopeMode
                   ? 'Submission invalidates your magic link and records your IP/timestamp for the ECT Act certificate.'
-                  : `Signature and ${formFields.filter((f) => String(f.value || '').trim()).length} filled field(s) will be embedded on page ${pageIndex + 1}.`}
+                  : `Signature and ${
+                      formFields.filter((f) => String(f.value || '').trim()).length
+                    } filled field(s) will be embedded on page ${pageIndex + 1}.`}
               </span>
             )}
 
@@ -863,7 +987,7 @@ export default function PdfSigner({
               onClick={handleApplySignature}
               className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-semibold rounded-lg transition shadow-md shadow-indigo-600/20"
             >
-              <Download className="w-4 h-4" />
+              {isEnvelopeMode ? <Send className="w-4 h-4" /> : <Download className="w-4 h-4" />}
               <span>
                 {signing
                   ? isEnvelopeMode
