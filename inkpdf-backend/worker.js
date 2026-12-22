@@ -34,6 +34,14 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+async function sha256Hex(value) {
+  const bytes = new TextEncoder().encode(String(value));
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 // Verify Yoco Standard Webhooks HMAC-SHA256 signature using Web Crypto
 async function verifyYocoSignature(rawBody, headers, secret) {
   const webhookId = headers.get('webhook-id');
@@ -886,33 +894,36 @@ app.post('/api/envelopes', async (c) => {
 
     await client.query('BEGIN');
     const envRes = await client.query(
-	  `INSERT INTO envelopes (owner_id, title, doc_hash, routing_mode, status, expires_at, field_schema)
-	   VALUES ($1, $2, $3, $4, 'sent', $5, $6::jsonb)
-	   RETURNING id, title, status, routing_mode, expires_at, created_at`,
-	  [
-		payload.userId,
-		title,
-		docHash,
-		routingMode,
-		expiresAt ? expiresAt.toISOString() : null,
-		JSON.stringify(fieldSchema),
-	  ]
-	);
+      `INSERT INTO envelopes (owner_id, title, doc_hash, routing_mode, status, expires_at, field_schema)
+       VALUES ($1, $2, $3, $4, 'sent', $5, $6::jsonb)
+       RETURNING id, title, status, routing_mode, expires_at, created_at`,
+      [
+        payload.userId,
+        title,
+        docHash,
+        routingMode,
+        expiresAt ? expiresAt.toISOString() : null,
+        JSON.stringify(fieldSchema),
+      ]
+    );
     const envelope = envRes.rows[0];
 
     const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
     const insertedRecipients = [];
 
     for (const r of cleanRecipients) {
-      const token = generateSigningToken();
+      const rawToken = generateSigningToken();
+      const tokenHash = await sha256Hex(rawToken);
       const recRes = await client.query(
-        `INSERT INTO envelope_recipients (envelope_id, name, email, role_name, routing_order, status, signing_token, sent_at)
-         VALUES ($1, $2, $3, $4, $5, 'sent', $6, NOW())
+        `INSERT INTO envelope_recipients (
+           envelope_id, name, email, role_name, routing_order, access_token_hash, status, sent_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, 'sent', NOW())
          RETURNING id, name, email, role_name, routing_order, status`,
-        [envelope.id, r.name || r.email, r.email, r.role_name, r.routing_order, token]
+        [envelope.id, r.name || r.email, r.email, r.role_name, r.routing_order, tokenHash]
       );
       const rec = recRes.rows[0];
-      const signUrl = `${appBaseUrl}/sign/${encodeURIComponent(token)}`;
+      const signUrl = `${appBaseUrl}/sign/${encodeURIComponent(rawToken)}`;
 
       if (c.env.RESEND_API_KEY) {
         const fromAddr = c.env.EMAIL_FROM || 'noreply@inkpdf.co';
@@ -966,6 +977,7 @@ app.get('/api/envelopes/sign/:token', async (c) => {
 
   let client;
   try {
+    const tokenHash = await sha256Hex(token);
     client = await getDb(c.env);
     const res = await client.query(
       `SELECT r.id AS recipient_id,
@@ -974,7 +986,6 @@ app.get('/api/envelopes/sign/:token', async (c) => {
               r.role_name,
               r.routing_order,
               r.status AS recipient_status,
-              r.signed_values,
               e.id AS envelope_id,
               e.title,
               e.doc_hash,
@@ -984,9 +995,9 @@ app.get('/api/envelopes/sign/:token', async (c) => {
               e.field_schema
        FROM envelope_recipients r
        JOIN envelopes e ON e.id = r.envelope_id
-       WHERE r.signing_token = $1
+       WHERE TRIM(r.access_token_hash) = $1
        LIMIT 1`,
-      [token]
+      [tokenHash]
     );
     if (res.rows.length === 0) {
       return c.json({ error: 'Signing link not found or already used' }, 404);
@@ -1024,6 +1035,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
 
   let client;
   try {
+    const tokenHash = await sha256Hex(token);
     client = await getDb(c.env);
     await client.query('BEGIN');
 
@@ -1031,9 +1043,9 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
       `SELECT r.id, r.envelope_id, r.email, r.status, r.routing_order, e.routing_mode
        FROM envelope_recipients r
        JOIN envelopes e ON e.id = r.envelope_id
-       WHERE r.signing_token = $1
+       WHERE TRIM(r.access_token_hash) = $1
        FOR UPDATE`,
-      [token]
+      [tokenHash]
     );
     if (recRes.rows.length === 0) {
       await client.query('ROLLBACK');
@@ -1049,11 +1061,10 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
     await client.query(
       `UPDATE envelope_recipients
        SET status = 'signed',
-           signed_values = $1::jsonb,
            signed_at = NOW(),
-           signing_token = NULL
-       WHERE id = $2`,
-      [JSON.stringify(fieldValues), rec.id]
+           access_token_hash = NULL
+       WHERE id = $1`,
+      [rec.id]
     );
 
     const remainingRes = await client.query(
@@ -1080,6 +1091,8 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
         JSON.stringify({
           actorEmail: rec.email,
           envelopeCompleted,
+          fieldKeys: Object.keys(fieldValues),
+          fieldValues,
           ip: c.req.header('CF-Connecting-IP') || null,
         }),
       ]
