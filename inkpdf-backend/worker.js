@@ -886,18 +886,18 @@ app.post('/api/envelopes', async (c) => {
 
     await client.query('BEGIN');
     const envRes = await client.query(
-      `INSERT INTO envelopes (owner_id, title, subject, doc_hash, routing_mode, status, expires_at, field_schema, sent_at)
-       VALUES ($1, $2, $2, $3, $4, 'sent', $5, $6::jsonb, NOW())
-       RETURNING id, title, status, routing_mode, expires_at, created_at`,
-      [
-        payload.userId,
-        title,
-        docHash,
-        routingMode,
-        expiresAt ? expiresAt.toISOString() : null,
-        JSON.stringify(fieldSchema),
-      ]
-    );
+	  `INSERT INTO envelopes (owner_id, title, doc_hash, routing_mode, status, expires_at, field_schema, sent_at)
+	   VALUES ($1, $2, $3, $4, 'sent', $5, $6::jsonb, NOW())
+	   RETURNING id, title, status, routing_mode, expires_at, created_at`,
+	  [
+		payload.userId,
+		title,
+		docHash,
+		routingMode,
+		expiresAt ? expiresAt.toISOString() : null,
+		JSON.stringify(fieldSchema),
+	  ]
+	);
     const envelope = envRes.rows[0];
 
     const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
