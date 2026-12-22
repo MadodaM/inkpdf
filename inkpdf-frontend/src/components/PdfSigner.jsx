@@ -14,6 +14,8 @@ import {
   Lock,
   ShieldCheck,
   AlertCircle,
+  Users,
+  Copy,
 } from 'lucide-react';
 import { signPDF } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
@@ -38,6 +40,23 @@ function extractSigningToken(explicitToken) {
   return match ? decodeURIComponent(match[1]) : null;
 }
 
+function resolveAuthToken(explicitToken) {
+  if (explicitToken) return String(explicitToken);
+  if (typeof window === 'undefined') return '';
+  for (const key of ['inkpdf_token', 'auth_token', 'token', 'access_token']) {
+    const val = window.localStorage?.getItem(key);
+    if (val) return val;
+  }
+  return '';
+}
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
 function renderTypedSignatureToPng(text, fontCss, inkColor = '#1e1b4b') {
   const canvas = document.createElement('canvas');
   canvas.width = 500;
@@ -59,7 +78,24 @@ function renderTypedSignatureToPng(text, fontCss, inkColor = '#1e1b4b') {
   return canvas.toDataURL('image/png');
 }
 
-function loadImageToPng(dataUrl, signal) {
+function removeLightBackground(ctx, width, height, threshold = 195) {
+  const imgData = ctx.getImageData(0, 0, width, height);
+  const data = imgData.data;
+  for (let i = 0; i < data.length; i += 4) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    const minChannel = Math.min(r, g, b);
+    const maxChannel = Math.max(r, g, b);
+    // Treat low-saturation bright/grey paper pixels as transparent
+    if (minChannel >= threshold && maxChannel - minChannel <= 28) {
+      data[i + 3] = 0;
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+function loadImageToPng(dataUrl, signal, { cleanPaperBg = false } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error('Signature load cancelled.'));
@@ -105,6 +141,9 @@ function loadImageToPng(dataUrl, signal) {
       const dy = (canvas.height - drawH) / 2;
 
       ctx.drawImage(img, dx, dy, drawW, drawH);
+      if (cleanPaperBg) {
+        removeLightBackground(ctx, canvas.width, canvas.height);
+      }
       resolve(canvas.toDataURL('image/png'));
     };
 
@@ -127,6 +166,8 @@ async function dataUrlToUint8Array(dataUrl) {
 export default function PdfSigner({
   initialFile = null,
   signingToken: propSigningToken = null,
+  authToken: propAuthToken = '',
+  onEnvelopeCreated,
   onOperationComplete,
   onQuotaExceeded,
   onRequireAuth,
@@ -134,10 +175,23 @@ export default function PdfSigner({
 }) {
   const signingToken = extractSigningToken(propSigningToken);
   const isEnvelopeMode = Boolean(signingToken);
+  const authToken = resolveAuthToken(propAuthToken);
 
   const [pdfFile, setPdfFile] = useState(null);
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
+
+  // Multi-sign envelope builder state (owner dispatch)
+  const [builderOpen, setBuilderOpen] = useState(false);
+  const [envelopeTitle, setEnvelopeTitle] = useState('');
+  const [routingMode, setRoutingMode] = useState('sequential');
+  const [expiresAt, setExpiresAt] = useState('');
+  const [recipients, setRecipients] = useState([
+    { name: '', email: '', role_name: 'signer', routing_order: 1 },
+    { name: '', email: '', role_name: 'approver', routing_order: 2 },
+  ]);
+  const [creatingEnvelope, setCreatingEnvelope] = useState(false);
+  const [createdEnvelope, setCreatedEnvelope] = useState(null);
 
   // Tier 6 envelope magic-link state
   const [envelopeSession, setEnvelopeSession] = useState(null);
@@ -158,6 +212,7 @@ export default function PdfSigner({
   // Uploaded signature image state
   const [uploadedSigDataUrl, setUploadedSigDataUrl] = useState('');
   const [uploadedSigName, setUploadedSigName] = useState('');
+  const [cleanPaperBg, setCleanPaperBg] = useState(true);
 
   // Placement & Fill & Sign fields
   const [pageIndex, setPageIndex] = useState(0);
@@ -290,7 +345,9 @@ export default function PdfSigner({
 
     try {
       setActionError('');
+      setCreatedEnvelope(null);
       setFileName(file.name);
+      setEnvelopeTitle((prev) => prev || file.name.replace(/\.pdf$/i, ''));
       setPdfFile(file);
       const buffer = await file.arrayBuffer();
       setPdfBytes(new Uint8Array(buffer));
@@ -415,6 +472,101 @@ export default function PdfSigner({
     setFormFields((prev) => prev.filter((f) => f.id !== id));
   };
 
+  const updateRecipient = (idx, patch) => {
+    setRecipients((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
+  };
+
+  const addRecipient = () => {
+    setRecipients((prev) => [
+      ...prev,
+      { name: '', email: '', role_name: 'signer', routing_order: prev.length + 1 },
+    ]);
+  };
+
+  const removeRecipient = (idx) => {
+    setRecipients((prev) => (prev.length <= 1 ? prev : prev.filter((_, i) => i !== idx)));
+  };
+
+  const handleCreateEnvelope = async () => {
+    if (creatingEnvelope) return;
+    setActionError('');
+    setCreatedEnvelope(null);
+
+    if (!pdfBytes) {
+      setActionError('Upload a PDF before creating a multi-signer envelope.');
+      return;
+    }
+
+    const cleanedRecipients = recipients
+      .map((r, i) => ({
+        name: String(r.name || '').trim(),
+        email: String(r.email || '').trim(),
+        role_name: String(r.role_name || 'signer').trim() || 'signer',
+        routing_order: Math.max(1, Number(r.routing_order) || i + 1),
+      }))
+      .filter((r) => r.email);
+
+    if (cleanedRecipients.length < 2) {
+      setActionError('Add at least 2 valid recipient email addresses for multi-sign.');
+      return;
+    }
+
+    if (!authToken) {
+      onRequireAuth?.();
+      setActionError('Sign in required to create and send an envelope.');
+      return;
+    }
+
+    setCreatingEnvelope(true);
+    try {
+      const docHash = await sha256Hex(pdfBytes);
+      const res = await fetch(`${API_BASE}/api/envelopes`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          title: (envelopeTitle || fileName || 'Document').trim().replace(/\.pdf$/i, ''),
+          doc_hash: docHash,
+          routing_mode: routingMode,
+          expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
+          recipients: cleanedRecipients,
+          field_schema: [
+            {
+              id: 'sig-primary',
+              type: 'signature',
+              label: 'Signature',
+              required: true,
+              page: Number(pageIndex) + 1,
+              x: Number(sigX) || 100,
+              y: Number(sigY) || 100,
+              w: Number(sigWidth) || 160,
+              h: Number(sigHeight) || 70,
+            },
+            ...formFields,
+          ],
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        onRequireAuth?.();
+        throw new Error(data.error || 'Session expired. Please sign in again.');
+      }
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to create envelope (${res.status}).`);
+      }
+
+      setCreatedEnvelope(data.envelope || data);
+      onEnvelopeCreated?.(data);
+    } catch (err) {
+      setActionError(err.message || 'Unable to create envelope.');
+    } finally {
+      setCreatingEnvelope(false);
+    }
+  };
+
   const resolveSignaturePngDataUrl = async () => {
     if (sigMode === 'draw') {
       if (!hasDrawnSignature || !sigCanvasRef.current) return null;
@@ -431,7 +583,7 @@ export default function PdfSigner({
       imageAbortRef.current?.abort();
       const controller = new AbortController();
       imageAbortRef.current = controller;
-      return loadImageToPng(uploadedSigDataUrl, controller.signal);
+      return loadImageToPng(uploadedSigDataUrl, controller.signal, { cleanPaperBg });
     }
 
     return null;
@@ -597,16 +749,31 @@ export default function PdfSigner({
           <p className="text-sm text-slate-600">
             {isEnvelopeMode
               ? 'Complete your assigned fields and submit your signature under ECT Act audit logging.'
-              : 'Draw, type, or upload a signature and fill form fields securely in the browser.'}
+              : 'Draw, type, or upload a signature, or dispatch a multi-signer envelope.'}
           </p>
         </div>
 
         {!isEnvelopeMode && (
-          <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
-            <Upload className="w-4 h-4" />
-            <span>Upload PDF</span>
-            <input type="file" accept="application/pdf" onChange={handleFileUpload} className="hidden" />
-          </label>
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              onClick={() => setBuilderOpen((v) => !v)}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold border transition ${
+                builderOpen
+                  ? 'bg-indigo-50 text-indigo-700 border-indigo-300'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              <Users className="w-4 h-4" />
+              <span>{builderOpen ? 'Hide Multi-Sign' : 'Send Multi-Sign'}</span>
+            </button>
+
+            <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
+              <Upload className="w-4 h-4" />
+              <span>Upload PDF</span>
+              <input type="file" accept="application/pdf" onChange={handleFileUpload} className="hidden" />
+            </label>
+          </div>
         )}
       </div>
 
@@ -640,7 +807,7 @@ export default function PdfSigner({
           <FileText className="w-10 h-10 mb-2 text-indigo-400" />
           <p className="text-sm font-medium text-slate-700">No PDF document loaded</p>
           <p className="text-xs text-slate-500 mt-1">
-            Upload a PDF above to fill fields and attach your signature
+            Upload a PDF above to sign locally or dispatch a multi-signer envelope
           </p>
         </div>
       ) : (
@@ -685,6 +852,141 @@ export default function PdfSigner({
             <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700 flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>{activeError}</span>
+            </div>
+          )}
+
+          {/* Multi-Sign Envelope Builder */}
+          {!isEnvelopeMode && builderOpen && (
+            <div className="bg-white p-4 rounded-xl border border-indigo-200 shadow-sm space-y-4">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-700">
+                  Create Multi-Signer Envelope
+                </h3>
+                <button
+                  type="button"
+                  onClick={addRecipient}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition"
+                >
+                  <Plus className="w-3.5 h-3.5" /> Add Recipient
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+                <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                  Envelope Title
+                  <input
+                    type="text"
+                    value={envelopeTitle}
+                    onChange={(e) => setEnvelopeTitle(e.target.value)}
+                    placeholder="e.g. Service Agreement"
+                    className="px-3 py-2 border border-slate-300 rounded-lg text-slate-800 bg-white"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                  Routing Mode
+                  <select
+                    value={routingMode}
+                    onChange={(e) => setRoutingMode(e.target.value)}
+                    className="px-3 py-2 border border-slate-300 rounded-lg text-slate-800 bg-white"
+                  >
+                    <option value="sequential">Sequential (ordered turns)</option>
+                    <option value="parallel">Parallel (all at once)</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-slate-600 font-medium">
+                  Expires At (optional)
+                  <input
+                    type="datetime-local"
+                    value={expiresAt}
+                    onChange={(e) => setExpiresAt(e.target.value)}
+                    className="px-3 py-2 border border-slate-300 rounded-lg text-slate-800 bg-white"
+                  />
+                </label>
+              </div>
+
+              <div className="space-y-2">
+                {recipients.map((rec, idx) => (
+                  <div
+                    key={idx}
+                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs"
+                  >
+                    <input
+                      type="text"
+                      value={rec.name}
+                      onChange={(e) => updateRecipient(idx, { name: e.target.value })}
+                      placeholder="Recipient name"
+                      className="sm:col-span-3 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
+                    />
+                    <input
+                      type="email"
+                      value={rec.email}
+                      onChange={(e) => updateRecipient(idx, { email: e.target.value })}
+                      placeholder="email@example.com"
+                      className="sm:col-span-4 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
+                    />
+                    <input
+                      type="text"
+                      value={rec.role_name}
+                      onChange={(e) => updateRecipient(idx, { role_name: e.target.value })}
+                      placeholder="Role (signer)"
+                      className="sm:col-span-2 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
+                    />
+                    <input
+                      type="number"
+                      min={1}
+                      value={rec.routing_order}
+                      onChange={(e) =>
+                        updateRecipient(idx, { routing_order: Math.max(1, Number(e.target.value) || 1) })
+                      }
+                      title="Routing order"
+                      className="sm:col-span-2 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => removeRecipient(idx)}
+                      disabled={recipients.length <= 1}
+                      aria-label="Remove recipient"
+                      className="sm:col-span-1 flex items-center justify-center p-1.5 text-slate-500 hover:text-rose-600 disabled:opacity-40"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex items-center justify-between gap-3 flex-wrap pt-2 border-t border-slate-100">
+                <span className="text-xs text-slate-500">
+                  Dispatches signing invites via `/api/envelopes` and logs audit metadata.
+                </span>
+                <button
+                  type="button"
+                  disabled={creatingEnvelope}
+                  onClick={handleCreateEnvelope}
+                  className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold transition"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>{creatingEnvelope ? 'Dispatching...' : 'Create & Send Envelope'}</span>
+                </button>
+              </div>
+
+              {createdEnvelope && (
+                <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold">
+                      Envelope created: {createdEnvelope.id || createdEnvelope.envelope_id || 'OK'}
+                    </span>
+                    {createdEnvelope.id && (
+                      <button
+                        type="button"
+                        onClick={() => navigator.clipboard?.writeText(String(createdEnvelope.id))}
+                        className="inline-flex items-center gap-1 text-emerald-800 hover:underline"
+                      >
+                        <Copy className="w-3 h-3" /> Copy ID
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -735,6 +1037,18 @@ export default function PdfSigner({
                 >
                   <Eraser className="w-3.5 h-3.5" /> Clear
                 </button>
+              )}
+
+              {sigMode === 'upload' && (
+                <label className="inline-flex items-center gap-1.5 text-xs text-slate-700 font-medium cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cleanPaperBg}
+                    onChange={(e) => setCleanPaperBg(e.target.checked)}
+                    className="rounded border-slate-300 text-indigo-600"
+                  />
+                  <span>Clean paper background</span>
+                </label>
               )}
             </div>
 
