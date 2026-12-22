@@ -15,6 +15,7 @@ import path from 'node:path';
 import pool from './db.js';
 import { sendPaymentReceiptEmail, sendPopiaErasureCertificate } from './emailService.js';
 import { createSyncRouter } from './Routes/sync.js';
+import { createEnvelopesRouter } from './Routes/envelopes.js';
 
 dotenv.config();
 
@@ -372,6 +373,17 @@ app.use(
     pool,
     requireAuth: requireSyncAuth,
     requireProSync: requirePro('tier4_sync'),
+  })
+);
+
+// --- TIER 6 MULTI-SIGNER ROUTING & TEMPLATES ---
+app.use(
+  '/api/envelopes',
+  createEnvelopesRouter({
+    pool,
+    requireAuth: requireSyncAuth,
+    requirePro,
+    sendSigningInviteEmail: null, // Plug in emailService.js sender when ready
   })
 );
 
@@ -908,6 +920,8 @@ app.delete('/api/account', authenticateToken, async (req, res) => {
     await client.query('BEGIN');
     const userId = req.user.userId;
 
+    await client.query('DELETE FROM envelopes WHERE owner_id = $1', [userId]);
+    await client.query('DELETE FROM signing_templates WHERE owner_id = $1', [userId]);
     await client.query('DELETE FROM cloud_oauth_tokens WHERE user_id = $1', [userId]);
     await client.query('DELETE FROM synced_documents WHERE user_id = $1', [userId]);
     await client.query('DELETE FROM subscriptions WHERE user_id = $1', [userId]);
