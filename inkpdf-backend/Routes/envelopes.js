@@ -9,6 +9,17 @@ function generateRawToken() {
   return crypto.randomBytes(32).toString('base64url');
 }
 
+function resolveAppOrigin(req) {
+  const configured = (process.env.APP_ORIGIN || process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .find(Boolean);
+  if (configured) return configured.replace(/\/+$/, '');
+  if (process.env.NODE_ENV === 'production') return 'https://inkpdf.co';
+  const reqOrigin = req?.headers?.origin;
+  return reqOrigin ? String(reqOrigin).replace(/\/+$/, '') : 'http://localhost:5173';
+}
+
 export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigningInviteEmail }) {
   const router = express.Router();
 
@@ -44,7 +55,7 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
     res.json({ templates: rows });
   });
 
-  // --- ENVELOPES: CREATE & SEND (Auth + Pro) ---
+  // --- ENVELOPES: CREATE, SEND, VOID & REMIND (Auth + Pro) ---
 
   router.post('/', requireAuth, requirePro('tier6_envelopes'), async (req, res) => {
     const ownerId = req.user.userId ?? req.user.id;
@@ -128,7 +139,7 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
   router.post('/:id/send', requireAuth, requirePro('tier6_envelopes'), async (req, res) => {
     const ownerId = req.user.userId ?? req.user.id;
     const envelopeId = req.params.id;
-    const appOrigin = process.env.NODE_ENV === 'production' ? 'https://inkpdf.co' : 'http://localhost:5173';
+    const appOrigin = resolveAppOrigin(req);
 
     const client = await pool.connect();
     const pendingEmails = [];
@@ -176,6 +187,8 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
           recipientName: r.name,
           envelopeTitle: envelope.title,
           signUrl: `${appOrigin}/sign/${rawToken}`,
+          expiresAt: envelope.expires_at,
+          isReminder: false,
         });
       }
 
@@ -187,7 +200,12 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
       await client.query(
         `INSERT INTO envelope_audit_events (envelope_id, event_type, ip_address, user_agent, meta)
          VALUES ($1, 'sent', $2, $3, $4::jsonb)`,
-        [envelopeId, req.ip || null, req.headers['user-agent'] || null, JSON.stringify({ routingOrder: targetOrder, count: pendingEmails.length })]
+        [
+          envelopeId,
+          req.ip || null,
+          req.headers['user-agent'] || null,
+          JSON.stringify({ routingOrder: targetOrder, count: pendingEmails.length }),
+        ]
       );
 
       await client.query('COMMIT');
@@ -199,7 +217,6 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
       client.release();
     }
 
-    // Dispatch emails outside the DB transaction
     if (sendSigningInviteEmail) {
       for (const mail of pendingEmails) {
         sendSigningInviteEmail(mail).catch((err) => console.error('Signing invite email failed:', err));
@@ -207,6 +224,139 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
     }
 
     res.json({ sent: true, dispatchedCount: pendingEmails.length });
+  });
+
+  // Void an in-flight envelope and invalidate active magic links
+  router.post('/:id/void', requireAuth, requirePro('tier6_envelopes'), async (req, res) => {
+    const ownerId = req.user.userId ?? req.user.id;
+    const envelopeId = req.params.id;
+    const reason = String(req.body?.reason || '').trim().slice(0, 300);
+
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+
+      const envRes = await client.query(
+        `SELECT id, status FROM envelopes WHERE id = $1 AND owner_id = $2 FOR UPDATE`,
+        [envelopeId, ownerId]
+      );
+      if (envRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Envelope not found.' });
+      }
+
+      const currentStatus = envRes.rows[0].status;
+      if (currentStatus === 'completed' || currentStatus === 'voided') {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: `Cannot void envelope in status '${currentStatus}'.` });
+      }
+
+      await client.query(
+        `UPDATE envelopes SET status = 'voided', updated_at = NOW() WHERE id = $1`,
+        [envelopeId]
+      );
+      await client.query(
+        `UPDATE envelope_recipients SET access_token_hash = NULL WHERE envelope_id = $1`,
+        [envelopeId]
+      );
+      await client.query(
+        `INSERT INTO envelope_audit_events (envelope_id, event_type, ip_address, user_agent, meta)
+         VALUES ($1, 'voided', $2, $3, $4::jsonb)`,
+        [envelopeId, req.ip || null, req.headers['user-agent'] || null, JSON.stringify({ reason })]
+      );
+
+      await client.query('COMMIT');
+      res.json({ voided: true, envelopeId });
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error('Void envelope error:', err);
+      res.status(500).json({ error: 'Failed to void envelope.' });
+    } finally {
+      client.release();
+    }
+  });
+
+  // Re-issue a fresh magic link and send a reminder to active recipients (capped at 3)
+  router.post('/:id/remind', requireAuth, requirePro('tier6_envelopes'), async (req, res) => {
+    const ownerId = req.user.userId ?? req.user.id;
+    const envelopeId = req.params.id;
+    const appOrigin = resolveAppOrigin(req);
+
+    const client = await pool.connect();
+    const reminderEmails = [];
+
+    try {
+      await client.query('BEGIN');
+
+      const envRes = await client.query(
+        `SELECT * FROM envelopes WHERE id = $1 AND owner_id = $2 FOR UPDATE`,
+        [envelopeId, ownerId]
+      );
+      if (envRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return res.status(404).json({ error: 'Envelope not found.' });
+      }
+
+      const envelope = envRes.rows[0];
+      if (!['sent', 'in_progress'].includes(envelope.status)) {
+        await client.query('ROLLBACK');
+        return res.status(409).json({ error: `Cannot send reminders for envelope in status '${envelope.status}'.` });
+      }
+      if (envelope.expires_at && new Date(envelope.expires_at).getTime() < Date.now()) {
+        await client.query('ROLLBACK');
+        return res.status(410).json({ error: 'Envelope has expired.' });
+      }
+
+      const recRes = await client.query(
+        `SELECT * FROM envelope_recipients
+          WHERE envelope_id = $1
+            AND status IN ('sent', 'viewed')
+            AND reminder_count < 3
+          FOR UPDATE`,
+        [envelopeId]
+      );
+
+      for (const r of recRes.rows) {
+        const rawToken = generateRawToken();
+        await client.query(
+          `UPDATE envelope_recipients
+              SET access_token_hash = $2,
+                  reminder_count = reminder_count + 1,
+                  last_reminded_at = NOW()
+            WHERE id = $1`,
+          [r.id, hashToken(rawToken)]
+        );
+        await client.query(
+          `INSERT INTO envelope_audit_events (envelope_id, recipient_id, event_type, ip_address, user_agent, meta)
+           VALUES ($1, $2, 'reminded', $3, $4, $5::jsonb)`,
+          [envelopeId, r.id, req.ip || null, req.headers['user-agent'] || null, JSON.stringify({ reminderNumber: r.reminder_count + 1 })]
+        );
+        reminderEmails.push({
+          toEmail: r.email,
+          recipientName: r.name,
+          envelopeTitle: envelope.title,
+          signUrl: `${appOrigin}/sign/${rawToken}`,
+          expiresAt: envelope.expires_at,
+          isReminder: true,
+        });
+      }
+
+      await client.query('COMMIT');
+    } catch (err) {
+      await client.query('ROLLBACK').catch(() => {});
+      console.error('Remind envelope error:', err);
+      return res.status(500).json({ error: 'Failed to dispatch reminders.' });
+    } finally {
+      client.release();
+    }
+
+    if (sendSigningInviteEmail) {
+      for (const mail of reminderEmails) {
+        sendSigningInviteEmail(mail).catch((err) => console.error('Reminder email failed:', err));
+      }
+    }
+
+    res.json({ reminded: true, dispatchedCount: reminderEmails.length });
   });
 
   // --- PUBLIC SIGNER MAGIC-LINK ROUTES (No JWT required) ---
@@ -225,6 +375,9 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
     if (rows.length === 0) return res.status(404).json({ error: 'Invalid or expired signing link.' });
     const row = rows[0];
 
+    if (['voided', 'completed'].includes(row.envelope_status)) {
+      return res.status(410).json({ error: `This envelope is ${row.envelope_status}.` });
+    }
     if (row.expires_at && new Date(row.expires_at).getTime() < Date.now()) {
       return res.status(410).json({ error: 'This signing link has expired.' });
     }
@@ -247,7 +400,7 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
   router.post('/sign/:token/submit', async (req, res) => {
     const tokenHash = hashToken(req.params.token);
     const { fieldValues = {} } = req.body || {};
-    const appOrigin = process.env.NODE_ENV === 'production' ? 'https://inkpdf.co' : 'http://localhost:5173';
+    const appOrigin = resolveAppOrigin(req);
 
     const client = await pool.connect();
     const nextEmails = [];
@@ -257,7 +410,7 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
       await client.query('BEGIN');
 
       const { rows } = await client.query(
-        `SELECT r.*, e.title, e.doc_hash, e.signed_values, e.status AS envelope_status
+        `SELECT r.*, e.title, e.doc_hash, e.signed_values, e.status AS envelope_status, e.expires_at
            FROM envelope_recipients r
            JOIN envelopes e ON e.id = r.envelope_id
           WHERE r.access_token_hash = $1
@@ -271,6 +424,14 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
       }
 
       const rec = rows[0];
+      if (['voided', 'completed'].includes(rec.envelope_status)) {
+        await client.query('ROLLBACK');
+        return res.status(410).json({ error: `This envelope is ${rec.envelope_status}.` });
+      }
+      if (rec.expires_at && new Date(rec.expires_at).getTime() < Date.now()) {
+        await client.query('ROLLBACK');
+        return res.status(410).json({ error: 'This signing link has expired.' });
+      }
       if (rec.status === 'signed') {
         await client.query('ROLLBACK');
         return res.status(409).json({ error: 'You have already signed this document.' });
@@ -291,10 +452,16 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
       await client.query(
         `INSERT INTO envelope_audit_events (envelope_id, recipient_id, event_type, ip_address, user_agent, doc_hash_before, meta)
          VALUES ($1, $2, 'signed', $3, $4, $5, $6::jsonb)`,
-        [rec.envelope_id, rec.id, req.ip || null, req.headers['user-agent'] || null, rec.doc_hash, JSON.stringify({ fieldsCount: Object.keys(fieldValues).length })]
+        [
+          rec.envelope_id,
+          rec.id,
+          req.ip || null,
+          req.headers['user-agent'] || null,
+          rec.doc_hash,
+          JSON.stringify({ fieldsCount: Object.keys(fieldValues).length }),
+        ]
       );
 
-      // Check if current routing_order still has unsigned recipients
       const sameOrderLeft = await client.query(
         `SELECT COUNT(*) FROM envelope_recipients
           WHERE envelope_id = $1 AND routing_order = $2 AND status IN ('pending', 'sent', 'viewed')`,
@@ -327,10 +494,11 @@ export function createEnvelopesRouter({ pool, requireAuth, requirePro, sendSigni
               recipientName: nr.name,
               envelopeTitle: rec.title,
               signUrl: `${appOrigin}/sign/${rawToken}`,
+              expiresAt: rec.expires_at,
+              isReminder: false,
             });
           }
         } else {
-          // All recipients finished
           envelopeCompleted = true;
           await client.query(
             `UPDATE envelopes SET status = 'completed', completed_at = NOW(), updated_at = NOW() WHERE id = $1`,

@@ -13,7 +13,11 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import pool from './db.js';
-import { sendPaymentReceiptEmail, sendPopiaErasureCertificate } from './emailService.js';
+import {
+  sendPaymentReceiptEmail,
+  sendPopiaErasureCertificate,
+  sendSigningInviteEmail,
+} from './emailService.js';
 import { createSyncRouter } from './Routes/sync.js';
 import { createEnvelopesRouter } from './Routes/envelopes.js';
 
@@ -383,7 +387,7 @@ app.use(
     pool,
     requireAuth: requireSyncAuth,
     requirePro,
-    sendSigningInviteEmail: null, // Plug in emailService.js sender when ready
+    sendSigningInviteEmail,
   })
 );
 
