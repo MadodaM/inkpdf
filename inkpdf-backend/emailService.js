@@ -26,6 +26,38 @@ function isSafeHttpUrl(url) {
   }
 }
 
+function isValidEmail(value) {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(value || '').trim());
+}
+
+function resolveSenderDisplayName({ senderName, senderCompany, fallbackEmail, env }) {
+  const trimmedName = String(senderName || '').trim();
+  if (trimmedName && !isValidEmail(trimmedName)) {
+    return trimmedName;
+  }
+
+  const trimmedCompany = String(senderCompany || env?.SENDER_COMPANY || env?.BRAND_COMPANY || '').trim();
+  if (trimmedCompany) {
+    return trimmedCompany;
+  }
+
+  if (trimmedName) {
+    return trimmedName;
+  }
+
+  const fallback = String(fallbackEmail || '').trim();
+  if (fallback) {
+    return fallback;
+  }
+
+  return 'InkPDF';
+}
+
+function normalizeReplyTo(replyTo) {
+  const clean = String(replyTo || '').trim();
+  return isValidEmail(clean) ? clean : undefined;
+}
+
 /**
  * Sends a ZAR payment receipt after a successful Yoco / Walletdoc transaction.
  */
@@ -44,13 +76,18 @@ export async function sendPaymentReceiptEmail({
   if (!toEmail || !apiKey) return;
 
   const resend = getResendClient(apiKey);
+  const resolvedSenderName = resolveSenderDisplayName({
+    senderName,
+    senderCompany,
+    env,
+  });
   const template = buildPaymentReceiptEmail({
     toEmail,
     transactionId,
     reference,
     amountZar,
     planName,
-    senderName,
+    senderName: resolvedSenderName,
     senderCompany,
     logoUrl: logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL,
   });
@@ -89,11 +126,16 @@ export async function sendPopiaErasureCertificate({
     deletedAt instanceof Date ? deletedAt.toISOString() : new Date(deletedAt).toISOString();
 
   const resend = getResendClient(apiKey);
+  const resolvedSenderName = resolveSenderDisplayName({
+    senderName,
+    senderCompany,
+    env,
+  });
   const template = buildPopiaErasureCertificateEmail({
     toEmail,
     certificateId,
     formattedDate,
-    senderName,
+    senderName: resolvedSenderName,
     senderCompany,
     logoUrl: logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL,
   });
@@ -124,6 +166,7 @@ export async function sendSigningInviteEmail({
   routingMode,
   senderName,
   senderCompany,
+  replyTo,
   logoUrl,
   isReminder = false,
   env,
@@ -137,11 +180,18 @@ export async function sendSigningInviteEmail({
 
   const resend = getResendClient(apiKey);
   const resolvedLogo = logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL;
+  const resolvedSenderName = resolveSenderDisplayName({
+    senderName,
+    senderCompany,
+    fallbackEmail: replyTo,
+    env,
+  });
+  const resolvedReplyTo = normalizeReplyTo(replyTo);
 
   const template = isReminder
     ? buildTurnReminderEmail({
         recipientName: recipientName || toEmail,
-        senderName,
+        senderName: resolvedSenderName,
         senderCompany,
         documentTitle: envelopeTitle || 'Document',
         signingUrl: signUrl,
@@ -149,7 +199,7 @@ export async function sendSigningInviteEmail({
       })
     : buildSigningInviteEmail({
         recipientName: recipientName || toEmail,
-        senderName,
+        senderName: resolvedSenderName,
         senderCompany,
         documentTitle: envelopeTitle || 'Document',
         signingUrl: signUrl,
@@ -158,13 +208,18 @@ export async function sendSigningInviteEmail({
         logoUrl: resolvedLogo,
       });
 
-  const { data, error } = await resend.emails.send({
+  const payload = {
     from: getFromAddress(env?.EMAIL_FROM),
     to: [toEmail],
     subject: template.subject,
     html: template.html,
     text: template.text,
-  });
+  };
+  if (resolvedReplyTo) {
+    payload.reply_to = resolvedReplyTo;
+  }
+
+  const { data, error } = await resend.emails.send(payload);
 
   if (error) {
     console.error('Failed to send signing invite email:', error);
@@ -184,6 +239,7 @@ export async function sendEnvelopeCompletedEmail({
   statusUrl,
   senderName,
   senderCompany,
+  replyTo,
   logoUrl,
   attachments,
   env,
@@ -196,9 +252,17 @@ export async function sendEnvelopeCompletedEmail({
   }
 
   const resend = getResendClient(apiKey);
+  const resolvedSenderName = resolveSenderDisplayName({
+    senderName,
+    senderCompany,
+    fallbackEmail: replyTo,
+    env,
+  });
+  const resolvedReplyTo = normalizeReplyTo(replyTo);
+
   const template = buildEnvelopeCompletedEmail({
     recipientName: recipientName || toEmail,
-    senderName,
+    senderName: resolvedSenderName,
     senderCompany,
     documentTitle: envelopeTitle || 'Document',
     envelopeId,
@@ -214,6 +278,9 @@ export async function sendEnvelopeCompletedEmail({
     html: template.html,
     text: template.text,
   };
+  if (resolvedReplyTo) {
+    payload.reply_to = resolvedReplyTo;
+  }
   if (Array.isArray(attachments) && attachments.length > 0) {
     payload.attachments = attachments;
   }

@@ -1430,6 +1430,7 @@ app.post('/api/envelopes', async (c) => {
   let expiresAt = null;
   let recipients = [];
   let fieldSchema = [];
+  let senderNameInput = '';
 
   const reqCt = (c.req.header('Content-Type') || '').toLowerCase();
   if (reqCt.includes('multipart/form-data')) {
@@ -1449,6 +1450,7 @@ app.post('/api/envelopes', async (c) => {
     expiresAt = parsed?.expires_at ? new Date(parsed.expires_at) : null;
     recipients = Array.isArray(parsed?.recipients) ? parsed.recipients : [];
     fieldSchema = Array.isArray(parsed?.field_schema) ? parsed.field_schema : [];
+    senderNameInput = String(parsed?.sender_name || '').trim();
 
     if (file && typeof file.arrayBuffer === 'function') {
       if (typeof file.size === 'number' && file.size > MAX_FINAL_PDF_BYTES) {
@@ -1477,6 +1479,7 @@ app.post('/api/envelopes', async (c) => {
     expiresAt = body?.expires_at ? new Date(body.expires_at) : null;
     recipients = Array.isArray(body?.recipients) ? body.recipients : [];
     fieldSchema = Array.isArray(body?.field_schema) ? body.field_schema : [];
+    senderNameInput = String(body?.sender_name || '').trim();
   }
 
   if (!title || !docHash) {
@@ -1549,7 +1552,7 @@ app.post('/api/envelopes', async (c) => {
     }
 
     const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
-    const senderEmail = String(payload.email || '').trim();
+    const senderName = senderNameInput || payload.name || payload.email;
     const senderCompany = c.env.SENDER_COMPANY || c.env.BRAND_COMPANY || 'InkPDF';
     const insertedRecipients = [];
 
@@ -1574,8 +1577,9 @@ app.post('/api/envelopes', async (c) => {
         signUrl,
         expiresAt: expiresAt ? expiresAt.toISOString() : null,
         routingMode,
-        senderName: senderEmail,
+        senderName,
         senderCompany,
+        replyTo: payload.email,
         logoUrl: c.env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
         isReminder: false,
         env: c.env,
@@ -1946,6 +1950,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
               statusUrl: portalUrl,
               senderName: metaRow?.owner_email || '',
               senderCompany,
+              replyTo: metaRow?.owner_email,
               logoUrl: c.env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
               attachments: finalAttachments,
               env: c.env,
