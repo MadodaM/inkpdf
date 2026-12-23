@@ -20,6 +20,7 @@ import {
   RefreshCw,
   ChevronDown,
   ChevronUp,
+  MapPin,
 } from 'lucide-react';
 import { signPDF } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
@@ -390,10 +391,24 @@ export default function PdfSigner({
 
   // Placement & Fill & Sign fields
   const [pageIndex, setPageIndex] = useState(0);
-  const [sigX, setSigX] = useState(100);
-  const [sigY, setSigY] = useState(100);
+  const [sigX, setSigX] = useState(107);
+  const [sigY, setSigY] = useState(185);
   const [sigWidth, setSigWidth] = useState(160);
   const [sigHeight, setSigHeight] = useState(70);
+
+  // Interactive pin placement state (PDF points, bottom-left origin)
+  const [numPages, setNumPages] = useState(1);
+  const [pdfScale, setPdfScale] = useState(1.1);
+  const [pdfPageSize, setPdfPageSize] = useState({ width: 595, height: 842 });
+  const [pinPlacement, setPinPlacement] = useState({
+    page: 1,
+    xRatio: 0.18,
+    yRatio: 0.78,
+    pdfX: 107,
+    pdfY: 185,
+  });
+  const [recipientPins, setRecipientPins] = useState({});
+  const [activePinRecipientIdx, setActivePinRecipientIdx] = useState(0);
 
   // Fillable form / text fields
   const [formFields, setFormFields] = useState([
@@ -418,6 +433,8 @@ export default function PdfSigner({
 
   const sigCanvasRef = useRef(null);
   const imageAbortRef = useRef(null);
+  const pdfPreviewCanvasRef = useRef(null);
+  const pdfContainerRef = useRef(null);
 
   useEffect(() => {
     setSuccess(false);
@@ -429,6 +446,86 @@ export default function PdfSigner({
       imageAbortRef.current?.abort();
     };
   }, []);
+
+  // Render active PDF page on the pin-drop preview canvas when pdfjsLib is available
+  useEffect(() => {
+    let cancelled = false;
+    async function renderPreviewPage() {
+      if (!pdfBytes || !pdfPreviewCanvasRef.current) return;
+      const pdfjsLib = typeof window !== 'undefined' ? window.pdfjsLib : null;
+      if (!pdfjsLib?.getDocument) return;
+
+      try {
+        const loadingTask = pdfjsLib.getDocument({ data: pdfBytes.slice() });
+        const doc = await loadingTask.promise;
+        if (cancelled) return;
+        setNumPages(doc.numPages || 1);
+
+        const safePage = Math.min(Math.max(1, Number(pageIndex) + 1), doc.numPages || 1);
+        const page = await doc.getPage(safePage);
+        if (cancelled) return;
+
+        const unscaled = page.getViewport({ scale: 1 });
+        const viewport = page.getViewport({ scale: pdfScale });
+        const canvas = pdfPreviewCanvasRef.current;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return;
+
+        canvas.width = Math.round(viewport.width);
+        canvas.height = Math.round(viewport.height);
+        setPdfPageSize({ width: unscaled.width, height: unscaled.height });
+
+        await page.render({ canvasContext: ctx, viewport }).promise;
+      } catch {
+        // Fallback stage remains clickable
+      }
+    }
+    renderPreviewPage();
+    return () => {
+      cancelled = true;
+    };
+  }, [pdfBytes, pageIndex, pdfScale]);
+
+  const handlePinDrop = (e) => {
+    const stage = pdfContainerRef.current;
+    if (!stage) return;
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+
+    const xRatio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const yRatio = Math.min(1, Math.max(0, (e.clientY - rect.top) / rect.height));
+
+    const sigWpt = Number(sigWidth) || 160;
+    const sigHpt = Number(sigHeight) || 70;
+    const pdfX = Math.round(
+      Math.min(Math.max(0, pdfPageSize.width - sigWpt), xRatio * pdfPageSize.width)
+    );
+    const pdfY = Math.round(
+      Math.min(
+        Math.max(0, pdfPageSize.height - sigHpt),
+        Math.max(0, (1 - yRatio) * pdfPageSize.height - sigHpt * 0.5)
+      )
+    );
+
+    const nextPin = {
+      page: Number(pageIndex) + 1,
+      xRatio,
+      yRatio,
+      pdfX,
+      pdfY,
+    };
+
+    setPinPlacement(nextPin);
+    setSigX(pdfX);
+    setSigY(pdfY);
+
+    if (!isEnvelopeMode && builderOpen) {
+      setRecipientPins((prev) => ({
+        ...prev,
+        [activePinRecipientIdx]: nextPin,
+      }));
+    }
+  };
 
   const handleSigModeChange = (nextMode) => {
     if (sigMode === 'draw' && nextMode !== 'draw') {
@@ -473,7 +570,12 @@ export default function PdfSigner({
 
         const schema = Array.isArray(session.field_schema) ? session.field_schema : [];
         const existingValues = session.signed_values || {};
-        const roleSchema = schema.filter((f) => !f.role || f.role === session.role_name);
+        const roleSchema = schema.filter((f) => {
+          if (f.recipient_email && session.email) {
+            return String(f.recipient_email).toLowerCase() === String(session.email).toLowerCase();
+          }
+          return !f.role || f.role === session.role_name;
+        });
 
         if (roleSchema.length > 0) {
           setFormFields(
@@ -493,11 +595,21 @@ export default function PdfSigner({
           );
           const firstSig = roleSchema.find((f) => f.type === 'signature');
           if (firstSig) {
-            setPageIndex(Math.max(0, (Number(firstSig.page) || 1) - 1));
-            if (firstSig.x != null) setSigX(Number(firstSig.x));
-            if (firstSig.y != null) setSigY(Number(firstSig.y));
+            const resolvedPage = Math.max(0, (Number(firstSig.page) || 1) - 1);
+            const resolvedX = firstSig.x != null ? Number(firstSig.x) : 107;
+            const resolvedY = firstSig.y != null ? Number(firstSig.y) : 185;
+            setPageIndex(resolvedPage);
+            setSigX(resolvedX);
+            setSigY(resolvedY);
             if (firstSig.w != null) setSigWidth(Math.max(40, Number(firstSig.w)));
             if (firstSig.h != null) setSigHeight(Math.max(24, Number(firstSig.h)));
+            setPinPlacement((prev) => ({
+              page: resolvedPage + 1,
+              xRatio: firstSig.anchor_ratio?.x ?? prev.xRatio,
+              yRatio: firstSig.anchor_ratio?.y ?? prev.yRatio,
+              pdfX: resolvedX,
+              pdfY: resolvedY,
+            }));
           }
         }
 
@@ -544,6 +656,8 @@ export default function PdfSigner({
       const buffer = await file.arrayBuffer();
       setPdfBytes(new Uint8Array(buffer));
       setPageIndex(0);
+      setRecipientPins({});
+      setActivePinRecipientIdx(0);
       setSuccess(false);
     } catch (err) {
       console.error('Error loading PDF for signing:', err);
@@ -646,9 +760,9 @@ export default function PdfSigner({
         type: 'text',
         required: false,
         value: val,
-        x: 100,
-        y: Math.max(40, 220 + nextIdx * 28),
-        page: 1,
+        x: pinPlacement.pdfX || 100,
+        y: Math.max(24, (pinPlacement.pdfY || 185) - (nextIdx + 1) * 28),
+        page: pinPlacement.page || Number(pageIndex) + 1,
         fontSize: 11,
       },
     ]);
@@ -713,26 +827,44 @@ export default function PdfSigner({
     try {
       const docHash = await sha256Hex(pdfBytes);
       const cleanTitle = (envelopeTitle || fileName || 'Document').trim().replace(/\.pdf$/i, '');
+      const sigWpt = Number(sigWidth) || 160;
+      const sigHpt = Number(sigHeight) || 70;
+      const slotGap = sigHpt + 16;
+
+      const recipientSignatureFields = cleanedRecipients.map((rec, idx) => {
+        const customPin = recipientPins[idx];
+        const basePage = customPin?.page ?? pinPlacement.page ?? Number(pageIndex) + 1;
+        const baseX = customPin?.pdfX ?? pinPlacement.pdfX ?? (Number(sigX) || 107);
+        const rawY = customPin?.pdfY ?? pinPlacement.pdfY ?? (Number(sigY) || 185);
+        const stackedY = customPin ? rawY : Math.max(24, rawY - idx * slotGap);
+
+        return {
+          id: `sig-recipient-${idx + 1}`,
+          type: 'signature',
+          role: rec.role_name,
+          recipient_email: rec.email,
+          label: `${rec.name || rec.email} Signature`,
+          required: true,
+          page: basePage,
+          x: baseX,
+          y: stackedY,
+          w: sigWpt,
+          h: sigHpt,
+          coord_space: 'pdf_bottom_left',
+          anchor_ratio: {
+            x: customPin?.xRatio ?? pinPlacement.xRatio,
+            y: customPin?.yRatio ?? pinPlacement.yRatio,
+          },
+        };
+      });
+
       const payload = {
         title: cleanTitle,
         doc_hash: docHash,
         routing_mode: routingMode,
         expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
         recipients: cleanedRecipients,
-        field_schema: [
-          {
-            id: 'sig-primary',
-            type: 'signature',
-            label: 'Signature',
-            required: true,
-            page: Number(pageIndex) + 1,
-            x: Number(sigX) || 100,
-            y: Number(sigY) || 100,
-            w: Number(sigWidth) || 160,
-            h: Number(sigHeight) || 70,
-          },
-          ...formFields,
-        ],
+        field_schema: [...recipientSignatureFields, ...formFields],
       };
 
       const formData = new FormData();
@@ -845,8 +977,8 @@ export default function PdfSigner({
           pdfBytes,
           sigBytes,
           Number(pageIndex) || 0,
-          Number(sigX) || 100,
-          Number(sigY) || 100,
+          Number(sigX) || 107,
+          Number(sigY) || 185,
           Number(sigWidth) || 160,
           Number(sigHeight) || 70,
           'png',
@@ -868,6 +1000,15 @@ export default function PdfSigner({
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             fieldValues,
+            placement: {
+              page: Number(pageIndex) + 1,
+              x: Number(sigX) || 107,
+              y: Number(sigY) || 185,
+              w: Number(sigWidth) || 160,
+              h: Number(sigHeight) || 70,
+              coord_space: 'pdf_bottom_left',
+              anchor_ratio: { x: pinPlacement.xRatio, y: pinPlacement.yRatio },
+            },
             ...(signedPdfBase64 ? { signedPdfBase64 } : {}),
           }),
         }
@@ -929,8 +1070,8 @@ export default function PdfSigner({
         pdfBytes,
         sigBytes,
         Number(pageIndex) || 0,
-        Number(sigX) || 100,
-        Number(sigY) || 100,
+        Number(sigX) || 107,
+        Number(sigY) || 185,
         Number(sigWidth) || 160,
         Number(sigHeight) || 70,
         'png',
@@ -973,6 +1114,7 @@ export default function PdfSigner({
   const activeTypedFont = TYPED_FONTS.find((f) => f.id === selectedFontId) || TYPED_FONTS[0];
   const hasWorkspaceReady = isEnvelopeMode ? Boolean(envelopeSession) : Boolean(pdfFile);
   const activeError = isEnvelopeMode ? envelopeError : actionError;
+  const activePin = recipientPins[activePinRecipientIdx] || pinPlacement;
 
   return (
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
@@ -990,7 +1132,7 @@ export default function PdfSigner({
           <p className="text-sm text-slate-600">
             {isEnvelopeMode
               ? 'Complete your assigned fields and submit your signature under ECT Act audit logging.'
-              : 'Draw, type, or upload a signature, or dispatch a multi-signer envelope.'}
+              : 'Drop a pin on the PDF, draw or upload a signature, or dispatch a multi-signer envelope.'}
           </p>
         </div>
 
@@ -1366,7 +1508,7 @@ export default function PdfSigner({
 
               <div className="flex items-center justify-between gap-3 flex-wrap pt-2 border-t border-slate-100">
                 <span className="text-xs text-slate-500">
-                  Dispatches signing invites via `/api/envelopes` and logs audit metadata.
+                  Uploads `source.pdf` + per-recipient pinned coordinates via `/api/envelopes`.
                 </span>
                 <button
                   type="button"
@@ -1397,6 +1539,138 @@ export default function PdfSigner({
                   </div>
                 </div>
               )}
+            </div>
+          )}
+
+          {/* Interactive Pin-Drop PDF Preview */}
+          {pdfBytes && (
+            <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
+                  <MapPin className="w-4 h-4 text-indigo-600" />
+                  <span>Click the PDF to drop signature pin (Page {pageIndex + 1})</span>
+                </div>
+                <div className="flex items-center gap-2 text-xs flex-wrap">
+                  <button
+                    type="button"
+                    onClick={() => setPageIndex((p) => Math.max(0, p - 1))}
+                    disabled={pageIndex <= 0}
+                    className="px-2 py-1 rounded border border-slate-300 disabled:opacity-40"
+                  >
+                    Prev
+                  </button>
+                  <span className="text-slate-600">
+                    Page {pageIndex + 1} / {numPages}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setPageIndex((p) => Math.min(numPages - 1, p + 1))}
+                    disabled={pageIndex >= numPages - 1}
+                    className="px-2 py-1 rounded border border-slate-300 disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPdfScale((s) => Math.max(0.75, Number((s - 0.15).toFixed(2))))}
+                    className="px-2 py-1 rounded border border-slate-300"
+                  >
+                    -
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPdfScale((s) => Math.min(1.6, Number((s + 0.15).toFixed(2))))}
+                    className="px-2 py-1 rounded border border-slate-300"
+                  >
+                    +
+                  </button>
+                  {!isEnvelopeMode && builderOpen && (
+                    <select
+                      value={activePinRecipientIdx}
+                      onChange={(e) => {
+                        const idx = Number(e.target.value);
+                        setActivePinRecipientIdx(idx);
+                        const pin = recipientPins[idx];
+                        if (pin) {
+                          setPageIndex(Math.max(0, (pin.page || 1) - 1));
+                          setSigX(pin.pdfX);
+                          setSigY(pin.pdfY);
+                        }
+                      }}
+                      className="px-2 py-1 rounded border border-slate-300 bg-white"
+                    >
+                      {recipients.map((r, i) => (
+                        <option key={i} value={i}>
+                          Pin #{i + 1}: {r.name || r.email || r.role_name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+              </div>
+
+              <div
+                ref={pdfContainerRef}
+                onClick={handlePinDrop}
+                className="relative w-full max-h-[540px] overflow-auto border border-slate-300 rounded-lg bg-slate-100 cursor-crosshair select-none"
+              >
+                <canvas ref={pdfPreviewCanvasRef} className="block mx-auto bg-white" />
+                {!isEnvelopeMode && builderOpen ? (
+                  recipients.map((rec, idx) => {
+                    const pin = recipientPins[idx] || {
+                      page: pinPlacement.page,
+                      xRatio: pinPlacement.xRatio,
+                      yRatio: Math.min(0.92, pinPlacement.yRatio + idx * 0.08),
+                      pdfX: pinPlacement.pdfX,
+                      pdfY: Math.max(24, pinPlacement.pdfY - idx * (Number(sigHeight) + 16)),
+                    };
+                    if ((pin.page || 1) !== Number(pageIndex) + 1) return null;
+                    const isSelected = idx === activePinRecipientIdx;
+                    return (
+                      <div
+                        key={idx}
+                        style={{
+                          left: `${pin.xRatio * 100}%`,
+                          top: `${pin.yRatio * 100}%`,
+                        }}
+                        className={`pointer-events-none absolute -translate-x-1/2 -translate-y-full flex flex-col items-center ${
+                          isSelected ? 'z-20' : 'z-10 opacity-80'
+                        }`}
+                      >
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-white text-[10px] font-semibold shadow ${
+                            isSelected ? 'bg-indigo-600' : 'bg-slate-700'
+                          }`}
+                        >
+                          #{idx + 1} {rec.name || rec.role_name || 'Signer'}
+                        </span>
+                        <MapPin
+                          className={`w-6 h-6 drop-shadow ${
+                            isSelected ? 'text-indigo-600' : 'text-slate-700'
+                          }`}
+                        />
+                      </div>
+                    );
+                  })
+                ) : (
+                  <div
+                    style={{
+                      left: `${activePin.xRatio * 100}%`,
+                      top: `${activePin.yRatio * 100}%`,
+                    }}
+                    className="pointer-events-none absolute -translate-x-1/2 -translate-y-full flex flex-col items-center z-20"
+                  >
+                    <span className="px-1.5 py-0.5 rounded bg-indigo-600 text-white text-[10px] font-semibold shadow">
+                      Sign Here
+                    </span>
+                    <MapPin className="w-6 h-6 text-indigo-600 drop-shadow" />
+                  </div>
+                )}
+              </div>
+
+              <p className="text-[11px] text-slate-500 font-mono">
+                PDF coords: page={Number(pageIndex) + 1}, x={sigX}, y={sigY} (bottom-left pt)
+              </p>
             </div>
           )}
 
