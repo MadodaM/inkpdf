@@ -831,7 +831,118 @@ app.post('/api/redact/flatten', async (c) => {
   }
 });
 
-// Tier 6 Multi-Signer Envelope Creation & Magic-Link Signing Routes
+// Tier 6 Multi-Signer Envelope Creation, Status Inbox & Magic-Link Signing Routes
+app.get('/api/envelopes', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  const rawStatus = String(c.req.query('status') || '').trim();
+  const allowedStatuses = new Set(['draft', 'sent', 'in_progress', 'completed', 'expired']);
+  const statuses = rawStatus
+    ? rawStatus.split(',').map((s) => s.trim()).filter((s) => allowedStatuses.has(s))
+    : [];
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const params = [payload.userId];
+    let whereStatus = '';
+    if (statuses.length > 0) {
+      params.push(statuses);
+      whereStatus = 'AND e.status = ANY($2::text[])';
+    }
+
+    const res = await client.query(
+      `SELECT e.id,
+              e.title,
+              e.doc_hash,
+              e.routing_mode,
+              e.status,
+              e.expires_at,
+              e.created_at,
+              e.updated_at,
+              COALESCE(
+                json_agg(
+                  json_build_object(
+                    'id', r.id,
+                    'name', r.name,
+                    'email', r.email,
+                    'role_name', r.role_name,
+                    'routing_order', r.routing_order,
+                    'status', r.status,
+                    'signed_at', r.signed_at
+                  ) ORDER BY r.routing_order, r.email
+                ) FILTER (WHERE r.id IS NOT NULL),
+                '[]'::json
+              ) AS recipients
+       FROM envelopes e
+       LEFT JOIN envelope_recipients r ON r.envelope_id = e.id
+       WHERE e.owner_id = $1 ${whereStatus}
+       GROUP BY e.id
+       ORDER BY e.updated_at DESC NULLS LAST, e.created_at DESC
+       LIMIT 100`,
+      params
+    );
+
+    return c.json({ envelopes: res.rows });
+  } catch (err) {
+    console.error('List envelopes error:', err);
+    return c.json({ error: 'Failed to load envelopes' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+app.get('/api/envelopes/:id', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  const envelopeId = String(c.req.param('id') || '').trim();
+  if (!envelopeId) return c.json({ error: 'Missing envelope id' }, 400);
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const envRes = await client.query(
+      `SELECT id, title, doc_hash, routing_mode, status, expires_at, created_at, updated_at
+       FROM envelopes
+       WHERE id = $1 AND owner_id = $2
+       LIMIT 1`,
+      [envelopeId, payload.userId]
+    );
+    if (envRes.rows.length === 0) {
+      return c.json({ error: 'Envelope not found' }, 404);
+    }
+
+    const recRes = await client.query(
+      `SELECT id, name, email, role_name, routing_order, status, sent_at, viewed_at, signed_at, declined_at
+       FROM envelope_recipients
+       WHERE envelope_id = $1
+       ORDER BY routing_order, email`,
+      [envelopeId]
+    );
+
+    const auditRes = await client.query(
+      `SELECT id, recipient_id, event_type, meta, created_at
+       FROM envelope_audit_events
+       WHERE envelope_id = $1
+       ORDER BY created_at ASC`,
+      [envelopeId]
+    );
+
+    return c.json({
+      envelope: envRes.rows[0],
+      recipients: recRes.rows,
+      auditEvents: auditRes.rows,
+    });
+  } catch (err) {
+    console.error('Get envelope detail error:', err);
+    return c.json({ error: 'Failed to load envelope details' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
 app.post('/api/envelopes', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
@@ -1094,11 +1205,68 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
           fieldKeys: Object.keys(fieldValues),
           fieldValues,
           ip: c.req.header('CF-Connecting-IP') || null,
+          userAgent: c.req.header('User-Agent') || null,
+          country: c.req.header('CF-IPCountry') || null,
         }),
       ]
     );
 
     await client.query('COMMIT');
+
+    // Notify owner and all parties when final signature completes the envelope
+    if (envelopeCompleted && c.env.RESEND_API_KEY) {
+      try {
+        const partiesRes = await client.query(
+          `SELECT e.title, e.doc_hash, u.email AS owner_email
+           FROM envelopes e
+           JOIN users u ON u.id = e.owner_id
+           WHERE e.id = $1`,
+          [rec.envelope_id]
+        );
+        const recListRes = await client.query(
+          `SELECT name, email FROM envelope_recipients WHERE envelope_id = $1`,
+          [rec.envelope_id]
+        );
+
+        const metaRow = partiesRes.rows[0];
+        const recipientsSet = new Set(
+          [metaRow?.owner_email, ...recListRes.rows.map((r) => r.email)]
+            .map((e) => String(e || '').trim().toLowerCase())
+            .filter(Boolean)
+        );
+
+        const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
+        const portalUrl = `${appBaseUrl}/envelopes/${encodeURIComponent(rec.envelope_id)}`;
+        const fromAddr = c.env.EMAIL_FROM || 'noreply@inkpdf.co';
+
+        for (const partyEmail of recipientsSet) {
+          await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              from: fromAddr,
+              to: [partyEmail],
+              subject: `Completed: ${metaRow?.title || 'Signed Envelope'}`,
+              html: `<p>All parties have signed <strong>${metaRow?.title || 'the document'}</strong>.</p><p>SHA-256 Document Hash: <code>${metaRow?.doc_hash || ''}</code></p><p>View status &amp; audit trail: <a href="${portalUrl}">${portalUrl}</a></p>`,
+            }),
+          }).catch((err) => console.error('Completion broadcast error:', err));
+        }
+
+        await client
+          .query(
+            `INSERT INTO envelope_audit_events (envelope_id, event_type, meta)
+             VALUES ($1, 'envelope_completed_broadcast', $2::jsonb)`,
+            [rec.envelope_id, JSON.stringify({ recipients: Array.from(recipientsSet) })]
+          )
+          .catch(() => {});
+      } catch (broadcastErr) {
+        console.error('Envelope completion broadcast error:', broadcastErr);
+      }
+    }
+
     return c.json({ ok: true, envelopeCompleted });
   } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});

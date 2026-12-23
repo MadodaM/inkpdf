@@ -16,6 +16,10 @@ import {
   AlertCircle,
   Users,
   Copy,
+  Clock,
+  RefreshCw,
+  ChevronDown,
+  ChevronUp,
 } from 'lucide-react';
 import { signPDF } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
@@ -192,6 +196,70 @@ export default function PdfSigner({
   ]);
   const [creatingEnvelope, setCreatingEnvelope] = useState(false);
   const [createdEnvelope, setCreatedEnvelope] = useState(null);
+  
+  // Envelope inbox state (owner view: In Progress / Completed / Expired)
+const [showInbox, setShowInbox] = useState(false);
+const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'in_progress' | 'completed' | 'expired'
+const [envelopes, setEnvelopes] = useState([]);
+const [envelopesLoading, setEnvelopesLoading] = useState(false);
+const [envelopesError, setEnvelopesError] = useState('');
+const [expandedEnvelopeId, setExpandedEnvelopeId] = useState(null);
+const [envelopeDetails, setEnvelopeDetails] = useState({});
+
+const loadEnvelopes = useCallback(
+  async (filter = statusFilter) => {
+    if (!authToken || isEnvelopeMode) return;
+    setEnvelopesLoading(true);
+    setEnvelopesError('');
+    try {
+      const qs =
+        filter === 'in_progress'
+          ? '?status=sent,in_progress'
+          : filter === 'all'
+          ? ''
+          : `?status=${encodeURIComponent(filter)}`;
+      const res = await fetch(`${API_BASE}/api/envelopes${qs}`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to load envelopes.');
+      }
+      setEnvelopes(Array.isArray(data.envelopes) ? data.envelopes : []);
+    } catch (err) {
+      setEnvelopesError(err.message || 'Unable to load envelopes.');
+    } finally {
+      setEnvelopesLoading(false);
+    }
+  },
+  [authToken, isEnvelopeMode, statusFilter]
+);
+
+useEffect(() => {
+  if (showInbox && authToken && !isEnvelopeMode) {
+    loadEnvelopes(statusFilter);
+  }
+}, [showInbox, statusFilter, authToken, isEnvelopeMode, loadEnvelopes]);
+
+const toggleEnvelopeDetail = async (envelopeId) => {
+  if (expandedEnvelopeId === envelopeId) {
+    setExpandedEnvelopeId(null);
+    return;
+  }
+  setExpandedEnvelopeId(envelopeId);
+  if (envelopeDetails[envelopeId] || !authToken) return;
+  try {
+    const res = await fetch(`${API_BASE}/api/envelopes/${encodeURIComponent(envelopeId)}`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) {
+      setEnvelopeDetails((prev) => ({ ...prev, [envelopeId]: data }));
+    }
+  } catch {
+    // Keep card expanded even if audit fetch fails
+  }
+};
 
   // Tier 6 envelope magic-link state
   const [envelopeSession, setEnvelopeSession] = useState(null);
@@ -559,6 +627,7 @@ export default function PdfSigner({
       }
 
       setCreatedEnvelope(data.envelope || data);
+	  if (showInbox) loadEnvelopes(statusFilter);
       onEnvelopeCreated?.(data);
     } catch (err) {
       setActionError(err.message || 'Unable to create envelope.');
@@ -767,6 +836,19 @@ export default function PdfSigner({
               <Users className="w-4 h-4" />
               <span>{builderOpen ? 'Hide Multi-Sign' : 'Send Multi-Sign'}</span>
             </button>
+			
+			<button
+			  type="button"
+			  onClick={() => setShowInbox((v) => !v)}
+			  className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold border transition ${
+				showInbox
+				  ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+				  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+			  }`}
+			>
+			  <Clock className="w-4 h-4" />
+			  <span>{showInbox ? 'Hide Envelopes' : 'Envelopes'}</span>
+			</button>
 
             <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
               <Upload className="w-4 h-4" />
@@ -776,6 +858,145 @@ export default function PdfSigner({
           </div>
         )}
       </div>
+	  
+	  {!isEnvelopeMode && showInbox && (
+  <div className="w-full mb-6 bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-4">
+    <div className="flex items-center justify-between gap-3 flex-wrap">
+      <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-semibold">
+        {[
+          { id: 'all', label: 'All' },
+          { id: 'in_progress', label: 'In Progress' },
+          { id: 'completed', label: 'Completed' },
+          { id: 'expired', label: 'Expired' },
+        ].map((tab) => (
+          <button
+            key={tab.id}
+            type="button"
+            onClick={() => setStatusFilter(tab.id)}
+            className={`px-3 py-1.5 rounded-md transition ${
+              statusFilter === tab.id
+                ? 'bg-white text-indigo-700 shadow-sm'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      <button
+        type="button"
+        onClick={() => loadEnvelopes(statusFilter)}
+        disabled={envelopesLoading}
+        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 disabled:opacity-50"
+      >
+        <RefreshCw className={`w-3.5 h-3.5 ${envelopesLoading ? 'animate-spin' : ''}`} />
+        Refresh
+      </button>
+    </div>
+
+    {!authToken ? (
+      <p className="text-xs text-slate-500">Sign in to view your in-progress and completed envelopes.</p>
+    ) : envelopesError ? (
+      <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+        {envelopesError}
+      </div>
+    ) : envelopesLoading && envelopes.length === 0 ? (
+      <p className="text-xs text-slate-500">Loading envelopes…</p>
+    ) : envelopes.length === 0 ? (
+      <p className="text-xs text-slate-500">No envelopes match this filter yet.</p>
+    ) : (
+      <div className="space-y-2.5">
+        {envelopes.map((env) => {
+          const envRecipients = Array.isArray(env.recipients) ? env.recipients : [];
+          const signedCount = envRecipients.filter((r) => r.status === 'signed').length;
+          const isExpanded = expandedEnvelopeId === env.id;
+          const detail = envelopeDetails[env.id];
+          const badgeClass =
+            env.status === 'completed'
+              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+              : env.status === 'expired'
+              ? 'bg-rose-50 text-rose-700 border-rose-200'
+              : 'bg-amber-50 text-amber-700 border-amber-200';
+
+          return (
+            <div key={env.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-sm font-semibold text-slate-800 truncate">{env.title}</span>
+                    <span className={`text-[11px] px-2 py-0.5 rounded-full border font-semibold ${badgeClass}`}>
+                      {env.status}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    {signedCount}/{envRecipients.length} signed · {env.routing_mode} · SHA-256:{' '}
+                    <span className="font-mono">{String(env.doc_hash || '').slice(0, 12)}…</span>
+                  </p>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  {env.doc_hash && (
+                    <button
+                      type="button"
+                      onClick={() => navigator.clipboard?.writeText(String(env.doc_hash))}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-xs text-slate-700 hover:bg-slate-100"
+                    >
+                      <Copy className="w-3 h-3" /> Hash
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => toggleEnvelopeDetail(env.id)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+                  >
+                    <span>{isExpanded ? 'Hide Audit' : 'Audit Trail'}</span>
+                    {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-1.5">
+                {envRecipients.map((r) => (
+                  <span
+                    key={r.id || r.email}
+                    className={`text-[11px] px-2 py-0.5 rounded-md border ${
+                      r.status === 'signed'
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                        : 'bg-white text-slate-600 border-slate-200'
+                    }`}
+                  >
+                    {r.name || r.email} ({r.status})
+                  </span>
+                ))}
+              </div>
+
+              {isExpanded && (
+                <div className="pt-2 border-t border-slate-200 text-xs text-slate-600 space-y-1">
+                  {!detail ? (
+                    <p className="text-slate-400">Loading audit events…</p>
+                  ) : (detail.auditEvents || []).length === 0 ? (
+                    <p className="text-slate-400">No audit events recorded yet.</p>
+                  ) : (
+                    detail.auditEvents.map((ev) => (
+                      <div key={ev.id} className="flex items-center justify-between gap-2">
+                        <span className="font-mono text-[11px] text-slate-700">{ev.event_type}</span>
+                        <span className="text-[11px] text-slate-500">
+                          {ev.meta?.actorEmail ? `${ev.meta.actorEmail} · ` : ''}
+                          {new Date(ev.created_at).toLocaleString()}
+                        </span>
+                      </div>
+                    ))
+                  )}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
+    )}
+  </div>
+)}
 
       {envelopeLoading ? (
         <div className="w-full p-8 text-center text-sm text-slate-600 bg-white rounded-xl border border-slate-200">
