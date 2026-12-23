@@ -1,15 +1,20 @@
 import { Resend } from 'resend';
+import {
+  buildSigningInviteEmail,
+  buildTurnReminderEmail,
+  buildEnvelopeCompletedEmail,
+  buildPaymentReceiptEmail,
+  buildPopiaErasureCertificateEmail,
+} from './emailTemplates.js';
 
-const resend = new Resend(process.env.RESEND_API_KEY);
-const FROM_ADDRESS = process.env.EMAIL_FROM || 'InkPDF <onboarding@resend.dev>';
+function getResendClient(apiKey) {
+  const key = apiKey || process.env.RESEND_API_KEY;
+  if (!key) return null;
+  return new Resend(key);
+}
 
-function escapeHtml(value) {
-  return String(value ?? '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
+function getFromAddress(envFrom) {
+  return envFrom || process.env.EMAIL_FROM || 'InkPDF <noreply@inkpdf.co>';
 }
 
 function isSafeHttpUrl(url) {
@@ -30,36 +35,32 @@ export async function sendPaymentReceiptEmail({
   reference,
   amountZar = 'R150.00',
   planName = 'InkPDF Pro (Monthly)',
+  senderName,
+  senderCompany,
+  logoUrl,
+  env,
 }) {
-  if (!toEmail || !process.env.RESEND_API_KEY) return;
+  const apiKey = env?.RESEND_API_KEY || process.env.RESEND_API_KEY;
+  if (!toEmail || !apiKey) return;
+
+  const resend = getResendClient(apiKey);
+  const template = buildPaymentReceiptEmail({
+    toEmail,
+    transactionId,
+    reference,
+    amountZar,
+    planName,
+    senderName,
+    senderCompany,
+    logoUrl: logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL,
+  });
 
   const { data, error } = await resend.emails.send({
-    from: FROM_ADDRESS,
+    from: getFromAddress(env?.EMAIL_FROM),
     to: [toEmail],
-    subject: `InkPDF Receipt - ${reference}`,
-    html: `
-      <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a;">
-        <h2 style="color: #4f46e5;">InkPDF Payment Receipt</h2>
-        <p>Thank you for subscribing to <strong>${escapeHtml(planName)}</strong>.</p>
-        <table style="width: 100%; border-collapse: collapse; margin: 16px 0;">
-          <tr>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Amount Paid</td>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">${escapeHtml(amountZar)} (ZAR)</td>
-          </tr>
-          <tr>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Reference</td>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">${escapeHtml(reference)}</td>
-          </tr>
-          <tr>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Transaction ID</td>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">${escapeHtml(transactionId)}</td>
-          </tr>
-        </table>
-        <p style="font-size: 12px; color: #64748b;">
-          Client-side WASM document processing remains active with no daily operation cap.
-        </p>
-      </div>
-    `,
+    subject: template.subject,
+    html: template.html,
+    text: template.text,
   });
 
   if (error) {
@@ -71,42 +72,38 @@ export async function sendPaymentReceiptEmail({
 /**
  * Sends a formal POPIA data erasure confirmation certificate upon account deletion.
  */
-export async function sendPopiaErasureCertificate({ toEmail, userId, deletedAt = new Date() }) {
-  if (!toEmail || !process.env.RESEND_API_KEY) return;
+export async function sendPopiaErasureCertificate({
+  toEmail,
+  userId,
+  deletedAt = new Date(),
+  senderName,
+  senderCompany,
+  logoUrl,
+  env,
+}) {
+  const apiKey = env?.RESEND_API_KEY || process.env.RESEND_API_KEY;
+  if (!toEmail || !apiKey) return;
 
   const certificateId = `POPIA-DEL-${userId}-${Date.now()}`;
-  const formattedDate = deletedAt.toISOString();
+  const formattedDate =
+    deletedAt instanceof Date ? deletedAt.toISOString() : new Date(deletedAt).toISOString();
+
+  const resend = getResendClient(apiKey);
+  const template = buildPopiaErasureCertificateEmail({
+    toEmail,
+    certificateId,
+    formattedDate,
+    senderName,
+    senderCompany,
+    logoUrl: logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL,
+  });
 
   const { data, error } = await resend.emails.send({
-    from: FROM_ADDRESS,
+    from: getFromAddress(env?.EMAIL_FROM),
     to: [toEmail],
-    subject: `POPIA Data Erasure Certificate - ${certificateId}`,
-    html: `
-      <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a;">
-        <h2 style="color: #4f46e5;">POPIA Personal Information Erasure Certificate</h2>
-        <p>
-          This notice confirms that your InkPDF account and associated personal records stored in our database
-          have been permanently deleted in accordance with the Protection of Personal Information Act (POPIA).
-        </p>
-        <table style="width: 100%; border-collapse: collapse; margin: 16px 0;">
-          <tr>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Certificate ID</td>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; font-weight: bold;">${escapeHtml(certificateId)}</td>
-          </tr>
-          <tr>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Account Email</td>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">${escapeHtml(toEmail)}</td>
-          </tr>
-          <tr>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0; color: #64748b;">Erasure Timestamp (UTC)</td>
-            <td style="padding: 8px; border-bottom: 1px solid #e2e8f0;">${escapeHtml(formattedDate)}</td>
-          </tr>
-        </table>
-        <p style="font-size: 12px; color: #64748b;">
-          If you did not request this deletion, please contact InkPDF support immediately.
-        </p>
-      </div>
-    `,
+    subject: template.subject,
+    html: template.html,
+    text: template.text,
   });
 
   if (error) {
@@ -124,55 +121,106 @@ export async function sendSigningInviteEmail({
   envelopeTitle,
   signUrl,
   expiresAt,
+  routingMode,
+  senderName,
+  senderCompany,
+  logoUrl,
   isReminder = false,
+  env,
 }) {
-  if (!toEmail || !process.env.RESEND_API_KEY) return;
+  const apiKey = env?.RESEND_API_KEY || process.env.RESEND_API_KEY;
+  if (!toEmail || !apiKey) return;
   if (!isSafeHttpUrl(signUrl)) {
     console.error('Refusing to send signing invite with invalid URL:', signUrl);
     return;
   }
 
-  const safeName = escapeHtml(recipientName || toEmail);
-  const safeTitle = escapeHtml(envelopeTitle || 'Document');
-  const safeUrl = escapeHtml(signUrl);
-  const expiryText = expiresAt
-    ? `<p style="font-size: 13px; color: #64748b;">This signing link expires on <strong>${escapeHtml(
-        new Date(expiresAt).toLocaleDateString('en-ZA')
-      )}</strong>.</p>`
-    : '';
+  const resend = getResendClient(apiKey);
+  const resolvedLogo = logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL;
 
-  const subjectPrefix = isReminder ? 'Reminder: Sign' : 'Action required: Sign';
+  const template = isReminder
+    ? buildTurnReminderEmail({
+        recipientName: recipientName || toEmail,
+        senderName,
+        senderCompany,
+        documentTitle: envelopeTitle || 'Document',
+        signingUrl: signUrl,
+        logoUrl: resolvedLogo,
+      })
+    : buildSigningInviteEmail({
+        recipientName: recipientName || toEmail,
+        senderName,
+        senderCompany,
+        documentTitle: envelopeTitle || 'Document',
+        signingUrl: signUrl,
+        expiresAt,
+        routingMode,
+        logoUrl: resolvedLogo,
+      });
 
   const { data, error } = await resend.emails.send({
-    from: FROM_ADDRESS,
+    from: getFromAddress(env?.EMAIL_FROM),
     to: [toEmail],
-    subject: `${subjectPrefix} "${envelopeTitle}" on InkPDF`,
-    html: `
-      <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; color: #0f172a;">
-        <h2 style="color: #4f46e5;">InkPDF Document Signing Request</h2>
-        <p>Hi ${safeName},</p>
-        <p>
-          ${isReminder ? 'This is a friendly reminder to review and sign' : 'You have been invited to review and sign'}
-          <strong>${safeTitle}</strong>.
-        </p>
-        <p style="margin: 24px 0;">
-          <a
-            href="${safeUrl}"
-            style="background: #4f46e5; color: #ffffff; padding: 12px 20px; border-radius: 6px; text-decoration: none; font-weight: bold; display: inline-block;"
-          >
-            Review &amp; Sign Document
-          </a>
-        </p>
-        ${expiryText}
-        <p style="font-size: 12px; color: #64748b;">
-          For your security, this link is single-use for your signing turn and logged under ECT Act audit rules.
-        </p>
-      </div>
-    `,
+    subject: template.subject,
+    html: template.html,
+    text: template.text,
   });
 
   if (error) {
     console.error('Failed to send signing invite email:', error);
+  }
+  return data;
+}
+
+/**
+ * Sends the completion notice (and optional finalized PDF attachment) once all parties sign.
+ */
+export async function sendEnvelopeCompletedEmail({
+  toEmail,
+  recipientName,
+  envelopeTitle,
+  envelopeId,
+  docHash,
+  statusUrl,
+  senderName,
+  senderCompany,
+  logoUrl,
+  attachments,
+  env,
+}) {
+  const apiKey = env?.RESEND_API_KEY || process.env.RESEND_API_KEY;
+  if (!toEmail || !apiKey) return;
+  if (statusUrl && !isSafeHttpUrl(statusUrl)) {
+    console.error('Refusing to send completion email with invalid status URL:', statusUrl);
+    return;
+  }
+
+  const resend = getResendClient(apiKey);
+  const template = buildEnvelopeCompletedEmail({
+    recipientName: recipientName || toEmail,
+    senderName,
+    senderCompany,
+    documentTitle: envelopeTitle || 'Document',
+    envelopeId,
+    docHash,
+    statusUrl,
+    logoUrl: logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL,
+  });
+
+  const payload = {
+    from: getFromAddress(env?.EMAIL_FROM),
+    to: [toEmail],
+    subject: template.subject,
+    html: template.html,
+    text: template.text,
+  };
+  if (Array.isArray(attachments) && attachments.length > 0) {
+    payload.attachments = attachments;
+  }
+
+  const { data, error } = await resend.emails.send(payload);
+  if (error) {
+    console.error('Failed to send envelope completed email:', error);
   }
   return data;
 }
