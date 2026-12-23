@@ -4,6 +4,7 @@ import { sign, verify } from 'hono/jwt';
 import { createRemoteJWKSet, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { Client } from 'pg';
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 
 const app = new Hono();
 const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
@@ -267,6 +268,10 @@ function envelopePdfKey(envelopeId) {
   return `envelopes/${envelopeId}/final.pdf`;
 }
 
+function envelopeSourcePdfKey(envelopeId) {
+  return `envelopes/${envelopeId}/source.pdf`;
+}
+
 function uint8ToBase64(bytes) {
   const chunkSize = 0x8000;
   let binary = '';
@@ -291,6 +296,150 @@ async function storeEnvelopePdf(env, envelopeId, pdfBytes, meta = {}) {
     },
   });
   return key;
+}
+
+async function storeEnvelopeSourcePdf(env, envelopeId, pdfBytes, meta = {}) {
+  if (!env.ENVELOPES_BUCKET) return null;
+  const key = envelopeSourcePdfKey(envelopeId);
+  await env.ENVELOPES_BUCKET.put(key, pdfBytes, {
+    httpMetadata: {
+      contentType: 'application/pdf',
+      cacheControl: 'private, no-store',
+    },
+    customMetadata: {
+      envelopeId: String(envelopeId),
+      kind: 'source',
+      ...meta,
+    },
+  });
+  return key;
+}
+
+function parseDataUrlPng(value) {
+  if (typeof value !== 'string') return null;
+  const match = value.match(/^data:image\/(png|jpeg|jpg);base64,(.+)$/i);
+  if (!match) return null;
+  const mime = match[1].toLowerCase();
+  const bytes = decodeBase64Pdf(match[2]);
+  return bytes ? { mime, bytes } : null;
+}
+
+async function buildFinalizedEnvelopePdf({
+  sourceBytes,
+  envelope,
+  recipients,
+  submissions,
+  fallbackSignedBytes,
+}) {
+  const baseBytes =
+    sourceBytes && startsWithPdfHeader(sourceBytes)
+      ? sourceBytes
+      : fallbackSignedBytes && startsWithPdfHeader(fallbackSignedBytes)
+      ? fallbackSignedBytes
+      : null;
+
+  const pdfDoc = baseBytes
+    ? await PDFDocument.load(baseBytes, { ignoreEncryption: true })
+    : await PDFDocument.create();
+
+  const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+  const fontBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+  const pages = pdfDoc.getPages();
+  const fieldSchema = Array.isArray(envelope?.field_schema) ? envelope.field_schema : [];
+
+  for (const sub of submissions) {
+    const fieldValues = sub.fieldValues || {};
+    for (const schemaField of fieldSchema) {
+      const rawVal = fieldValues[schemaField.id];
+      if (!rawVal) continue;
+
+      const pageIdx = Math.max(0, (Number(schemaField.page) || 1) - 1);
+      const page = pages[pageIdx] || pages[pages.length - 1];
+      if (!page) continue;
+
+      const { height: pageHeight } = page.getSize();
+      const x = Number(schemaField.x) || 72;
+      const w = Number(schemaField.w) || 160;
+      const h = Number(schemaField.h) || 60;
+      const yFromTop = Number(schemaField.y) || 100;
+      const yPdf = Math.max(24, pageHeight - yFromTop - h);
+
+      if (schemaField.type === 'signature') {
+        const parsedImg = parseDataUrlPng(rawVal);
+        if (parsedImg) {
+          const embedded =
+            parsedImg.mime === 'png'
+              ? await pdfDoc.embedPng(parsedImg.bytes)
+              : await pdfDoc.embedJpg(parsedImg.bytes);
+          page.drawImage(embedded, { x, y: yPdf, width: w, height: h });
+        }
+      } else if (typeof rawVal === 'string' && !rawVal.startsWith('data:image/')) {
+        page.drawText(`${schemaField.label || schemaField.id}: ${rawVal}`, {
+          x,
+          y: Math.max(24, pageHeight - yFromTop - 14),
+          size: Number(schemaField.fontSize) || 10,
+          font,
+          color: rgb(0.1, 0.12, 0.25),
+        });
+      }
+    }
+  }
+
+  const certPage = pdfDoc.addPage([595.28, 841.89]); // A4
+  let y = 790;
+  certPage.drawText('InkPDF Completion & Integrity Certificate (ECT Act s 13(3))', {
+    x: 48,
+    y,
+    size: 14,
+    font: fontBold,
+    color: rgb(0.11, 0.14, 0.35),
+  });
+  y -= 28;
+
+  const lines = [
+    `Envelope ID: ${envelope?.id || ''}`,
+    `Title: ${envelope?.title || 'Untitled Envelope'}`,
+    `Completed At (UTC): ${new Date().toISOString()}`,
+    `Original Document SHA-256: ${envelope?.doc_hash || 'N/A'}`,
+    `Source PDF Attached: ${sourceBytes ? `Yes (envelopes/${envelope?.id}/source.pdf)` : 'No (legacy envelope)'}`,
+  ];
+  for (const line of lines) {
+    certPage.drawText(line, { x: 48, y, size: 10, font, color: rgb(0.15, 0.18, 0.24) });
+    y -= 18;
+  }
+
+  y -= 10;
+  certPage.drawText('Signatories & Audit Trail', {
+    x: 48,
+    y,
+    size: 12,
+    font: fontBold,
+    color: rgb(0.11, 0.14, 0.35),
+  });
+  y -= 20;
+
+  for (const r of recipients) {
+    const sub = submissions.find((s) => s.recipientId === r.id);
+    const meta = sub?.meta || {};
+    const summary = `${r.routing_order}. ${r.name || r.email} <${r.email}> — ${r.status} @ ${r.signed_at || 'N/A'}`;
+    certPage.drawText(summary, { x: 48, y, size: 9.5, font, color: rgb(0.12, 0.15, 0.2) });
+    y -= 15;
+    if (meta.ip || meta.country) {
+      certPage.drawText(`    IP: ${meta.ip || 'N/A'} | Country: ${meta.country || 'N/A'}`, {
+        x: 48,
+        y,
+        size: 8.5,
+        font,
+        color: rgb(0.4, 0.45, 0.52),
+      });
+      y -= 16;
+    }
+    if (y < 72) break;
+  }
+
+  const finalBytes = new Uint8Array(await pdfDoc.save());
+  const finalHash = await sha256Hex(finalBytes);
+  return { finalBytes, finalHash };
 }
 
 // CORS Middleware (includes Chrome Extension origins)
@@ -903,6 +1052,7 @@ app.get('/api/envelopes', async (c) => {
       `SELECT e.id,
               e.title,
               e.doc_hash,
+              e.source_pdf_key,
               e.signed_pdf_key,
               e.routing_mode,
               e.status,
@@ -952,7 +1102,7 @@ app.get('/api/envelopes/:id', async (c) => {
   try {
     client = await getDb(c.env);
     const envRes = await client.query(
-      `SELECT id, title, doc_hash, signed_pdf_key, routing_mode, status, expires_at, created_at, updated_at
+      `SELECT id, title, doc_hash, source_pdf_key, signed_pdf_key, routing_mode, status, expires_at, created_at, updated_at
        FROM envelopes
        WHERE id = $1 AND owner_id = $2
        LIMIT 1`,
@@ -1185,19 +1335,61 @@ app.post('/api/envelopes', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
 
-  let body;
-  try {
-    body = await c.req.json();
-  } catch {
-    return c.json({ error: 'Invalid JSON request body' }, 400);
-  }
+  let sourcePdfBytes = null;
+  let title = '';
+  let docHash = '';
+  let routingMode = 'sequential';
+  let expiresAt = null;
+  let recipients = [];
+  let fieldSchema = [];
 
-  const title = String(body?.title || '').trim();
-  const docHash = String(body?.doc_hash || '').trim();
-  const routingMode = body?.routing_mode === 'parallel' ? 'parallel' : 'sequential';
-  const expiresAt = body?.expires_at ? new Date(body.expires_at) : null;
-  const recipients = Array.isArray(body?.recipients) ? body.recipients : [];
-  const fieldSchema = Array.isArray(body?.field_schema) ? body.field_schema : [];
+  const reqCt = (c.req.header('Content-Type') || '').toLowerCase();
+  if (reqCt.includes('multipart/form-data')) {
+    const formData = await c.req.formData().catch(() => null);
+    const file = formData?.get('file');
+    const rawPayload = formData?.get('payload');
+    let parsed = {};
+    try {
+      parsed = typeof rawPayload === 'string' ? JSON.parse(rawPayload) : {};
+    } catch {
+      return c.json({ error: 'Invalid payload JSON in multipart form' }, 400);
+    }
+
+    title = String(parsed?.title || '').trim();
+    docHash = String(parsed?.doc_hash || '').trim();
+    routingMode = parsed?.routing_mode === 'parallel' ? 'parallel' : 'sequential';
+    expiresAt = parsed?.expires_at ? new Date(parsed.expires_at) : null;
+    recipients = Array.isArray(parsed?.recipients) ? parsed.recipients : [];
+    fieldSchema = Array.isArray(parsed?.field_schema) ? parsed.field_schema : [];
+
+    if (file && typeof file.arrayBuffer === 'function') {
+      if (typeof file.size === 'number' && file.size > MAX_FINAL_PDF_BYTES) {
+        return c.json({ error: 'Source PDF exceeds 15 MB limit' }, 413);
+      }
+      sourcePdfBytes = new Uint8Array(await file.arrayBuffer());
+      if (sourcePdfBytes.byteLength > MAX_FINAL_PDF_BYTES) {
+        return c.json({ error: 'Source PDF exceeds 15 MB limit' }, 413);
+      }
+      if (!startsWithPdfHeader(sourcePdfBytes)) {
+        return c.json({ error: 'Uploaded source file is not a valid PDF' }, 415);
+      }
+      if (!docHash) docHash = await sha256Hex(sourcePdfBytes);
+    }
+  } else {
+    let body;
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: 'Invalid JSON request body' }, 400);
+    }
+
+    title = String(body?.title || '').trim();
+    docHash = String(body?.doc_hash || '').trim();
+    routingMode = body?.routing_mode === 'parallel' ? 'parallel' : 'sequential';
+    expiresAt = body?.expires_at ? new Date(body.expires_at) : null;
+    recipients = Array.isArray(body?.recipients) ? body.recipients : [];
+    fieldSchema = Array.isArray(body?.field_schema) ? body.field_schema : [];
+  }
 
   if (!title || !docHash) {
     return c.json({ error: 'title and doc_hash are required' }, 400);
@@ -1257,6 +1449,17 @@ app.post('/api/envelopes', async (c) => {
     );
     const envelope = envRes.rows[0];
 
+    let sourcePdfKey = null;
+    if (sourcePdfBytes && c.env.ENVELOPES_BUCKET) {
+      sourcePdfKey = await storeEnvelopeSourcePdf(c.env, envelope.id, sourcePdfBytes, {
+        sourceDocHash: docHash,
+      });
+      await client.query(
+        `UPDATE envelopes SET source_pdf_key = $1 WHERE id = $2`,
+        [sourcePdfKey, envelope.id]
+      );
+    }
+
     const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
     const insertedRecipients = [];
 
@@ -1305,16 +1508,73 @@ app.post('/api/envelopes', async (c) => {
           actorEmail: payload.email,
           recipientCount: insertedRecipients.length,
           routingMode,
+          sourcePdfKey,
         }),
       ]
     );
 
     await client.query('COMMIT');
-    return c.json({ envelope: { ...envelope, recipients: insertedRecipients } }, 201);
+    return c.json(
+      { envelope: { ...envelope, source_pdf_key: sourcePdfKey, recipients: insertedRecipients } },
+      201
+    );
   } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('Create envelope error:', err);
     return c.json({ error: 'Failed to create envelope' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+app.get('/api/envelopes/sign/:token/pdf', async (c) => {
+  const token = String(c.req.param('token') || '').trim();
+  if (!token) return c.json({ error: 'Missing signing token' }, 400);
+  if (!c.env.ENVELOPES_BUCKET) {
+    return c.json({ error: 'Envelope storage is not configured' }, 501);
+  }
+
+  let client;
+  try {
+    const tokenHash = await sha256Hex(token);
+    client = await getDb(c.env);
+    const res = await client.query(
+      `SELECT r.status AS recipient_status,
+              e.id AS envelope_id,
+              e.title,
+              e.status AS envelope_status,
+              e.expires_at,
+              e.source_pdf_key
+       FROM envelope_recipients r
+       JOIN envelopes e ON e.id = r.envelope_id
+       WHERE TRIM(r.access_token_hash) = $1
+       LIMIT 1`,
+      [tokenHash]
+    );
+    if (res.rows.length === 0) return c.json({ error: 'Signing link not found' }, 404);
+    const row = res.rows[0];
+    if (row.envelope_status === 'expired' || (row.expires_at && new Date(row.expires_at) <= new Date())) {
+      return c.json({ error: 'This signing link has expired' }, 410);
+    }
+    if (row.recipient_status === 'signed') {
+      return c.json({ error: 'This signing link has already been used' }, 409);
+    }
+
+    const key = row.source_pdf_key || envelopeSourcePdfKey(row.envelope_id);
+    const obj = await c.env.ENVELOPES_BUCKET.get(key);
+    if (!obj) return c.json({ error: 'Source PDF not found for envelope' }, 404);
+
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
+  } catch (err) {
+    console.error('Fetch envelope source PDF error:', err);
+    return c.json({ error: 'Unable to load source PDF' }, 500);
   } finally {
     if (client) await client.end().catch(() => {});
   }
@@ -1338,6 +1598,7 @@ app.get('/api/envelopes/sign/:token', async (c) => {
               e.id AS envelope_id,
               e.title,
               e.doc_hash,
+              e.source_pdf_key,
               e.routing_mode,
               e.status AS envelope_status,
               e.expires_at,
@@ -1394,6 +1655,10 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
   }
 
   let client;
+  let storedPdfKey = null;
+  let envelopeCompleted = false;
+  let envelopeId = null;
+
   try {
     const tokenHash = await sha256Hex(token);
     client = await getDb(c.env);
@@ -1413,6 +1678,8 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
     }
 
     const rec = recRes.rows[0];
+    envelopeId = rec.envelope_id;
+
     if (rec.status === 'signed') {
       await client.query('ROLLBACK');
       return c.json({ error: 'Signature already submitted' }, 409);
@@ -1433,9 +1700,8 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
        WHERE envelope_id = $1 AND status <> 'signed'`,
       [rec.envelope_id]
     );
-    const envelopeCompleted = Number(remainingRes.rows[0]?.remaining || 0) === 0;
+    envelopeCompleted = Number(remainingRes.rows[0]?.remaining || 0) === 0;
 
-    let storedPdfKey = null;
     let storedPdfHash = null;
     if (signedPdfBytes && c.env.ENVELOPES_BUCKET) {
       storedPdfHash = await sha256Hex(signedPdfBytes);
@@ -1475,108 +1741,151 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
 
     await client.query('COMMIT');
 
-    if (envelopeCompleted && c.env.RESEND_API_KEY) {
-      try {
-        const partiesRes = await client.query(
-          `SELECT e.title, e.doc_hash, e.signed_pdf_key, u.email AS owner_email
-           FROM envelopes e
-           JOIN users u ON u.id = e.owner_id
-           WHERE e.id = $1`,
-          [rec.envelope_id]
-        );
-        const recListRes = await client.query(
-          `SELECT name, email FROM envelope_recipients WHERE envelope_id = $1`,
-          [rec.envelope_id]
-        );
+    if (envelopeCompleted) {
+      let finalAttachments = [];
+      let finalKey = storedPdfKey || envelopePdfKey(rec.envelope_id);
 
-        const metaRow = partiesRes.rows[0];
-        const recipientsSet = new Set(
-          [metaRow?.owner_email, ...recListRes.rows.map((r) => r.email)]
-            .map((e) => String(e || '').trim().toLowerCase())
-            .filter(Boolean)
-        );
+      const partiesRes = await client.query(
+        `SELECT e.id, e.title, e.doc_hash, e.source_pdf_key, e.signed_pdf_key, e.field_schema, u.email AS owner_email
+         FROM envelopes e
+         JOIN users u ON u.id = e.owner_id
+         WHERE e.id = $1`,
+        [rec.envelope_id]
+      );
+      const metaRow = partiesRes.rows[0];
 
-        const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
-        const portalUrl = `${appBaseUrl}/envelopes/${encodeURIComponent(rec.envelope_id)}`;
-        const fromAddr = c.env.EMAIL_FROM || 'noreply@inkpdf.co';
+      const recListRes = await client.query(
+        `SELECT id, name, email, routing_order, status, signed_at
+         FROM envelope_recipients
+         WHERE envelope_id = $1
+         ORDER BY routing_order, email`,
+        [rec.envelope_id]
+      );
 
-        let attachments = [];
-        const key = metaRow?.signed_pdf_key || envelopePdfKey(rec.envelope_id);
-        if (!c.env.ENVELOPES_BUCKET) {
-          console.warn('Completion broadcast skipped PDF attachment: ENVELOPES_BUCKET unbound', {
-            envelopeId: rec.envelope_id,
+      if (c.env.ENVELOPES_BUCKET) {
+        try {
+          const auditSubsRes = await client.query(
+            `SELECT recipient_id, meta
+             FROM envelope_audit_events
+             WHERE envelope_id = $1 AND event_type = 'recipient_signed'
+             ORDER BY created_at ASC`,
+            [rec.envelope_id]
+          );
+
+          const submissions = auditSubsRes.rows.map((row) => ({
+            recipientId: row.recipient_id,
+            meta: row.meta || {},
+            fieldValues: row.meta?.fieldValues || {},
+          }));
+
+          const sourceKey = metaRow?.source_pdf_key || envelopeSourcePdfKey(rec.envelope_id);
+          const sourceObj = await c.env.ENVELOPES_BUCKET.get(sourceKey);
+          const sourceBytes = sourceObj ? new Uint8Array(await sourceObj.arrayBuffer()) : null;
+
+          const { finalBytes, finalHash } = await buildFinalizedEnvelopePdf({
+            sourceBytes,
+            envelope: metaRow,
+            recipients: recListRes.rows,
+            submissions,
+            fallbackSignedBytes: signedPdfBytes,
           });
-        } else {
-          const obj = await c.env.ENVELOPES_BUCKET.get(key);
-          if (!obj) {
-            console.warn('Completion broadcast skipped PDF attachment: R2 object not found', {
-              envelopeId: rec.envelope_id,
-              key,
-            });
+
+          finalKey = await storeEnvelopePdf(c.env, rec.envelope_id, finalBytes, {
+            finalDocHash: finalHash,
+            sourceKey: sourceObj ? sourceKey : 'none',
+          });
+          storedPdfKey = finalKey;
+
+          await client.query(
+            `UPDATE envelopes
+             SET signed_pdf_key = $1,
+                 doc_hash = COALESCE($2, doc_hash),
+                 updated_at = NOW()
+             WHERE id = $3`,
+            [finalKey, sourceBytes ? finalHash : null, rec.envelope_id]
+          );
+
+          if (finalBytes.byteLength > 0 && finalBytes.byteLength <= MAX_EMAIL_ATTACHMENT_BYTES) {
+            const safeTitle =
+              String(metaRow?.title || 'envelope')
+                .replace(/[^a-zA-Z0-9._-]+/g, '_')
+                .replace(/^_+|_+$/g, '') || 'envelope';
+            finalAttachments = [
+              {
+                filename: `Signed-${safeTitle}.pdf`,
+                content: uint8ToBase64(finalBytes),
+              },
+            ];
           } else {
-            const pdfBytes = new Uint8Array(await obj.arrayBuffer());
-            if (pdfBytes.byteLength > 0 && pdfBytes.byteLength <= MAX_EMAIL_ATTACHMENT_BYTES) {
-              const safeTitle =
-                String(metaRow?.title || 'envelope')
-                  .replace(/[^a-zA-Z0-9._-]+/g, '_')
-                  .replace(/^_+|_+$/g, '') || 'envelope';
-              attachments = [
-                {
-                  filename: `Signed-${safeTitle}.pdf`,
-                  content: uint8ToBase64(pdfBytes),
-                },
-              ];
-            } else {
-              console.warn('Completion broadcast skipped PDF attachment: size limit', {
-                envelopeId: rec.envelope_id,
-                key,
-                byteLength: pdfBytes.byteLength,
-              });
+            console.warn('Completion broadcast skipped PDF attachment: size limit', {
+              envelopeId: rec.envelope_id,
+              key: finalKey,
+              byteLength: finalBytes.byteLength,
+            });
+          }
+        } catch (finalizeErr) {
+          console.error('Server-side envelope finalization error:', finalizeErr);
+        }
+      } else {
+        console.warn('Completion broadcast skipped PDF attachment: ENVELOPES_BUCKET unbound', {
+          envelopeId: rec.envelope_id,
+        });
+      }
+
+      if (c.env.RESEND_API_KEY) {
+        try {
+          const recipientsSet = new Set(
+            [metaRow?.owner_email, ...recListRes.rows.map((r) => r.email)]
+              .map((e) => String(e || '').trim().toLowerCase())
+              .filter(Boolean)
+          );
+
+          const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
+          const portalUrl = `${appBaseUrl}/envelopes/${encodeURIComponent(rec.envelope_id)}`;
+          const fromAddr = c.env.EMAIL_FROM || 'noreply@inkpdf.co';
+
+          for (const partyEmail of recipientsSet) {
+            const payloadEmail = {
+              from: fromAddr,
+              to: [partyEmail],
+              subject: `Completed: ${metaRow?.title || 'Signed Envelope'}`,
+              html: `<p>All parties have signed <strong>${metaRow?.title || 'the document'}</strong>.</p><p>SHA-256 Document Hash: <code>${metaRow?.doc_hash || ''}</code></p><p>View status &amp; audit trail: <a href="${portalUrl}">${portalUrl}</a></p>`,
+            };
+            if (finalAttachments.length > 0) {
+              payloadEmail.attachments = finalAttachments;
             }
-          }
-        }
 
-        for (const partyEmail of recipientsSet) {
-          const payloadEmail = {
-            from: fromAddr,
-            to: [partyEmail],
-            subject: `Completed: ${metaRow?.title || 'Signed Envelope'}`,
-            html: `<p>All parties have signed <strong>${metaRow?.title || 'the document'}</strong>.</p><p>SHA-256 Document Hash: <code>${metaRow?.doc_hash || ''}</code></p><p>View status &amp; audit trail: <a href="${portalUrl}">${portalUrl}</a></p>`,
-          };
-          if (attachments.length > 0) {
-            payloadEmail.attachments = attachments;
+            await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify(payloadEmail),
+            }).catch((err) => console.error('Completion broadcast error:', err));
           }
 
-          await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify(payloadEmail),
-          }).catch((err) => console.error('Completion broadcast error:', err));
+          await client
+            .query(
+              `INSERT INTO envelope_audit_events (envelope_id, event_type, meta)
+               VALUES ($1, 'envelope_completed_broadcast', $2::jsonb)`,
+              [
+                rec.envelope_id,
+                JSON.stringify({
+                  recipients: Array.from(recipientsSet),
+                  attachmentIncluded: finalAttachments.length > 0,
+                  storageKey: finalKey,
+                }),
+              ]
+            )
+            .catch(() => {});
+        } catch (broadcastErr) {
+          console.error('Envelope completion broadcast error:', broadcastErr);
         }
-
-        await client
-          .query(
-            `INSERT INTO envelope_audit_events (envelope_id, event_type, meta)
-             VALUES ($1, 'envelope_completed_broadcast', $2::jsonb)`,
-            [
-              rec.envelope_id,
-              JSON.stringify({
-                recipients: Array.from(recipientsSet),
-                attachmentIncluded: attachments.length > 0,
-                storageKey: key,
-              }),
-            ]
-          )
-          .catch(() => {});
-      } catch (broadcastErr) {
-        console.error('Envelope completion broadcast error:', broadcastErr);
       }
     }
 
-    return c.json({ ok: true, envelopeCompleted, signed_pdf_key: storedPdfKey });
+    return c.json({ ok: true, envelopeCompleted, signed_pdf_key: storedPdfKey, envelope_id: envelopeId });
   } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('Submit envelope signature error:', err);

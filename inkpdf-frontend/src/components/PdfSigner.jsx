@@ -91,7 +91,6 @@ function removeLightBackground(ctx, width, height, threshold = 195) {
     const b = data[i + 2];
     const minChannel = Math.min(r, g, b);
     const maxChannel = Math.max(r, g, b);
-    // Treat low-saturation bright/grey paper pixels as transparent
     if (minChannel >= threshold && maxChannel - minChannel <= 28) {
       data[i + 3] = 0;
     }
@@ -167,6 +166,45 @@ async function dataUrlToUint8Array(dataUrl) {
   return new Uint8Array(await blob.arrayBuffer());
 }
 
+function uint8ToBase64(bytes) {
+  if (!bytes || !bytes.length) return '';
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, slice);
+  }
+  return btoa(binary);
+}
+
+async function finalizeEnvelopePdfOnServer(
+  envelopeId,
+  signedPdfBytes,
+  token,
+  { updateDocHash = false } = {}
+) {
+  if (!envelopeId || !signedPdfBytes || !token) return null;
+  const res = await fetch(
+    `${API_BASE}/api/envelopes/${encodeURIComponent(envelopeId)}/finalize-pdf`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${token}`,
+      },
+      body: JSON.stringify({
+        pdfBase64: uint8ToBase64(signedPdfBytes),
+        updateDocHash,
+      }),
+    }
+  );
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Failed to finalize PDF (${res.status}).`);
+  }
+  return data;
+}
+
 export default function PdfSigner({
   initialFile = null,
   signingToken: propSigningToken = null,
@@ -196,138 +234,138 @@ export default function PdfSigner({
   ]);
   const [creatingEnvelope, setCreatingEnvelope] = useState(false);
   const [createdEnvelope, setCreatedEnvelope] = useState(null);
-  
-  // Envelope inbox state (owner view: In Progress / Completed / Expired)
-const [showInbox, setShowInbox] = useState(false);
-const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'in_progress' | 'completed' | 'expired'
-const [envelopes, setEnvelopes] = useState([]);
-const [envelopesLoading, setEnvelopesLoading] = useState(false);
-const [envelopesError, setEnvelopesError] = useState('');
-const [expandedEnvelopeId, setExpandedEnvelopeId] = useState(null);
-const [envelopeDetails, setEnvelopeDetails] = useState({});
 
-const loadEnvelopes = useCallback(
-  async (filter = statusFilter) => {
-    if (!authToken || isEnvelopeMode) return;
-    setEnvelopesLoading(true);
-    setEnvelopesError('');
+  // Envelope inbox state (owner view: In Progress / Completed / Expired)
+  const [showInbox, setShowInbox] = useState(false);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [envelopes, setEnvelopes] = useState([]);
+  const [envelopesLoading, setEnvelopesLoading] = useState(false);
+  const [envelopesError, setEnvelopesError] = useState('');
+  const [expandedEnvelopeId, setExpandedEnvelopeId] = useState(null);
+  const [envelopeDetails, setEnvelopeDetails] = useState({});
+
+  const loadEnvelopes = useCallback(
+    async (filter = statusFilter) => {
+      if (!authToken || isEnvelopeMode) return;
+      setEnvelopesLoading(true);
+      setEnvelopesError('');
+      try {
+        const qs =
+          filter === 'in_progress'
+            ? '?status=sent,in_progress'
+            : filter === 'all'
+            ? ''
+            : `?status=${encodeURIComponent(filter)}`;
+        const res = await fetch(`${API_BASE}/api/envelopes${qs}`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to load envelopes.');
+        }
+        setEnvelopes(Array.isArray(data.envelopes) ? data.envelopes : []);
+      } catch (err) {
+        setEnvelopesError(err.message || 'Unable to load envelopes.');
+      } finally {
+        setEnvelopesLoading(false);
+      }
+    },
+    [authToken, isEnvelopeMode, statusFilter]
+  );
+
+  useEffect(() => {
+    if (showInbox && authToken && !isEnvelopeMode) {
+      loadEnvelopes(statusFilter);
+    }
+  }, [showInbox, statusFilter, authToken, isEnvelopeMode, loadEnvelopes]);
+
+  const toggleEnvelopeDetail = async (envelopeId) => {
+    if (expandedEnvelopeId === envelopeId) {
+      setExpandedEnvelopeId(null);
+      return;
+    }
+    setExpandedEnvelopeId(envelopeId);
+    if (envelopeDetails[envelopeId] || !authToken) return;
     try {
-      const qs =
-        filter === 'in_progress'
-          ? '?status=sent,in_progress'
-          : filter === 'all'
-          ? ''
-          : `?status=${encodeURIComponent(filter)}`;
-      const res = await fetch(`${API_BASE}/api/envelopes${qs}`, {
+      const res = await fetch(`${API_BASE}/api/envelopes/${encodeURIComponent(envelopeId)}`, {
         headers: { Authorization: `Bearer ${authToken}` },
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to load envelopes.');
+      if (res.ok) {
+        setEnvelopeDetails((prev) => ({ ...prev, [envelopeId]: data }));
       }
-      setEnvelopes(Array.isArray(data.envelopes) ? data.envelopes : []);
-    } catch (err) {
-      setEnvelopesError(err.message || 'Unable to load envelopes.');
-    } finally {
-      setEnvelopesLoading(false);
+    } catch {
+      // Keep card expanded even if audit fetch fails
     }
-  },
-  [authToken, isEnvelopeMode, statusFilter]
-);
+  };
 
-useEffect(() => {
-  if (showInbox && authToken && !isEnvelopeMode) {
-    loadEnvelopes(statusFilter);
-  }
-}, [showInbox, statusFilter, authToken, isEnvelopeMode, loadEnvelopes]);
+  const [downloadingEnvelopeId, setDownloadingEnvelopeId] = useState(null);
+  const [envelopeDownloadErrors, setEnvelopeDownloadErrors] = useState({});
 
-const toggleEnvelopeDetail = async (envelopeId) => {
-  if (expandedEnvelopeId === envelopeId) {
-    setExpandedEnvelopeId(null);
-    return;
-  }
-  setExpandedEnvelopeId(envelopeId);
-  if (envelopeDetails[envelopeId] || !authToken) return;
-  try {
-    const res = await fetch(`${API_BASE}/api/envelopes/${encodeURIComponent(envelopeId)}`, {
-      headers: { Authorization: `Bearer ${authToken}` },
-    });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok) {
-      setEnvelopeDetails((prev) => ({ ...prev, [envelopeId]: data }));
-    }
-  } catch {
-    // Keep card expanded even if audit fetch fails
-  }
-};
+  const downloadEnvelopePdf = async (env) => {
+    if (!env?.id || downloadingEnvelopeId) return;
 
-const [downloadingEnvelopeId, setDownloadingEnvelopeId] = useState(null);
-const [envelopeDownloadErrors, setEnvelopeDownloadErrors] = useState({});
-
-const downloadEnvelopePdf = async (env) => {
-  if (!env?.id || downloadingEnvelopeId) return;
-
-  if (!authToken) {
-    onRequireAuth?.();
-    setEnvelopeDownloadErrors((prev) => ({
-      ...prev,
-      [env.id]: 'Sign in required to download the signed PDF.',
-    }));
-    return;
-  }
-
-  setDownloadingEnvelopeId(env.id);
-  setEnvelopeDownloadErrors((prev) => ({ ...prev, [env.id]: '' }));
-
-  try {
-    const res = await fetch(`${API_BASE}/api/envelopes/${encodeURIComponent(env.id)}/download`, {
-      headers: { Authorization: `Bearer ${authToken}` },
-    });
-
-    if (res.status === 404) {
+    if (!authToken) {
+      onRequireAuth?.();
       setEnvelopeDownloadErrors((prev) => ({
         ...prev,
-        [env.id]: 'Finalized PDF is not available yet for this envelope.',
+        [env.id]: 'Sign in required to download the signed PDF.',
       }));
       return;
     }
 
-    if (res.status === 401) {
-      onRequireAuth?.();
-      throw new Error('Session expired. Please sign in again.');
+    setDownloadingEnvelopeId(env.id);
+    setEnvelopeDownloadErrors((prev) => ({ ...prev, [env.id]: '' }));
+
+    try {
+      const res = await fetch(`${API_BASE}/api/envelopes/${encodeURIComponent(env.id)}/download`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+
+      if (res.status === 404) {
+        setEnvelopeDownloadErrors((prev) => ({
+          ...prev,
+          [env.id]: 'Finalized PDF is not available yet for this envelope.',
+        }));
+        return;
+      }
+
+      if (res.status === 401) {
+        onRequireAuth?.();
+        throw new Error('Session expired. Please sign in again.');
+      }
+
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Download failed (${res.status}).`);
+      }
+
+      const blob = await res.blob();
+      const disposition = res.headers.get('Content-Disposition') || '';
+      const match = disposition.match(/filename="?([^";]+)"?/i);
+      const safeTitle =
+        String(env.title || 'envelope')
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'envelope';
+      const filename = match?.[1] || `Signed-${safeTitle}.pdf`;
+
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      setEnvelopeDownloadErrors((prev) => ({
+        ...prev,
+        [env.id]: err.message || 'Unable to download PDF.',
+      }));
+    } finally {
+      setDownloadingEnvelopeId(null);
     }
-
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error || `Download failed (${res.status}).`);
-    }
-
-    const blob = await res.blob();
-    const disposition = res.headers.get('Content-Disposition') || '';
-    const match = disposition.match(/filename="?([^";]+)"?/i);
-    const safeTitle =
-      String(env.title || 'envelope')
-        .replace(/[^a-zA-Z0-9._-]+/g, '_')
-        .replace(/^_+|_+$/g, '') || 'envelope';
-    const filename = match?.[1] || `Signed-${safeTitle}.pdf`;
-
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } catch (err) {
-    setEnvelopeDownloadErrors((prev) => ({
-      ...prev,
-      [env.id]: err.message || 'Unable to download PDF.',
-    }));
-  } finally {
-    setDownloadingEnvelopeId(null);
-  }
-};
+  };
 
   // Tier 6 envelope magic-link state
   const [envelopeSession, setEnvelopeSession] = useState(null);
@@ -405,7 +443,7 @@ const downloadEnvelopePdf = async (env) => {
     setSigMode(nextMode);
   };
 
-  // Load Tier 6 envelope session when on /sign/:token
+  // Load Tier 6 envelope session + source PDF (when available) on /sign/:token
   useEffect(() => {
     if (!signingToken) {
       setEnvelopeLoading(false);
@@ -430,7 +468,8 @@ const downloadEnvelopePdf = async (env) => {
         }
 
         setEnvelopeSession(session);
-        setFileName(`${session.title || 'Envelope'}.pdf`);
+        const safeBaseName = `${session.title || 'Envelope'}.pdf`;
+        setFileName(safeBaseName);
 
         const schema = Array.isArray(session.field_schema) ? session.field_schema : [];
         const existingValues = session.signed_values || {};
@@ -460,6 +499,23 @@ const downloadEnvelopePdf = async (env) => {
             if (firstSig.w != null) setSigWidth(Math.max(40, Number(firstSig.w)));
             if (firstSig.h != null) setSigHeight(Math.max(24, Number(firstSig.h)));
           }
+        }
+
+        // Best-effort source PDF fetch for preview & optional client-side flattening
+        try {
+          const pdfRes = await fetch(
+            `${API_BASE}/api/envelopes/sign/${encodeURIComponent(signingToken)}/pdf`
+          );
+          if (pdfRes.ok && !cancelled) {
+            const buf = await pdfRes.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            if (bytes.byteLength > 0) {
+              setPdfBytes(bytes);
+              setPdfFile(new File([bytes], safeBaseName, { type: 'application/pdf' }));
+            }
+          }
+        } catch {
+          // Ignore 404 or network errors for legacy envelopes without a stored source PDF
         }
       } catch (err) {
         if (!cancelled) {
@@ -656,33 +712,43 @@ const downloadEnvelopePdf = async (env) => {
     setCreatingEnvelope(true);
     try {
       const docHash = await sha256Hex(pdfBytes);
+      const cleanTitle = (envelopeTitle || fileName || 'Document').trim().replace(/\.pdf$/i, '');
+      const payload = {
+        title: cleanTitle,
+        doc_hash: docHash,
+        routing_mode: routingMode,
+        expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
+        recipients: cleanedRecipients,
+        field_schema: [
+          {
+            id: 'sig-primary',
+            type: 'signature',
+            label: 'Signature',
+            required: true,
+            page: Number(pageIndex) + 1,
+            x: Number(sigX) || 100,
+            y: Number(sigY) || 100,
+            w: Number(sigWidth) || 160,
+            h: Number(sigHeight) || 70,
+          },
+          ...formFields,
+        ],
+      };
+
+      const formData = new FormData();
+      const sourceBlob =
+        pdfFile instanceof Blob
+          ? pdfFile
+          : new Blob([pdfBytes], { type: 'application/pdf' });
+      formData.append('file', sourceBlob, fileName || `${cleanTitle}.pdf`);
+      formData.append('payload', JSON.stringify(payload));
+
       const res = await fetch(`${API_BASE}/api/envelopes`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
           Authorization: `Bearer ${authToken}`,
         },
-        body: JSON.stringify({
-          title: (envelopeTitle || fileName || 'Document').trim().replace(/\.pdf$/i, ''),
-          doc_hash: docHash,
-          routing_mode: routingMode,
-          expires_at: expiresAt ? new Date(expiresAt).toISOString() : null,
-          recipients: cleanedRecipients,
-          field_schema: [
-            {
-              id: 'sig-primary',
-              type: 'signature',
-              label: 'Signature',
-              required: true,
-              page: Number(pageIndex) + 1,
-              x: Number(sigX) || 100,
-              y: Number(sigY) || 100,
-              w: Number(sigWidth) || 160,
-              h: Number(sigHeight) || 70,
-            },
-            ...formFields,
-          ],
-        }),
+        body: formData,
       });
 
       const data = await res.json().catch(() => ({}));
@@ -694,8 +760,9 @@ const downloadEnvelopePdf = async (env) => {
         throw new Error(data.error || `Failed to create envelope (${res.status}).`);
       }
 
-      setCreatedEnvelope(data.envelope || data);
-	  if (showInbox) loadEnvelopes(statusFilter);
+      const envelope = data.envelope || data;
+      setCreatedEnvelope(envelope);
+      if (showInbox) loadEnvelopes(statusFilter);
       onEnvelopeCreated?.(data);
     } catch (err) {
       setActionError(err.message || 'Unable to create envelope.');
@@ -765,6 +832,32 @@ const downloadEnvelopePdf = async (env) => {
       fieldValues.signature = sigDataUrl;
     }
 
+    // Worker stamps source.pdf + envelope_audit_events on final submit;
+    // optionally include signedPdfBase64 if client-side bytes are present.
+    let signedPdfBase64 = null;
+    if (pdfBytes && sigDataUrl) {
+      try {
+        const sigBytes = await dataUrlToUint8Array(sigDataUrl);
+        const activeFields = formFields.filter(
+          (f) => f.type !== 'signature' && String(f.value || '').trim()
+        );
+        const flattenedBytes = await signPDF(
+          pdfBytes,
+          sigBytes,
+          Number(pageIndex) || 0,
+          Number(sigX) || 100,
+          Number(sigY) || 100,
+          Number(sigWidth) || 160,
+          Number(sigHeight) || 70,
+          'png',
+          activeFields
+        );
+        signedPdfBase64 = uint8ToBase64(flattenedBytes);
+      } catch {
+        signedPdfBase64 = null;
+      }
+    }
+
     setSigning(true);
     setEnvelopeError('');
     try {
@@ -773,13 +866,17 @@ const downloadEnvelopePdf = async (env) => {
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fieldValues }),
+          body: JSON.stringify({
+            fieldValues,
+            ...(signedPdfBase64 ? { signedPdfBase64 } : {}),
+          }),
         }
       );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(data.error || 'Failed to submit envelope signature.');
       }
+
       setEnvelopeSubmitted(true);
       setEnvelopeResult(data);
       setSuccess(true);
@@ -839,6 +936,13 @@ const downloadEnvelopePdf = async (env) => {
         'png',
         activeFields
       );
+
+      const envelopeIdForFinalize = createdEnvelope?.id || createdEnvelope?.envelope_id;
+      if (envelopeIdForFinalize && authToken) {
+        await finalizeEnvelopePdfOnServer(envelopeIdForFinalize, signedPdfBytes, authToken).catch(
+          (err) => console.error('Finalize PDF upload error:', err)
+        );
+      }
 
       const resultBlob = new Blob([signedPdfBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(resultBlob);
@@ -904,19 +1008,19 @@ const downloadEnvelopePdf = async (env) => {
               <Users className="w-4 h-4" />
               <span>{builderOpen ? 'Hide Multi-Sign' : 'Send Multi-Sign'}</span>
             </button>
-			
-			<button
-			  type="button"
-			  onClick={() => setShowInbox((v) => !v)}
-			  className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold border transition ${
-				showInbox
-				  ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
-				  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-			  }`}
-			>
-			  <Clock className="w-4 h-4" />
-			  <span>{showInbox ? 'Hide Envelopes' : 'Envelopes'}</span>
-			</button>
+
+            <button
+              type="button"
+              onClick={() => setShowInbox((v) => !v)}
+              className={`flex items-center gap-2 px-3.5 py-2 rounded-lg text-sm font-semibold border transition ${
+                showInbox
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              <Clock className="w-4 h-4" />
+              <span>{showInbox ? 'Hide Envelopes' : 'Envelopes'}</span>
+            </button>
 
             <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
               <Upload className="w-4 h-4" />
@@ -926,162 +1030,162 @@ const downloadEnvelopePdf = async (env) => {
           </div>
         )}
       </div>
-	  
-	  {!isEnvelopeMode && showInbox && (
-  <div className="w-full mb-6 bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-4">
-    <div className="flex items-center justify-between gap-3 flex-wrap">
-      <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-semibold">
-        {[
-          { id: 'all', label: 'All' },
-          { id: 'in_progress', label: 'In Progress' },
-          { id: 'completed', label: 'Completed' },
-          { id: 'expired', label: 'Expired' },
-        ].map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setStatusFilter(tab.id)}
-            className={`px-3 py-1.5 rounded-md transition ${
-              statusFilter === tab.id
-                ? 'bg-white text-indigo-700 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </div>
 
-      <button
-        type="button"
-        onClick={() => loadEnvelopes(statusFilter)}
-        disabled={envelopesLoading}
-        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 disabled:opacity-50"
-      >
-        <RefreshCw className={`w-3.5 h-3.5 ${envelopesLoading ? 'animate-spin' : ''}`} />
-        Refresh
-      </button>
-    </div>
-
-    {!authToken ? (
-      <p className="text-xs text-slate-500">Sign in to view your in-progress and completed envelopes.</p>
-    ) : envelopesError ? (
-      <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
-        {envelopesError}
-      </div>
-    ) : envelopesLoading && envelopes.length === 0 ? (
-      <p className="text-xs text-slate-500">Loading envelopes…</p>
-    ) : envelopes.length === 0 ? (
-      <p className="text-xs text-slate-500">No envelopes match this filter yet.</p>
-    ) : (
-      <div className="space-y-2.5">
-        {envelopes.map((env) => {
-          const envRecipients = Array.isArray(env.recipients) ? env.recipients : [];
-          const signedCount = envRecipients.filter((r) => r.status === 'signed').length;
-          const isExpanded = expandedEnvelopeId === env.id;
-          const detail = envelopeDetails[env.id];
-          const badgeClass =
-            env.status === 'completed'
-              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-              : env.status === 'expired'
-              ? 'bg-rose-50 text-rose-700 border-rose-200'
-              : 'bg-amber-50 text-amber-700 border-amber-200';
-		{env.status === 'completed' && (
-		  <button
-			type="button"
-			disabled={downloadingEnvelopeId === env.id}
-			onClick={() => downloadEnvelopePdf(env)}
-			className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-50"
-		  >
-			<Download className="w-3.5 h-3.5" />
-			<span>{downloadingEnvelopeId === env.id ? 'Downloading…' : 'Download PDF'}</span>
-		  </button>
-		)}
-		
-		{envelopeDownloadErrors[env.id] && (
-		  <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
-			{envelopeDownloadErrors[env.id]}
-		  </p>
-		)}
-
-          return (
-            <div key={env.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
-              <div className="flex items-start justify-between gap-3 flex-wrap">
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="text-sm font-semibold text-slate-800 truncate">{env.title}</span>
-                    <span className={`text-[11px] px-2 py-0.5 rounded-full border font-semibold ${badgeClass}`}>
-                      {env.status}
-                    </span>
-                  </div>
-                  <p className="text-xs text-slate-500">
-                    {signedCount}/{envRecipients.length} signed · {env.routing_mode} · SHA-256:{' '}
-                    <span className="font-mono">{String(env.doc_hash || '').slice(0, 12)}…</span>
-                  </p>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {env.doc_hash && (
-                    <button
-                      type="button"
-                      onClick={() => navigator.clipboard?.writeText(String(env.doc_hash))}
-                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-xs text-slate-700 hover:bg-slate-100"
-                    >
-                      <Copy className="w-3 h-3" /> Hash
-                    </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => toggleEnvelopeDetail(env.id)}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
-                  >
-                    <span>{isExpanded ? 'Hide Audit' : 'Audit Trail'}</span>
-                    {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap gap-1.5">
-                {envRecipients.map((r) => (
-                  <span
-                    key={r.id || r.email}
-                    className={`text-[11px] px-2 py-0.5 rounded-md border ${
-                      r.status === 'signed'
-                        ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                        : 'bg-white text-slate-600 border-slate-200'
-                    }`}
-                  >
-                    {r.name || r.email} ({r.status})
-                  </span>
-                ))}
-              </div>
-
-              {isExpanded && (
-                <div className="pt-2 border-t border-slate-200 text-xs text-slate-600 space-y-1">
-                  {!detail ? (
-                    <p className="text-slate-400">Loading audit events…</p>
-                  ) : (detail.auditEvents || []).length === 0 ? (
-                    <p className="text-slate-400">No audit events recorded yet.</p>
-                  ) : (
-                    detail.auditEvents.map((ev) => (
-                      <div key={ev.id} className="flex items-center justify-between gap-2">
-                        <span className="font-mono text-[11px] text-slate-700">{ev.event_type}</span>
-                        <span className="text-[11px] text-slate-500">
-                          {ev.meta?.actorEmail ? `${ev.meta.actorEmail} · ` : ''}
-                          {new Date(ev.created_at).toLocaleString()}
-                        </span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              )}
+      {!isEnvelopeMode && showInbox && (
+        <div className="w-full mb-6 bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-4">
+          <div className="flex items-center justify-between gap-3 flex-wrap">
+            <div className="inline-flex rounded-lg bg-slate-100 p-1 border border-slate-200 text-xs font-semibold">
+              {[
+                { id: 'all', label: 'All' },
+                { id: 'in_progress', label: 'In Progress' },
+                { id: 'completed', label: 'Completed' },
+                { id: 'expired', label: 'Expired' },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setStatusFilter(tab.id)}
+                  className={`px-3 py-1.5 rounded-md transition ${
+                    statusFilter === tab.id
+                      ? 'bg-white text-indigo-700 shadow-sm'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
-          );
-        })}
-      </div>
-    )}
-  </div>
-)}
+
+            <button
+              type="button"
+              onClick={() => loadEnvelopes(statusFilter)}
+              disabled={envelopesLoading}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${envelopesLoading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
+
+          {!authToken ? (
+            <p className="text-xs text-slate-500">Sign in to view your in-progress and completed envelopes.</p>
+          ) : envelopesError ? (
+            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700">
+              {envelopesError}
+            </div>
+          ) : envelopesLoading && envelopes.length === 0 ? (
+            <p className="text-xs text-slate-500">Loading envelopes…</p>
+          ) : envelopes.length === 0 ? (
+            <p className="text-xs text-slate-500">No envelopes match this filter yet.</p>
+          ) : (
+            <div className="space-y-2.5">
+              {envelopes.map((env) => {
+                const envRecipients = Array.isArray(env.recipients) ? env.recipients : [];
+                const signedCount = envRecipients.filter((r) => r.status === 'signed').length;
+                const isExpanded = expandedEnvelopeId === env.id;
+                const detail = envelopeDetails[env.id];
+                const badgeClass =
+                  env.status === 'completed'
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : env.status === 'expired'
+                    ? 'bg-rose-50 text-rose-700 border-rose-200'
+                    : 'bg-amber-50 text-amber-700 border-amber-200';
+
+                return (
+                  <div key={env.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+                    <div className="flex items-start justify-between gap-3 flex-wrap">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-semibold text-slate-800 truncate">{env.title}</span>
+                          <span className={`text-[11px] px-2 py-0.5 rounded-full border font-semibold ${badgeClass}`}>
+                            {env.status}
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500">
+                          {signedCount}/{envRecipients.length} signed · {env.routing_mode} · SHA-256:{' '}
+                          <span className="font-mono">{String(env.doc_hash || '').slice(0, 12)}…</span>
+                        </p>
+                      </div>
+
+                      <div className="flex items-center gap-2 flex-wrap">
+                        {env.status === 'completed' && (
+                          <button
+                            type="button"
+                            disabled={downloadingEnvelopeId === env.id}
+                            onClick={() => downloadEnvelopePdf(env)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-50"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>{downloadingEnvelopeId === env.id ? 'Downloading…' : 'Download PDF'}</span>
+                          </button>
+                        )}
+                        {env.doc_hash && (
+                          <button
+                            type="button"
+                            onClick={() => navigator.clipboard?.writeText(String(env.doc_hash))}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-xs text-slate-700 hover:bg-slate-100"
+                          >
+                            <Copy className="w-3 h-3" /> Hash
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => toggleEnvelopeDetail(env.id)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+                        >
+                          <span>{isExpanded ? 'Hide Audit' : 'Audit Trail'}</span>
+                          {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                        </button>
+                      </div>
+                    </div>
+
+                    {envelopeDownloadErrors[env.id] && (
+                      <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+                        {envelopeDownloadErrors[env.id]}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap gap-1.5">
+                      {envRecipients.map((r) => (
+                        <span
+                          key={r.id || r.email}
+                          className={`text-[11px] px-2 py-0.5 rounded-md border ${
+                            r.status === 'signed'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-white text-slate-600 border-slate-200'
+                          }`}
+                        >
+                          {r.name || r.email} ({r.status})
+                        </span>
+                      ))}
+                    </div>
+
+                    {isExpanded && (
+                      <div className="pt-2 border-t border-slate-200 text-xs text-slate-600 space-y-1">
+                        {!detail ? (
+                          <p className="text-slate-400">Loading audit events…</p>
+                        ) : (detail.auditEvents || []).length === 0 ? (
+                          <p className="text-slate-400">No audit events recorded yet.</p>
+                        ) : (
+                          detail.auditEvents.map((ev) => (
+                            <div key={ev.id} className="flex items-center justify-between gap-2">
+                              <span className="font-mono text-[11px] text-slate-700">{ev.event_type}</span>
+                              <span className="text-[11px] text-slate-500">
+                                {ev.meta?.actorEmail ? `${ev.meta.actorEmail} · ` : ''}
+                                {new Date(ev.created_at).toLocaleString()}
+                              </span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {envelopeLoading ? (
         <div className="w-full p-8 text-center text-sm text-slate-600 bg-white rounded-xl border border-slate-200">
