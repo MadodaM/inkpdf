@@ -5,6 +5,10 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { Client } from 'pg';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import {
+  sendSigningInviteEmail,
+  sendEnvelopeCompletedEmail,
+} from './emailService.js';
 
 const app = new Hono();
 const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
@@ -25,7 +29,6 @@ const PRO_ONLY_OPERATIONS = new Set([
   'in_doc_edit',
 ]);
 
-// Constant-time string comparison for signature verification
 function timingSafeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
     return false;
@@ -48,7 +51,6 @@ async function sha256Hex(value) {
     .join('');
 }
 
-// Verify Yoco Standard Webhooks HMAC-SHA256 signature using Web Crypto
 async function verifyYocoSignature(rawBody, headers, secret) {
   const webhookId = headers.get('webhook-id');
   const webhookTimestamp = headers.get('webhook-timestamp');
@@ -324,6 +326,83 @@ function parseDataUrlPng(value) {
   return bytes ? { mime, bytes } : null;
 }
 
+function resolveFieldRect(field, placementOverride, page, imgDims) {
+  const { width: pageW, height: pageH } = page.getSize();
+  const boxW = Math.max(40, Number(placementOverride?.w ?? field?.w) || 160);
+  const boxH = Math.max(24, Number(placementOverride?.h ?? field?.h) || 70);
+
+  const coordSpace = placementOverride?.coord_space || field?.coord_space;
+  const anchorRatio = placementOverride?.anchor_ratio || field?.anchor_ratio;
+  const rawX = placementOverride?.x ?? field?.x;
+  const rawY = placementOverride?.y ?? field?.y;
+
+  let x;
+  let y;
+
+  if (coordSpace === 'pdf_bottom_left' && Number.isFinite(Number(rawX)) && Number.isFinite(Number(rawY))) {
+    x = Number(rawX);
+    y = Number(rawY);
+  } else if (
+    anchorRatio &&
+    typeof anchorRatio.x === 'number' &&
+    typeof anchorRatio.y === 'number'
+  ) {
+    x = anchorRatio.x * pageW - boxW / 2;
+    y = (1 - anchorRatio.y) * pageH - boxH / 2;
+  } else {
+    x = Number(rawX) || 72;
+    const topY = Number(rawY) || 100;
+    y = pageH - topY - boxH;
+  }
+
+  x = Math.max(12, Math.min(pageW - boxW - 12, x));
+  y = Math.max(12, Math.min(pageH - boxH - 12, y));
+
+  if (!imgDims) {
+    return { x, y, width: boxW, height: boxH, boxW, boxH };
+  }
+
+  const scale = Math.min(boxW / (imgDims.width || 1), boxH / (imgDims.height || 1));
+  const drawW = imgDims.width * scale;
+  const drawH = imgDims.height * scale;
+
+  return {
+    x: x + (boxW - drawW) / 2,
+    y: y + (boxH - drawH) / 2,
+    width: drawW,
+    height: drawH,
+    boxW,
+    boxH,
+  };
+}
+
+function findSchemaFieldForSubmission(fieldSchema, sub, fieldId, fieldKey) {
+  const actorEmail = String(sub.meta?.actorEmail || '').trim().toLowerCase();
+  const byIdAndEmail = fieldSchema.find(
+    (f) =>
+      f.id === fieldId &&
+      f.recipient_email &&
+      String(f.recipient_email).trim().toLowerCase() === actorEmail
+  );
+  if (byIdAndEmail) return byIdAndEmail;
+
+  const byId = fieldSchema.find((f) => f.id === fieldId);
+  if (byId) return byId;
+
+  if (fieldKey === 'signature' || fieldId === 'signature') {
+    const sigByEmail = fieldSchema.find(
+      (f) =>
+        f.type === 'signature' &&
+        f.recipient_email &&
+        String(f.recipient_email).trim().toLowerCase() === actorEmail
+    );
+    if (sigByEmail) return sigByEmail;
+    return fieldSchema.find((f) => f.type === 'signature') || null;
+  }
+
+  return null;
+}
+
 async function buildFinalizedEnvelopePdf({
   sourceBytes,
   envelope,
@@ -349,35 +428,46 @@ async function buildFinalizedEnvelopePdf({
 
   for (const sub of submissions) {
     const fieldValues = sub.fieldValues || {};
-    for (const schemaField of fieldSchema) {
-      const rawVal = fieldValues[schemaField.id];
-      if (!rawVal) continue;
+    const placementOverride = sub.meta?.placement || null;
 
-      const pageIdx = Math.max(0, (Number(schemaField.page) || 1) - 1);
-      const page = pages[pageIdx] || pages[pages.length - 1];
+    for (const [key, rawVal] of Object.entries(fieldValues)) {
+      if (!rawVal) continue;
+      const schemaField = findSchemaFieldForSubmission(fieldSchema, sub, key, key);
+      const isSignature = schemaField?.type === 'signature' || key === 'signature';
+
+      const targetPageNum =
+        Number(
+          (isSignature && placementOverride?.page) ||
+            schemaField?.page ||
+            1
+        ) || 1;
+      const pageIdx = Math.max(0, Math.min(pages.length - 1, targetPageNum - 1));
+      const page = pages[pageIdx];
       if (!page) continue;
 
-      const { height: pageHeight } = page.getSize();
-      const x = Number(schemaField.x) || 72;
-      const w = Number(schemaField.w) || 160;
-      const h = Number(schemaField.h) || 60;
-      const yFromTop = Number(schemaField.y) || 100;
-      const yPdf = Math.max(24, pageHeight - yFromTop - h);
-
-      if (schemaField.type === 'signature') {
+      if (isSignature) {
         const parsedImg = parseDataUrlPng(rawVal);
-        if (parsedImg) {
-          const embedded =
-            parsedImg.mime === 'png'
-              ? await pdfDoc.embedPng(parsedImg.bytes)
-              : await pdfDoc.embedJpg(parsedImg.bytes);
-          page.drawImage(embedded, { x, y: yPdf, width: w, height: h });
-        }
+        if (!parsedImg) continue;
+        const embedded =
+          parsedImg.mime === 'png'
+            ? await pdfDoc.embedPng(parsedImg.bytes)
+            : await pdfDoc.embedJpg(parsedImg.bytes);
+        const rect = resolveFieldRect(schemaField, placementOverride, page, {
+          width: embedded.width,
+          height: embedded.height,
+        });
+        page.drawImage(embedded, {
+          x: rect.x,
+          y: rect.y,
+          width: rect.width,
+          height: rect.height,
+        });
       } else if (typeof rawVal === 'string' && !rawVal.startsWith('data:image/')) {
-        page.drawText(`${schemaField.label || schemaField.id}: ${rawVal}`, {
-          x,
-          y: Math.max(24, pageHeight - yFromTop - 14),
-          size: Number(schemaField.fontSize) || 10,
+        const rect = resolveFieldRect(schemaField, null, page, null);
+        page.drawText(`${schemaField?.label || key}: ${rawVal}`, {
+          x: rect.x,
+          y: rect.y,
+          size: Number(schemaField?.fontSize) || 10,
           font,
           color: rgb(0.1, 0.12, 0.25),
         });
@@ -464,7 +554,6 @@ app.use('*', async (c, next) => {
   return corsMiddleware(c, next);
 });
 
-// OAuth User Lookup / Creation Helper
 async function findOrCreateOAuthUser(client, { email, provider, providerSub }) {
   const normalizedEmail = email?.toLowerCase().trim();
 
@@ -499,7 +588,7 @@ async function findOrCreateOAuthUser(client, { email, provider, providerSub }) {
   throw new Error('Provider did not supply a verified email address.');
 }
 
-// Remote PDF Proxy Route (avoids browser/extension CORS blocks & enforces 25 MB limit)
+// Remote PDF Proxy Route
 app.get('/api/proxy-pdf', async (c) => {
   const rawTarget = c.req.query('url');
   if (!rawTarget) {
@@ -704,7 +793,7 @@ app.post('/api/convert/url-to-pdf', async (c) => {
   }
 });
 
-// Tier 2 Format Conversion: PDF -> Word / Excel / PowerPoint (Pro-gated stateless bridge)
+// Tier 2 Format Conversion: PDF -> Word / Excel / PowerPoint
 app.post('/api/convert/pdf-to-office', async (c) => {
   const { errorResponse } = await enforceProRoute(
     c,
@@ -806,7 +895,7 @@ app.post('/api/convert/pdf-to-office', async (c) => {
   }
 });
 
-// Tier 3 In-Document Text & Image Editing: Pro-gated bridge
+// Tier 3 In-Document Text & Image Editing
 app.post('/api/edit/apply', async (c) => {
   const { errorResponse } = await enforceProRoute(
     c,
@@ -921,7 +1010,7 @@ app.post('/api/edit/apply', async (c) => {
   }
 });
 
-// Tier 3 Redaction: Pro-gated server-side flatten/redact bridge
+// Tier 3 Redaction
 app.post('/api/redact/flatten', async (c) => {
   const { errorResponse } = await enforceProRoute(
     c,
@@ -1225,7 +1314,6 @@ app.get('/api/envelopes/:id/download', async (c) => {
   }
 });
 
-// Persist finalized/signed PDF to Cloudflare R2 and record signed_pdf_key in Neon
 app.post('/api/envelopes/:id/finalize-pdf', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
@@ -1461,6 +1549,8 @@ app.post('/api/envelopes', async (c) => {
     }
 
     const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
+    const senderEmail = String(payload.email || '').trim();
+    const senderCompany = c.env.SENDER_COMPANY || c.env.BRAND_COMPANY || 'InkPDF';
     const insertedRecipients = [];
 
     for (const r of cleanRecipients) {
@@ -1477,24 +1567,21 @@ app.post('/api/envelopes', async (c) => {
       const rec = recRes.rows[0];
       const signUrl = `${appBaseUrl}/sign/${encodeURIComponent(rawToken)}`;
 
-      if (c.env.RESEND_API_KEY) {
-        const fromAddr = c.env.EMAIL_FROM || 'noreply@inkpdf.co';
-        await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            from: fromAddr,
-            to: [r.email],
-            subject: `Signature requested: ${title}`,
-            html: `<p>Hi ${r.name || r.email},</p><p>You have been invited to sign <strong>${title}</strong>: <a href="${signUrl}">${signUrl}</a></p>`,
-          }),
-        }).catch((err) => {
-          console.error('Envelope invite email error:', err);
-        });
-      }
+      await sendSigningInviteEmail({
+        toEmail: r.email,
+        recipientName: r.name || r.email,
+        envelopeTitle: title,
+        signUrl,
+        expiresAt: expiresAt ? expiresAt.toISOString() : null,
+        routingMode,
+        senderName: senderEmail,
+        senderCompany,
+        logoUrl: c.env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
+        isReminder: false,
+        env: c.env,
+      }).catch((err) => {
+        console.error('Envelope invite email error:', err);
+      });
 
       insertedRecipients.push(rec);
     }
@@ -1642,6 +1729,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
   }
 
   const fieldValues = body?.fieldValues && typeof body.fieldValues === 'object' ? body.fieldValues : {};
+  const placement = body?.placement && typeof body.placement === 'object' ? body.placement : null;
   let signedPdfBytes = null;
   if (body?.signedPdfBase64) {
     try {
@@ -1665,7 +1753,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
     await client.query('BEGIN');
 
     const recRes = await client.query(
-      `SELECT r.id, r.envelope_id, r.email, r.status, r.routing_order, e.routing_mode
+      `SELECT r.id, r.envelope_id, r.email, r.name, r.status, r.routing_order, e.routing_mode
        FROM envelope_recipients r
        JOIN envelopes e ON e.id = r.envelope_id
        WHERE TRIM(r.access_token_hash) = $1
@@ -1732,6 +1820,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
           signedPdfHash: storedPdfHash,
           fieldKeys: Object.keys(fieldValues),
           fieldValues,
+          placement,
           ip: c.req.header('CF-Connecting-IP') || null,
           userAgent: c.req.header('User-Agent') || null,
           country: c.req.header('CF-IPCountry') || null,
@@ -1834,6 +1923,9 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
 
       if (c.env.RESEND_API_KEY) {
         try {
+          const recipientNameByEmail = new Map(
+            recListRes.rows.map((r) => [String(r.email || '').trim().toLowerCase(), r.name || r.email])
+          );
           const recipientsSet = new Set(
             [metaRow?.owner_email, ...recListRes.rows.map((r) => r.email)]
               .map((e) => String(e || '').trim().toLowerCase())
@@ -1842,26 +1934,21 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
 
           const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
           const portalUrl = `${appBaseUrl}/envelopes/${encodeURIComponent(rec.envelope_id)}`;
-          const fromAddr = c.env.EMAIL_FROM || 'noreply@inkpdf.co';
+          const senderCompany = c.env.SENDER_COMPANY || c.env.BRAND_COMPANY || 'InkPDF';
 
           for (const partyEmail of recipientsSet) {
-            const payloadEmail = {
-              from: fromAddr,
-              to: [partyEmail],
-              subject: `Completed: ${metaRow?.title || 'Signed Envelope'}`,
-              html: `<p>All parties have signed <strong>${metaRow?.title || 'the document'}</strong>.</p><p>SHA-256 Document Hash: <code>${metaRow?.doc_hash || ''}</code></p><p>View status &amp; audit trail: <a href="${portalUrl}">${portalUrl}</a></p>`,
-            };
-            if (finalAttachments.length > 0) {
-              payloadEmail.attachments = finalAttachments;
-            }
-
-            await fetch('https://api.resend.com/emails', {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
-                'Content-Type': 'application/json',
-              },
-              body: JSON.stringify(payloadEmail),
+            await sendEnvelopeCompletedEmail({
+              toEmail: partyEmail,
+              recipientName: recipientNameByEmail.get(partyEmail) || partyEmail,
+              envelopeTitle: metaRow?.title || 'Signed Envelope',
+              envelopeId: rec.envelope_id,
+              docHash: metaRow?.doc_hash || '',
+              statusUrl: portalUrl,
+              senderName: metaRow?.owner_email || '',
+              senderCompany,
+              logoUrl: c.env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
+              attachments: finalAttachments,
+              env: c.env,
             }).catch((err) => console.error('Completion broadcast error:', err));
           }
 
@@ -1895,7 +1982,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
   }
 });
 
-// Envelope Maintenance (Single Canonical Definition)
+// Envelope Maintenance
 async function runWorkerEnvelopeMaintenance(env, { maxReminders = 3, reminderIntervalHours = 48 } = {}) {
   let client;
   const summary = { expiredCount: 0, remindersSent: 0, errors: [] };
@@ -1952,31 +2039,23 @@ async function runWorkerEnvelopeMaintenance(env, { maxReminders = 3, reminderInt
     );
 
     const appBaseUrl = (env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
+    const senderCompany = env.SENDER_COMPANY || env.BRAND_COMPANY || 'InkPDF';
 
     for (const row of dueRecipients.rows) {
       try {
         const portalUrl = `${appBaseUrl}/envelopes/${encodeURIComponent(row.envelope_id)}`;
         const nextReminderNumber = (row.reminder_count || 0) + 1;
 
-        if (env.RESEND_API_KEY) {
-          const fromAddr = env.EMAIL_FROM || 'noreply@inkpdf.co';
-          const emailRes = await fetch('https://api.resend.com/emails', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${env.RESEND_API_KEY}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              from: fromAddr,
-              to: [row.email],
-              subject: `Reminder (${nextReminderNumber}/${maxReminders}): ${row.title || 'Document awaiting your signature'}`,
-              html: `<p>Hi ${row.name || row.email},</p><p>This is a reminder to review and sign your document: <a href="${portalUrl}">${portalUrl}</a></p>`,
-            }),
-          });
-          if (!emailRes.ok) {
-            throw new Error(`Resend failed (${emailRes.status})`);
-          }
-        }
+        await sendSigningInviteEmail({
+          toEmail: row.email,
+          recipientName: row.name || row.email,
+          envelopeTitle: row.title || 'Document awaiting your signature',
+          signUrl: portalUrl,
+          senderCompany,
+          logoUrl: env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
+          isReminder: true,
+          env,
+        });
 
         await client.query(
           `UPDATE envelope_recipients
@@ -2343,7 +2422,7 @@ app.post('/api/usage/log', async (c) => {
   }
 });
 
-// Yoco Checkout Session Creation (ZAR 150/month Pro)
+// Yoco Checkout Session Creation
 app.post('/api/create-checkout-session', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
@@ -2377,7 +2456,7 @@ app.post('/api/create-checkout-session', async (c) => {
         Authorization: `Bearer ${c.env.YOCO_SECRET_KEY}`,
       },
       body: JSON.stringify({
-        amount: 15000, // R150.00 in cents
+        amount: 15000,
         currency: 'ZAR',
         successUrl,
         cancelUrl,
