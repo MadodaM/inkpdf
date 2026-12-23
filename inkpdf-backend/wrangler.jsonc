@@ -17,11 +17,7 @@
 	"r2_buckets": [
 		{
 			"binding": "ENVELOPES_BUCKET",
-			"bucket_name": "inkpdf-envelopes"
-		},
-		{
 			"bucket_name": "inkpdf-envelopes",
-			"binding": "inkpdf_envelopes",
 			"remote": true
 		}
 	]

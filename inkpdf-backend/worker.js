@@ -10,6 +10,8 @@ const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/ke
 
 const MAX_PROXY_PDF_BYTES = 25 * 1024 * 1024; // 25 MB
 const MAX_CONVERT_FILE_BYTES = 25 * 1024 * 1024; // 25 MB
+const MAX_FINAL_PDF_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_EMAIL_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB
 const PROXY_FETCH_TIMEOUT_MS = 12000;
 const CONVERT_TIMEOUT_MS = 30000;
 const ALLOWED_OFFICE_FORMATS = new Set(['docx', 'xlsx', 'pptx']);
@@ -35,7 +37,10 @@ function timingSafeEqual(a, b) {
 }
 
 async function sha256Hex(value) {
-  const bytes = new TextEncoder().encode(String(value));
+  const bytes =
+    value instanceof Uint8Array
+      ? value
+      : new TextEncoder().encode(String(value));
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(digest))
     .map((b) => b.toString(16).padStart(2, '0'))
@@ -52,7 +57,6 @@ async function verifyYocoSignature(rawBody, headers, secret) {
     return false;
   }
 
-  // Reject stale timestamps (> 5 minutes) to mitigate replay attacks
   const nowSec = Math.floor(Date.now() / 1000);
   const tsSec = Number(webhookTimestamp);
   if (!Number.isFinite(tsSec) || Math.abs(nowSec - tsSec) > 300) {
@@ -148,6 +152,19 @@ function startsWithPdfHeader(bytes) {
     bytes[3] === 0x46 &&
     bytes[4] === 0x2d
   );
+}
+
+function decodeBase64Pdf(base64Input) {
+  if (typeof base64Input !== 'string' || !base64Input.trim()) return null;
+  const cleaned = base64Input.includes(',')
+    ? base64Input.slice(base64Input.indexOf(',') + 1)
+    : base64Input;
+  const binary = atob(cleaned.replace(/\s+/g, ''));
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
 }
 
 function evaluateProSubscription(row) {
@@ -886,6 +903,7 @@ app.get('/api/envelopes', async (c) => {
       `SELECT e.id,
               e.title,
               e.doc_hash,
+              e.signed_pdf_key,
               e.routing_mode,
               e.status,
               e.expires_at,
@@ -934,7 +952,7 @@ app.get('/api/envelopes/:id', async (c) => {
   try {
     client = await getDb(c.env);
     const envRes = await client.query(
-      `SELECT id, title, doc_hash, routing_mode, status, expires_at, created_at, updated_at
+      `SELECT id, title, doc_hash, signed_pdf_key, routing_mode, status, expires_at, created_at, updated_at
        FROM envelopes
        WHERE id = $1 AND owner_id = $2
        LIMIT 1`,
@@ -986,7 +1004,7 @@ app.get('/api/envelopes/:id/download', async (c) => {
     client = await getDb(c.env);
 
     const envRes = await client.query(
-      `SELECT id, owner_id, title, status, doc_hash
+      `SELECT id, owner_id, title, status, doc_hash, signed_pdf_key
        FROM envelopes
        WHERE id = $1
        LIMIT 1`,
@@ -997,7 +1015,6 @@ app.get('/api/envelopes/:id/download', async (c) => {
     }
     const envelope = envRes.rows[0];
 
-    // Authorize either authenticated owner OR recipient magic token (if still valid/hashed)
     let authorized = false;
     const authHeader = c.req.header('Authorization');
     if (authHeader?.startsWith('Bearer ')) {
@@ -1026,7 +1043,7 @@ app.get('/api/envelopes/:id/download', async (c) => {
       return c.json({ error: 'Unauthorized' }, 401);
     }
 
-    const key = envelopePdfKey(envelopeId);
+    const key = envelope.signed_pdf_key || envelopePdfKey(envelopeId);
     const obj = await c.env.ENVELOPES_BUCKET.get(key);
     if (!obj) {
       return c.json(
@@ -1035,9 +1052,10 @@ app.get('/api/envelopes/:id/download', async (c) => {
       );
     }
 
-    const safeTitle = String(envelope.title || 'envelope')
-      .replace(/[^a-zA-Z0-9._-]+/g, '_')
-      .replace(/^_+|_+$/g, '') || 'envelope';
+    const safeTitle =
+      String(envelope.title || 'envelope')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'envelope';
 
     return new Response(obj.body, {
       status: 200,
@@ -1052,6 +1070,112 @@ app.get('/api/envelopes/:id/download', async (c) => {
   } catch (err) {
     console.error('Download envelope PDF error:', err);
     return c.json({ error: 'Failed to download envelope PDF' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+// Persist finalized/signed PDF to Cloudflare R2 and record signed_pdf_key in Neon
+app.post('/api/envelopes/:id/finalize-pdf', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  const envelopeId = String(c.req.param('id') || '').trim();
+  if (!envelopeId) return c.json({ error: 'Missing envelope id' }, 400);
+
+  if (!c.env.ENVELOPES_BUCKET) {
+    return c.json({ error: 'Envelope PDF storage is not configured' }, 501);
+  }
+
+  let pdfBytes = null;
+  let updateDocHash = false;
+
+  const contentType = (c.req.header('Content-Type') || '').toLowerCase();
+  try {
+    if (contentType.includes('multipart/form-data')) {
+      const formData = await c.req.formData();
+      const file = formData.get('file');
+      if (!file || typeof file.arrayBuffer !== 'function') {
+        return c.json({ error: 'Missing file in form data' }, 400);
+      }
+      if (typeof file.size === 'number' && file.size > MAX_FINAL_PDF_BYTES) {
+        return c.json({ error: 'PDF exceeds 15 MB limit' }, 413);
+      }
+      pdfBytes = new Uint8Array(await file.arrayBuffer());
+      updateDocHash = String(formData.get('updateDocHash') || 'false') === 'true';
+    } else if (contentType.includes('application/pdf')) {
+      pdfBytes = new Uint8Array(await c.req.arrayBuffer());
+    } else {
+      const body = await c.req.json().catch(() => null);
+      pdfBytes = decodeBase64Pdf(body?.pdfBase64 || body?.signedPdfBase64);
+      updateDocHash = Boolean(body?.updateDocHash);
+    }
+  } catch {
+    return c.json({ error: 'Invalid PDF payload' }, 400);
+  }
+
+  if (!pdfBytes || pdfBytes.byteLength === 0) {
+    return c.json({ error: 'Missing PDF bytes' }, 400);
+  }
+  if (pdfBytes.byteLength > MAX_FINAL_PDF_BYTES) {
+    return c.json({ error: 'PDF exceeds 15 MB limit' }, 413);
+  }
+  if (!startsWithPdfHeader(pdfBytes)) {
+    return c.json({ error: 'Uploaded payload is not a valid PDF' }, 415);
+  }
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const envRes = await client.query(
+      `SELECT id, owner_id, doc_hash
+       FROM envelopes
+       WHERE id = $1 AND owner_id = $2
+       LIMIT 1`,
+      [envelopeId, payload.userId]
+    );
+    if (envRes.rows.length === 0) {
+      return c.json({ error: 'Envelope not found' }, 404);
+    }
+
+    const finalHash = await sha256Hex(pdfBytes);
+    const key = await storeEnvelopePdf(c.env, envelopeId, pdfBytes, {
+      finalDocHash: finalHash,
+    });
+
+    await client.query(
+      `UPDATE envelopes
+       SET signed_pdf_key = $1,
+           doc_hash = CASE WHEN $2 THEN $3 ELSE doc_hash END,
+           updated_at = NOW()
+       WHERE id = $4`,
+      [key, updateDocHash, finalHash, envelopeId]
+    );
+
+    await client.query(
+      `INSERT INTO envelope_audit_events (envelope_id, event_type, meta)
+       VALUES ($1, 'envelope_pdf_finalized', $2::jsonb)`,
+      [
+        envelopeId,
+        JSON.stringify({
+          actorEmail: payload.email,
+          storageKey: key,
+          sizeBytes: pdfBytes.byteLength,
+          finalDocHash: finalHash,
+          previousDocHash: envRes.rows[0].doc_hash,
+        }),
+      ]
+    );
+
+    return c.json({
+      ok: true,
+      signed_pdf_key: key,
+      final_doc_hash: finalHash,
+      size_bytes: pdfBytes.byteLength,
+    });
+  } catch (err) {
+    console.error('Finalize envelope PDF error:', err);
+    return c.json({ error: 'Failed to store finalized PDF' }, 500);
   } finally {
     if (client) await client.end().catch(() => {});
   }
@@ -1257,6 +1381,17 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
   }
 
   const fieldValues = body?.fieldValues && typeof body.fieldValues === 'object' ? body.fieldValues : {};
+  let signedPdfBytes = null;
+  if (body?.signedPdfBase64) {
+    try {
+      signedPdfBytes = decodeBase64Pdf(body.signedPdfBase64);
+    } catch {
+      return c.json({ error: 'Invalid signedPdfBase64 payload' }, 400);
+    }
+    if (!signedPdfBytes || signedPdfBytes.byteLength > MAX_FINAL_PDF_BYTES || !startsWithPdfHeader(signedPdfBytes)) {
+      return c.json({ error: 'signedPdfBase64 must be a valid PDF under 15 MB' }, 415);
+    }
+  }
 
   let client;
   try {
@@ -1300,11 +1435,22 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
     );
     const envelopeCompleted = Number(remainingRes.rows[0]?.remaining || 0) === 0;
 
+    let storedPdfKey = null;
+    let storedPdfHash = null;
+    if (signedPdfBytes && c.env.ENVELOPES_BUCKET) {
+      storedPdfHash = await sha256Hex(signedPdfBytes);
+      storedPdfKey = await storeEnvelopePdf(c.env, rec.envelope_id, signedPdfBytes, {
+        finalDocHash: storedPdfHash,
+      });
+    }
+
     await client.query(
       `UPDATE envelopes
-       SET status = $1, updated_at = NOW()
-       WHERE id = $2`,
-      [envelopeCompleted ? 'completed' : 'in_progress', rec.envelope_id]
+       SET status = $1,
+           signed_pdf_key = COALESCE($2, signed_pdf_key),
+           updated_at = NOW()
+       WHERE id = $3`,
+      [envelopeCompleted ? 'completed' : 'in_progress', storedPdfKey, rec.envelope_id]
     );
 
     await client.query(
@@ -1316,6 +1462,8 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
         JSON.stringify({
           actorEmail: rec.email,
           envelopeCompleted,
+          signedPdfKey: storedPdfKey,
+          signedPdfHash: storedPdfHash,
           fieldKeys: Object.keys(fieldValues),
           fieldValues,
           ip: c.req.header('CF-Connecting-IP') || null,
@@ -1326,8 +1474,8 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
     );
 
     await client.query('COMMIT');
-	
-if (envelopeCompleted && c.env.RESEND_API_KEY) {
+
+    if (envelopeCompleted && c.env.RESEND_API_KEY) {
       try {
         const partiesRes = await client.query(
           `SELECT e.title, e.doc_hash, e.signed_pdf_key, u.email AS owner_email
@@ -1353,12 +1501,21 @@ if (envelopeCompleted && c.env.RESEND_API_KEY) {
         const fromAddr = c.env.EMAIL_FROM || 'noreply@inkpdf.co';
 
         let attachments = [];
-        if (c.env.ENVELOPES_BUCKET) {
-          const key = metaRow?.signed_pdf_key || envelopePdfKey(rec.envelope_id);
+        const key = metaRow?.signed_pdf_key || envelopePdfKey(rec.envelope_id);
+        if (!c.env.ENVELOPES_BUCKET) {
+          console.warn('Completion broadcast skipped PDF attachment: ENVELOPES_BUCKET unbound', {
+            envelopeId: rec.envelope_id,
+          });
+        } else {
           const obj = await c.env.ENVELOPES_BUCKET.get(key);
-          if (obj) {
+          if (!obj) {
+            console.warn('Completion broadcast skipped PDF attachment: R2 object not found', {
+              envelopeId: rec.envelope_id,
+              key,
+            });
+          } else {
             const pdfBytes = new Uint8Array(await obj.arrayBuffer());
-            if (pdfBytes.byteLength > 0 && pdfBytes.byteLength <= 10 * 1024 * 1024) {
+            if (pdfBytes.byteLength > 0 && pdfBytes.byteLength <= MAX_EMAIL_ATTACHMENT_BYTES) {
               const safeTitle =
                 String(metaRow?.title || 'envelope')
                   .replace(/[^a-zA-Z0-9._-]+/g, '_')
@@ -1369,6 +1526,12 @@ if (envelopeCompleted && c.env.RESEND_API_KEY) {
                   content: uint8ToBase64(pdfBytes),
                 },
               ];
+            } else {
+              console.warn('Completion broadcast skipped PDF attachment: size limit', {
+                envelopeId: rec.envelope_id,
+                key,
+                byteLength: pdfBytes.byteLength,
+              });
             }
           }
         }
@@ -1398,7 +1561,14 @@ if (envelopeCompleted && c.env.RESEND_API_KEY) {
           .query(
             `INSERT INTO envelope_audit_events (envelope_id, event_type, meta)
              VALUES ($1, 'envelope_completed_broadcast', $2::jsonb)`,
-            [rec.envelope_id, JSON.stringify({ recipients: Array.from(recipientsSet) })]
+            [
+              rec.envelope_id,
+              JSON.stringify({
+                recipients: Array.from(recipientsSet),
+                attachmentIncluded: attachments.length > 0,
+                storageKey: key,
+              }),
+            ]
           )
           .catch(() => {});
       } catch (broadcastErr) {
@@ -1406,7 +1576,7 @@ if (envelopeCompleted && c.env.RESEND_API_KEY) {
       }
     }
 
-    return c.json({ ok: true, envelopeCompleted });
+    return c.json({ ok: true, envelopeCompleted, signed_pdf_key: storedPdfKey });
   } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('Submit envelope signature error:', err);
@@ -1424,7 +1594,6 @@ async function runWorkerEnvelopeMaintenance(env, { maxReminders = 3, reminderInt
   try {
     client = await getDb(env);
 
-    // 1. Expire envelopes past expires_at
     const expiredRes = await client.query(
       `UPDATE envelopes
           SET status = 'expired', updated_at = NOW()
@@ -1445,7 +1614,6 @@ async function runWorkerEnvelopeMaintenance(env, { maxReminders = 3, reminderInt
         .catch(() => {});
     }
 
-    // 2. Find eligible recipients (48h cadence, max 3 reminders, sequential turn aware)
     const dueRecipients = await client.query(
       `SELECT r.id AS recipient_id,
               r.envelope_id,
