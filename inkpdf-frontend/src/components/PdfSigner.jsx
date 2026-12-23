@@ -261,6 +261,74 @@ const toggleEnvelopeDetail = async (envelopeId) => {
   }
 };
 
+const [downloadingEnvelopeId, setDownloadingEnvelopeId] = useState(null);
+const [envelopeDownloadErrors, setEnvelopeDownloadErrors] = useState({});
+
+const downloadEnvelopePdf = async (env) => {
+  if (!env?.id || downloadingEnvelopeId) return;
+
+  if (!authToken) {
+    onRequireAuth?.();
+    setEnvelopeDownloadErrors((prev) => ({
+      ...prev,
+      [env.id]: 'Sign in required to download the signed PDF.',
+    }));
+    return;
+  }
+
+  setDownloadingEnvelopeId(env.id);
+  setEnvelopeDownloadErrors((prev) => ({ ...prev, [env.id]: '' }));
+
+  try {
+    const res = await fetch(`${API_BASE}/api/envelopes/${encodeURIComponent(env.id)}/download`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+
+    if (res.status === 404) {
+      setEnvelopeDownloadErrors((prev) => ({
+        ...prev,
+        [env.id]: 'Finalized PDF is not available yet for this envelope.',
+      }));
+      return;
+    }
+
+    if (res.status === 401) {
+      onRequireAuth?.();
+      throw new Error('Session expired. Please sign in again.');
+    }
+
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `Download failed (${res.status}).`);
+    }
+
+    const blob = await res.blob();
+    const disposition = res.headers.get('Content-Disposition') || '';
+    const match = disposition.match(/filename="?([^";]+)"?/i);
+    const safeTitle =
+      String(env.title || 'envelope')
+        .replace(/[^a-zA-Z0-9._-]+/g, '_')
+        .replace(/^_+|_+$/g, '') || 'envelope';
+    const filename = match?.[1] || `Signed-${safeTitle}.pdf`;
+
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  } catch (err) {
+    setEnvelopeDownloadErrors((prev) => ({
+      ...prev,
+      [env.id]: err.message || 'Unable to download PDF.',
+    }));
+  } finally {
+    setDownloadingEnvelopeId(null);
+  }
+};
+
   // Tier 6 envelope magic-link state
   const [envelopeSession, setEnvelopeSession] = useState(null);
   const [envelopeLoading, setEnvelopeLoading] = useState(isEnvelopeMode);
@@ -918,6 +986,23 @@ const toggleEnvelopeDetail = async (envelopeId) => {
               : env.status === 'expired'
               ? 'bg-rose-50 text-rose-700 border-rose-200'
               : 'bg-amber-50 text-amber-700 border-amber-200';
+		{env.status === 'completed' && (
+		  <button
+			type="button"
+			disabled={downloadingEnvelopeId === env.id}
+			onClick={() => downloadEnvelopePdf(env)}
+			className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-600 text-white text-xs font-medium hover:bg-emerald-700 disabled:opacity-50"
+		  >
+			<Download className="w-3.5 h-3.5" />
+			<span>{downloadingEnvelopeId === env.id ? 'Downloading…' : 'Download PDF'}</span>
+		  </button>
+		)}
+		
+		{envelopeDownloadErrors[env.id] && (
+		  <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
+			{envelopeDownloadErrors[env.id]}
+		  </p>
+		)}
 
           return (
             <div key={env.id} className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">

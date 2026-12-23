@@ -246,6 +246,36 @@ function generateSigningToken() {
   return `${crypto.randomUUID().replace(/-/g, '')}${crypto.randomUUID().replace(/-/g, '')}`;
 }
 
+function envelopePdfKey(envelopeId) {
+  return `envelopes/${envelopeId}/final.pdf`;
+}
+
+function uint8ToBase64(bytes) {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode.apply(null, slice);
+  }
+  return btoa(binary);
+}
+
+async function storeEnvelopePdf(env, envelopeId, pdfBytes, meta = {}) {
+  if (!env.ENVELOPES_BUCKET) return null;
+  const key = envelopePdfKey(envelopeId);
+  await env.ENVELOPES_BUCKET.put(key, pdfBytes, {
+    httpMetadata: {
+      contentType: 'application/pdf',
+      cacheControl: 'private, no-store',
+    },
+    customMetadata: {
+      envelopeId: String(envelopeId),
+      ...meta,
+    },
+  });
+  return key;
+}
+
 // CORS Middleware (includes Chrome Extension origins)
 app.use('*', async (c, next) => {
   const allowed = (
@@ -943,6 +973,90 @@ app.get('/api/envelopes/:id', async (c) => {
   }
 });
 
+app.get('/api/envelopes/:id/download', async (c) => {
+  const envelopeId = String(c.req.param('id') || '').trim();
+  if (!envelopeId) return c.json({ error: 'Missing envelope id' }, 400);
+
+  if (!c.env.ENVELOPES_BUCKET) {
+    return c.json({ error: 'Envelope PDF storage is not configured' }, 501);
+  }
+
+  let client;
+  try {
+    client = await getDb(c.env);
+
+    const envRes = await client.query(
+      `SELECT id, owner_id, title, status, doc_hash
+       FROM envelopes
+       WHERE id = $1
+       LIMIT 1`,
+      [envelopeId]
+    );
+    if (envRes.rows.length === 0) {
+      return c.json({ error: 'Envelope not found' }, 404);
+    }
+    const envelope = envRes.rows[0];
+
+    // Authorize either authenticated owner OR recipient magic token (if still valid/hashed)
+    let authorized = false;
+    const authHeader = c.req.header('Authorization');
+    if (authHeader?.startsWith('Bearer ')) {
+      const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+      if (errorResponse) return errorResponse;
+      authorized = String(payload.userId) === String(envelope.owner_id);
+    }
+
+    if (!authorized) {
+      const rawToken = String(c.req.query('token') || '').trim();
+      if (rawToken) {
+        const tokenHash = await sha256Hex(rawToken);
+        const recRes = await client.query(
+          `SELECT id
+           FROM envelope_recipients
+           WHERE envelope_id = $1
+             AND TRIM(access_token_hash) = $2
+           LIMIT 1`,
+          [envelopeId, tokenHash]
+        );
+        authorized = recRes.rows.length > 0;
+      }
+    }
+
+    if (!authorized) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    const key = envelopePdfKey(envelopeId);
+    const obj = await c.env.ENVELOPES_BUCKET.get(key);
+    if (!obj) {
+      return c.json(
+        { error: 'Finalized PDF is not available yet for this envelope' },
+        404
+      );
+    }
+
+    const safeTitle = String(envelope.title || 'envelope')
+      .replace(/[^a-zA-Z0-9._-]+/g, '_')
+      .replace(/^_+|_+$/g, '') || 'envelope';
+
+    return new Response(obj.body, {
+      status: 200,
+      headers: {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': `attachment; filename="Signed-${safeTitle}.pdf"`,
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'X-Envelope-Doc-Hash': envelope.doc_hash || '',
+      },
+    });
+  } catch (err) {
+    console.error('Download envelope PDF error:', err);
+    return c.json({ error: 'Failed to download envelope PDF' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
 app.post('/api/envelopes', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
@@ -1212,12 +1326,11 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
     );
 
     await client.query('COMMIT');
-
-    // Notify owner and all parties when final signature completes the envelope
-    if (envelopeCompleted && c.env.RESEND_API_KEY) {
+	
+if (envelopeCompleted && c.env.RESEND_API_KEY) {
       try {
         const partiesRes = await client.query(
-          `SELECT e.title, e.doc_hash, u.email AS owner_email
+          `SELECT e.title, e.doc_hash, e.signed_pdf_key, u.email AS owner_email
            FROM envelopes e
            JOIN users u ON u.id = e.owner_id
            WHERE e.id = $1`,
@@ -1239,19 +1352,45 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
         const portalUrl = `${appBaseUrl}/envelopes/${encodeURIComponent(rec.envelope_id)}`;
         const fromAddr = c.env.EMAIL_FROM || 'noreply@inkpdf.co';
 
+        let attachments = [];
+        if (c.env.ENVELOPES_BUCKET) {
+          const key = metaRow?.signed_pdf_key || envelopePdfKey(rec.envelope_id);
+          const obj = await c.env.ENVELOPES_BUCKET.get(key);
+          if (obj) {
+            const pdfBytes = new Uint8Array(await obj.arrayBuffer());
+            if (pdfBytes.byteLength > 0 && pdfBytes.byteLength <= 10 * 1024 * 1024) {
+              const safeTitle =
+                String(metaRow?.title || 'envelope')
+                  .replace(/[^a-zA-Z0-9._-]+/g, '_')
+                  .replace(/^_+|_+$/g, '') || 'envelope';
+              attachments = [
+                {
+                  filename: `Signed-${safeTitle}.pdf`,
+                  content: uint8ToBase64(pdfBytes),
+                },
+              ];
+            }
+          }
+        }
+
         for (const partyEmail of recipientsSet) {
+          const payloadEmail = {
+            from: fromAddr,
+            to: [partyEmail],
+            subject: `Completed: ${metaRow?.title || 'Signed Envelope'}`,
+            html: `<p>All parties have signed <strong>${metaRow?.title || 'the document'}</strong>.</p><p>SHA-256 Document Hash: <code>${metaRow?.doc_hash || ''}</code></p><p>View status &amp; audit trail: <a href="${portalUrl}">${portalUrl}</a></p>`,
+          };
+          if (attachments.length > 0) {
+            payloadEmail.attachments = attachments;
+          }
+
           await fetch('https://api.resend.com/emails', {
             method: 'POST',
             headers: {
               Authorization: `Bearer ${c.env.RESEND_API_KEY}`,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({
-              from: fromAddr,
-              to: [partyEmail],
-              subject: `Completed: ${metaRow?.title || 'Signed Envelope'}`,
-              html: `<p>All parties have signed <strong>${metaRow?.title || 'the document'}</strong>.</p><p>SHA-256 Document Hash: <code>${metaRow?.doc_hash || ''}</code></p><p>View status &amp; audit trail: <a href="${portalUrl}">${portalUrl}</a></p>`,
-            }),
+            body: JSON.stringify(payloadEmail),
           }).catch((err) => console.error('Completion broadcast error:', err));
         }
 

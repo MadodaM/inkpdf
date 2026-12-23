@@ -10,6 +10,19 @@
 		"EMAIL_FROM": "noreply@inkpdf.co"
 	},
 	"triggers": {
-		"crons": ["0 */6 * * *"]
-	}
+		"crons": [
+			"0 */6 * * *"
+		]
+	},
+	"r2_buckets": [
+		{
+			"binding": "ENVELOPES_BUCKET",
+			"bucket_name": "inkpdf-envelopes"
+		},
+		{
+			"bucket_name": "inkpdf-envelopes",
+			"binding": "inkpdf_envelopes",
+			"remote": true
+		}
+	]
 }
