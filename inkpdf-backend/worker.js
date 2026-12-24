@@ -1709,10 +1709,12 @@ app.get('/api/envelopes/sign/:token', async (c) => {
               r.role_name,
               r.routing_order,
               r.status AS recipient_status,
+              r.signed_at,
               e.id AS envelope_id,
               e.title,
               e.doc_hash,
               e.source_pdf_key,
+              e.signed_pdf_key,
               e.routing_mode,
               e.status AS envelope_status,
               e.expires_at,
@@ -1724,18 +1726,55 @@ app.get('/api/envelopes/sign/:token', async (c) => {
       [tokenHash]
     );
     if (res.rows.length === 0) {
-      return c.json({ error: 'Signing link not found or already used' }, 404);
+      return c.json({ error: 'Signing link not found or already used', status: 'not_found' }, 404);
     }
 
     const row = res.rows[0];
-    if (row.envelope_status === 'expired' || (row.expires_at && new Date(row.expires_at) <= new Date())) {
-      return c.json({ error: 'This signing link has expired' }, 410);
-    }
-    if (row.recipient_status === 'signed') {
-      return c.json({ error: 'This signing link has already been used' }, 409);
+    const isExpired =
+      row.envelope_status === 'expired' ||
+      (row.expires_at && new Date(row.expires_at) <= new Date());
+
+    if (isExpired) {
+      return c.json(
+        {
+          error: 'This signing link has expired.',
+          status: 'expired',
+          title: row.title,
+          envelope_id: row.envelope_id,
+          expires_at: row.expires_at,
+          can_download: false,
+        },
+        410
+      );
     }
 
-    return c.json({ signingSession: row });
+    if (row.recipient_status === 'signed' || row.envelope_status === 'completed') {
+      const stateStatus = row.envelope_status === 'completed' ? 'completed' : 'signed';
+      let canDownload = false;
+      if (stateStatus === 'completed' && c.env.ENVELOPES_BUCKET) {
+        const finalKey = row.signed_pdf_key || envelopePdfKey(row.envelope_id);
+        const headObj = await c.env.ENVELOPES_BUCKET.head(finalKey).catch(() => null);
+        canDownload = Boolean(headObj);
+      }
+
+      return c.json(
+        {
+          error:
+            stateStatus === 'completed'
+              ? 'This document has been completed and finalized.'
+              : 'This signing link has already been used.',
+          status: stateStatus,
+          title: row.title,
+          envelope_id: row.envelope_id,
+          signed_at: row.signed_at || null,
+          can_download: canDownload,
+        },
+        409
+      );
+    }
+
+    const { signed_pdf_key: _omitted, signed_at: _omittedSignedAt, ...signingSession } = row;
+    return c.json({ signingSession });
   } catch (err) {
     console.error('Load signing session error:', err);
     return c.json({ error: 'Unable to load signing session' }, 500);

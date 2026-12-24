@@ -374,6 +374,7 @@ export default function PdfSigner({
   const [envelopeError, setEnvelopeError] = useState('');
   const [envelopeSubmitted, setEnvelopeSubmitted] = useState(false);
   const [envelopeResult, setEnvelopeResult] = useState(null);
+  const [envelopeLinkState, setEnvelopeLinkState] = useState(null);
 
   // Signature creation mode: 'draw' | 'type' | 'upload'
   const [sigMode, setSigMode] = useState('draw');
@@ -551,9 +552,24 @@ export default function PdfSigner({
     async function loadSession() {
       setEnvelopeLoading(true);
       setEnvelopeError('');
+      setEnvelopeLinkState(null);
       try {
         const res = await fetch(`${API_BASE}/api/envelopes/sign/${encodeURIComponent(signingToken)}`);
         const data = await res.json().catch(() => ({}));
+        if (res.status === 409 || res.status === 410) {
+          if (!cancelled) {
+            setEnvelopeLinkState({
+              status: data.status || (res.status === 410 ? 'expired' : 'signed'),
+              title: data.title || '',
+              envelope_id: data.envelope_id || '',
+              expires_at: data.expires_at || null,
+              signed_at: data.signed_at || null,
+              can_download: Boolean(data.can_download),
+              error: data.error || '',
+            });
+          }
+          return;
+        }
         if (!res.ok) {
           throw new Error(data.error || 'Unable to load signing link.');
         }
@@ -923,6 +939,42 @@ export default function PdfSigner({
     }
 
     return null;
+  };
+
+  const [linkDownloading, setLinkDownloading] = useState(false);
+  const [linkDownloadError, setLinkDownloadError] = useState('');
+
+  const handleDownloadFromLinkState = async () => {
+    if (!envelopeLinkState?.envelope_id || !signingToken || linkDownloading) return;
+    setLinkDownloading(true);
+    setLinkDownloadError('');
+    try {
+      const url = `${API_BASE}/api/envelopes/${encodeURIComponent(
+        envelopeLinkState.envelope_id
+      )}/download?token=${encodeURIComponent(signingToken)}`;
+      const res = await fetch(url);
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        throw new Error(errData.error || `Download failed (${res.status}).`);
+      }
+      const blob = await res.blob();
+      const safeTitle =
+        String(envelopeLinkState.title || 'envelope')
+          .replace(/[^a-zA-Z0-9._-]+/g, '_')
+          .replace(/^_+|_+$/g, '') || 'envelope';
+      const objectUrl = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = objectUrl;
+      link.download = `Signed-${safeTitle}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    } catch (err) {
+      setLinkDownloadError(err.message || 'Unable to download finalized PDF.');
+    } finally {
+      setLinkDownloading(false);
+    }
   };
 
   const handleSubmitEnvelope = async () => {
@@ -1333,6 +1385,61 @@ export default function PdfSigner({
         <div className="w-full p-8 text-center text-sm text-slate-600 bg-white rounded-xl border border-slate-200">
           Verifying signing link…
         </div>
+      ) : isEnvelopeMode && envelopeLinkState ? (
+        envelopeLinkState.status === 'expired' ? (
+          <div className="w-full p-6 rounded-2xl border border-amber-200 bg-amber-50 text-slate-900 space-y-3 shadow-sm">
+            <span className="inline-flex rounded-full bg-amber-100 px-3 py-1 text-xs font-semibold text-amber-800">
+              Link Expired
+            </span>
+            <h3 className="text-xl font-semibold">This signing link has expired</h3>
+            {envelopeLinkState.title && (
+              <p className="text-sm font-medium text-slate-700">
+                Document: {envelopeLinkState.title}
+              </p>
+            )}
+            <p className="text-sm text-slate-600">
+              For your security, signing links close after their deadline. Please contact the sender
+              to request a new signing link.
+            </p>
+          </div>
+        ) : (
+          <div className="w-full p-6 rounded-2xl border border-emerald-200 bg-emerald-50 text-slate-900 space-y-3 shadow-sm">
+            <span className="inline-flex rounded-full bg-emerald-100 px-3 py-1 text-xs font-semibold text-emerald-800">
+              {envelopeLinkState.status === 'completed' ? 'Completed' : 'Already Signed'}
+            </span>
+            <h3 className="text-xl font-semibold">
+              {envelopeLinkState.status === 'completed'
+                ? 'Document finalized'
+                : 'Your signature has already been recorded'}
+            </h3>
+            {envelopeLinkState.title && (
+              <p className="text-sm font-medium text-slate-700">
+                Document: {envelopeLinkState.title}
+              </p>
+            )}
+            <p className="text-sm text-slate-600">
+              {envelopeLinkState.can_download
+                ? 'All required parties have completed this envelope. You can download the finalized copy below.'
+                : 'Check your email for the finalized copy once all remaining signatories finish.'}
+            </p>
+            {linkDownloadError && (
+              <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-md px-3 py-2">
+                {linkDownloadError}
+              </p>
+            )}
+            {envelopeLinkState.can_download && (
+              <button
+                type="button"
+                disabled={linkDownloading}
+                onClick={handleDownloadFromLinkState}
+                className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-medium text-white hover:bg-slate-800 disabled:opacity-50"
+              >
+                <Download className="w-4 h-4" />
+                <span>{linkDownloading ? 'Downloading…' : 'Download Finalized PDF'}</span>
+              </button>
+            )}
+          </div>
+        )
       ) : isEnvelopeMode && envelopeError && !envelopeSession ? (
         <div className="w-full p-6 rounded-xl border border-rose-200 bg-rose-50 text-rose-800 flex items-start gap-3">
           <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
