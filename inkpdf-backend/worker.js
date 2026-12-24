@@ -524,19 +524,30 @@ async function buildFinalizedEnvelopePdf({
   y -= 28;
 
   const originalHash = envelope?.doc_hash || 'N/A';
+  const completedAtSast = formatSastTimestamp(new Date());
+  const auditFingerprintInput = JSON.stringify({
+    envelopeId: envelope?.id || '',
+    docHash: originalHash,
+    completedAtSast,
+    recipients: (recipients || []).map((r) => ({
+      id: String(r.id || ''),
+      email: String(r.email || '').trim().toLowerCase(),
+      status: r.status,
+      signed_at: r.signed_at || null,
+    })),
+    submissionCount: (submissions || []).length,
+  });
+  const auditManifestHash = await sha256Hex(auditFingerprintInput);
+
   const lines = [
     `Envelope ID: ${envelope?.id || ''}`,
     `Title: ${envelope?.title || 'Untitled Envelope'}`,
-    `Completed At: ${formatSastTimestamp(new Date())}`,
+    `Completed At: ${completedAtSast}`,
     `Original Document SHA-256: ${originalHash}`,
     `Source PDF Attached: ${sourceBytes ? `Yes (envelopes/${envelope?.id}/source.pdf)` : 'No (legacy envelope)'}`,
+    `Audit Manifest SHA-256: ${auditManifestHash}`,
   ];
-  const precomputedFinalHash = await sha256Hex(await pdfDoc.save());
-  const fullLines = [
-    ...lines,
-    `Finalized Document SHA-256: ${precomputedFinalHash}`,
-  ];
-  for (const line of fullLines) {
+  for (const line of lines) {
     safeDrawText(certPage, line, { x: 48, y, size: 10, font, color: rgb(0.15, 0.18, 0.24) });
     y -= 18;
   }
@@ -552,22 +563,28 @@ async function buildFinalizedEnvelopePdf({
   y -= 20;
 
   for (const r of recipients) {
-    const sub = submissions.find((s) => s.recipientId === r.id);
+    const recId = String(r.id || '').trim().toLowerCase();
+    const recEmail = String(r.email || '').trim().toLowerCase();
+    const sub =
+      submissions.find((s) => recId && String(s.recipientId || '').trim().toLowerCase() === recId) ||
+      submissions.find((s) => recEmail && String(s.meta?.actorEmail || '').trim().toLowerCase() === recEmail);
     const meta = sub?.meta || {};
     const signedAtSast = r.signed_at ? formatSastTimestamp(r.signed_at) : 'N/A';
     const summary = `${r.routing_order}. ${r.name || r.email} <${r.email}> - ${r.status} @ ${signedAtSast}`;
     safeDrawText(certPage, summary, { x: 48, y, size: 9.5, font, color: rgb(0.12, 0.15, 0.2) });
     y -= 15;
-    if (meta.ip || meta.country) {
-      safeDrawText(certPage, `    IP: ${meta.ip || 'N/A'} | Country: ${meta.country || 'N/A'}`, {
+    safeDrawText(
+      certPage,
+      `    IP: ${meta.ip || 'N/A'} | Country: ${meta.country || 'N/A'}`,
+      {
         x: 48,
         y,
         size: 8.5,
         font,
         color: rgb(0.4, 0.45, 0.52),
-      });
-      y -= 16;
-    }
+      }
+    );
+    y -= 16;
     if (y < 72) break;
   }
 
@@ -1946,6 +1963,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
         [rec.envelope_id]
       );
 
+      let finalizedOk = false;
       if (c.env.ENVELOPES_BUCKET) {
         try {
           const auditSubsRes = await client.query(
@@ -1980,6 +1998,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
           });
           storedPdfKey = finalKey;
           completedDocHash = sourceBytes ? finalHash : (metaRow?.doc_hash || finalHash);
+          finalizedOk = true;
 
           await client.query(
             `UPDATE envelopes
@@ -2009,7 +2028,24 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
             });
           }
         } catch (finalizeErr) {
-          console.error('Server-side envelope finalization error:', finalizeErr);
+          console.error('Server-side envelope finalization error:', {
+            envelopeId: rec.envelope_id,
+            message: finalizeErr?.message || String(finalizeErr),
+            stack: finalizeErr?.stack || null,
+          });
+          await client
+            .query(
+              `INSERT INTO envelope_audit_events (envelope_id, event_type, meta)
+               VALUES ($1, 'envelope_finalization_failed', $2::jsonb)`,
+              [
+                rec.envelope_id,
+                JSON.stringify({
+                  error: finalizeErr?.message || String(finalizeErr),
+                  recipientCount: recListRes.rows.length,
+                }),
+              ]
+            )
+            .catch(() => {});
         }
       } else {
         console.warn('Completion broadcast skipped PDF attachment: ENVELOPES_BUCKET unbound', {
@@ -2057,7 +2093,8 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
                 rec.envelope_id,
                 JSON.stringify({
                   recipients: Array.from(recipientsSet),
-                  attachmentIncluded: finalAttachments.length > 0,
+                  attachmentIncluded: finalizedOk && finalAttachments.length > 0,
+                  finalizedOk,
                   storageKey: finalKey,
                 }),
               ]
