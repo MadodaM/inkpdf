@@ -403,6 +403,22 @@ function findSchemaFieldForSubmission(fieldSchema, sub, fieldId, fieldKey) {
   return null;
 }
 
+function formatSastTimestamp(value) {
+  const date = value instanceof Date ? value : new Date(value || Date.now());
+  if (Number.isNaN(date.getTime())) return 'N/A';
+  const formatted = new Intl.DateTimeFormat('en-ZA', {
+    timeZone: 'Africa/Johannesburg',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  }).format(date);
+  return `${formatted} SAST (UTC+2)`;
+}
+
 async function buildFinalizedEnvelopePdf({
   sourceBytes,
   envelope,
@@ -486,14 +502,20 @@ async function buildFinalizedEnvelopePdf({
   });
   y -= 28;
 
+  const originalHash = envelope?.doc_hash || 'N/A';
   const lines = [
     `Envelope ID: ${envelope?.id || ''}`,
     `Title: ${envelope?.title || 'Untitled Envelope'}`,
-    `Completed At (UTC): ${new Date().toISOString()}`,
-    `Original Document SHA-256: ${envelope?.doc_hash || 'N/A'}`,
+    `Completed At: ${formatSastTimestamp(new Date())}`,
+    `Original Document SHA-256: ${originalHash}`,
     `Source PDF Attached: ${sourceBytes ? `Yes (envelopes/${envelope?.id}/source.pdf)` : 'No (legacy envelope)'}`,
   ];
-  for (const line of lines) {
+  const precomputedFinalHash = await sha256Hex(await pdfDoc.save());
+  const fullLines = [
+    ...lines,
+    `Finalized Document SHA-256: ${precomputedFinalHash}`,
+  ];
+  for (const line of fullLines) {
     certPage.drawText(line, { x: 48, y, size: 10, font, color: rgb(0.15, 0.18, 0.24) });
     y -= 18;
   }
@@ -511,7 +533,8 @@ async function buildFinalizedEnvelopePdf({
   for (const r of recipients) {
     const sub = submissions.find((s) => s.recipientId === r.id);
     const meta = sub?.meta || {};
-    const summary = `${r.routing_order}. ${r.name || r.email} <${r.email}> — ${r.status} @ ${r.signed_at || 'N/A'}`;
+    const signedAtSast = r.signed_at ? formatSastTimestamp(r.signed_at) : 'N/A';
+    const summary = `${r.routing_order}. ${r.name || r.email} <${r.email}> — ${r.status} @ ${signedAtSast}`;
     certPage.drawText(summary, { x: 48, y, size: 9.5, font, color: rgb(0.12, 0.15, 0.2) });
     y -= 15;
     if (meta.ip || meta.country) {
@@ -1837,6 +1860,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
     if (envelopeCompleted) {
       let finalAttachments = [];
       let finalKey = storedPdfKey || envelopePdfKey(rec.envelope_id);
+      let completedDocHash = '';
 
       const partiesRes = await client.query(
         `SELECT e.id, e.title, e.doc_hash, e.source_pdf_key, e.signed_pdf_key, e.field_schema, u.email AS owner_email
@@ -1846,6 +1870,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
         [rec.envelope_id]
       );
       const metaRow = partiesRes.rows[0];
+      completedDocHash = metaRow?.doc_hash || '';
 
       const recListRes = await client.query(
         `SELECT id, name, email, routing_order, status, signed_at
@@ -1888,6 +1913,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
             sourceKey: sourceObj ? sourceKey : 'none',
           });
           storedPdfKey = finalKey;
+          completedDocHash = sourceBytes ? finalHash : (metaRow?.doc_hash || finalHash);
 
           await client.query(
             `UPDATE envelopes
@@ -1946,7 +1972,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
               recipientName: recipientNameByEmail.get(partyEmail) || partyEmail,
               envelopeTitle: metaRow?.title || 'Signed Envelope',
               envelopeId: rec.envelope_id,
-              docHash: metaRow?.doc_hash || '',
+              docHash: completedDocHash,
               statusUrl: portalUrl,
               senderName: metaRow?.owner_email || '',
               senderCompany,
