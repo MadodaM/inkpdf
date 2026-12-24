@@ -32,25 +32,54 @@ function isValidEmail(value) {
 
 function resolveSenderDisplayName({ senderName, senderCompany, fallbackEmail, env }) {
   const trimmedName = String(senderName || '').trim();
+  const trimmedCompany = String(
+    senderCompany || env?.SENDER_COMPANY || env?.BRAND_COMPANY || ''
+  ).trim();
+  const fallback = String(fallbackEmail || '').trim();
+
+  // Prefer an explicit human display name when provided
   if (trimmedName && !isValidEmail(trimmedName)) {
     return trimmedName;
   }
 
-  const trimmedCompany = String(senderCompany || env?.SENDER_COMPANY || env?.BRAND_COMPANY || '').trim();
+  // Prefer the actual owner email over a generic "InkPDF" company fallback
+  if (trimmedName && isValidEmail(trimmedName)) {
+    return trimmedName;
+  }
+
+  if (fallback && isValidEmail(fallback)) {
+    return fallback;
+  }
+
+  if (trimmedCompany && trimmedCompany.toLowerCase() !== 'inkpdf') {
+    return trimmedCompany;
+  }
+
   if (trimmedCompany) {
     return trimmedCompany;
   }
 
-  if (trimmedName) {
-    return trimmedName;
-  }
-
-  const fallback = String(fallbackEmail || '').trim();
-  if (fallback) {
-    return fallback;
-  }
-
   return 'InkPDF';
+}
+
+function resolveSenderCompany({ senderName, senderCompany, env }) {
+  const trimmedCompany = String(
+    senderCompany || env?.SENDER_COMPANY || env?.BRAND_COMPANY || ''
+  ).trim();
+
+  if (!trimmedCompany) return undefined;
+
+  // Suppress redundant "on behalf of InkPDF" when the platform itself is the fallback
+  if (trimmedCompany.toLowerCase() === 'inkpdf') {
+    return undefined;
+  }
+
+  // Suppress when identical to the resolved sender name
+  if (senderName && trimmedCompany.toLowerCase() === String(senderName).trim().toLowerCase()) {
+    return undefined;
+  }
+
+  return trimmedCompany;
 }
 
 function normalizeReplyTo(replyTo) {
@@ -81,6 +110,11 @@ export async function sendPaymentReceiptEmail({
     senderCompany,
     env,
   });
+  const resolvedSenderCompany = resolveSenderCompany({
+    senderName: resolvedSenderName,
+    senderCompany,
+    env,
+  });
   const template = buildPaymentReceiptEmail({
     toEmail,
     transactionId,
@@ -88,7 +122,7 @@ export async function sendPaymentReceiptEmail({
     amountZar,
     planName,
     senderName: resolvedSenderName,
-    senderCompany,
+    senderCompany: resolvedSenderCompany,
     logoUrl: logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL,
   });
 
@@ -131,12 +165,17 @@ export async function sendPopiaErasureCertificate({
     senderCompany,
     env,
   });
+  const resolvedSenderCompany = resolveSenderCompany({
+    senderName: resolvedSenderName,
+    senderCompany,
+    env,
+  });
   const template = buildPopiaErasureCertificateEmail({
     toEmail,
     certificateId,
     formattedDate,
     senderName: resolvedSenderName,
-    senderCompany,
+    senderCompany: resolvedSenderCompany,
     logoUrl: logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL,
   });
 
@@ -186,13 +225,18 @@ export async function sendSigningInviteEmail({
     fallbackEmail: replyTo,
     env,
   });
+  const resolvedSenderCompany = resolveSenderCompany({
+    senderName: resolvedSenderName,
+    senderCompany,
+    env,
+  });
   const resolvedReplyTo = normalizeReplyTo(replyTo);
 
   const template = isReminder
     ? buildTurnReminderEmail({
         recipientName: recipientName || toEmail,
         senderName: resolvedSenderName,
-        senderCompany,
+        senderCompany: resolvedSenderCompany,
         documentTitle: envelopeTitle || 'Document',
         signingUrl: signUrl,
         logoUrl: resolvedLogo,
@@ -200,7 +244,7 @@ export async function sendSigningInviteEmail({
     : buildSigningInviteEmail({
         recipientName: recipientName || toEmail,
         senderName: resolvedSenderName,
-        senderCompany,
+        senderCompany: resolvedSenderCompany,
         documentTitle: envelopeTitle || 'Document',
         signingUrl: signUrl,
         expiresAt,
@@ -258,12 +302,17 @@ export async function sendEnvelopeCompletedEmail({
     fallbackEmail: replyTo,
     env,
   });
+  const resolvedSenderCompany = resolveSenderCompany({
+    senderName: resolvedSenderName,
+    senderCompany,
+    env,
+  });
   const resolvedReplyTo = normalizeReplyTo(replyTo);
 
   const template = buildEnvelopeCompletedEmail({
     recipientName: recipientName || toEmail,
     senderName: resolvedSenderName,
-    senderCompany,
+    senderCompany: resolvedSenderCompany,
     documentTitle: envelopeTitle || 'Document',
     envelopeId,
     docHash,
