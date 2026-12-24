@@ -21,6 +21,23 @@ function safeUrl(url = '') {
   return '#';
 }
 
+function normalizeSenderPair(senderName, senderCompany) {
+  const name = String(senderName || '').trim();
+  const company = String(senderCompany || '').trim();
+  const showCompany = Boolean(
+    company && company.toLowerCase() !== name.toLowerCase()
+  );
+  return {
+    name,
+    company: showCompany ? company : '',
+  };
+}
+
+function formatSenderLine(senderName, senderCompany) {
+  const { name, company } = normalizeSenderPair(senderName, senderCompany);
+  return [name, company].filter(Boolean).join(' · ');
+}
+
 function renderEmailShell({
   preheader,
   badgeText,
@@ -39,7 +56,7 @@ function renderEmailShell({
   const safeLogo = safeUrl(logoUrl);
   const safeCta = safeUrl(ctaUrl);
   const greeting = recipientName ? `Hi ${escapeHtml(recipientName)},` : 'Hello,';
-  const senderLine = [senderName, senderCompany].filter(Boolean).map(escapeHtml).join(' · ');
+  const senderLine = escapeHtml(formatSenderLine(senderName, senderCompany));
 
   const metaHtml = metaRows.length
     ? `
@@ -164,24 +181,28 @@ export function buildSigningInviteEmail({
   logoUrl,
 }) {
   const safeLink = safeUrl(signingUrl);
+  const { name: cleanName, company: cleanCompany } = normalizeSenderPair(
+    senderName,
+    senderCompany
+  );
   const metaRows = [
     ['Document', documentTitle || 'Untitled PDF'],
-    ['From', [senderName, senderCompany].filter(Boolean).join(' · ') || 'InkPDF Sender'],
+    ['From', formatSenderLine(senderName, senderCompany) || 'InkPDF Sender'],
     ...(routingMode ? [['Routing', routingMode]] : []),
     ...(expiresAt ? [['Expires', new Date(expiresAt).toLocaleString('en-ZA')]] : []),
   ];
 
   const html = renderEmailShell({
-    preheader: `${senderName || 'Someone'} requested your signature on "${documentTitle}".`,
+    preheader: `${cleanName || 'Someone'} requested your signature on "${documentTitle}".`,
     badgeText: 'Action Required',
     heading: 'Signature Requested',
     recipientName,
-    senderName,
-    senderCompany,
+    senderName: cleanName,
+    senderCompany: cleanCompany,
     documentTitle,
     bodyParagraphs: [
-      `<strong>${escapeHtml(senderName || 'A sender')}</strong>${
-        senderCompany ? ` (${escapeHtml(senderCompany)})` : ''
+      `<strong>${escapeHtml(cleanName || 'A sender')}</strong>${
+        cleanCompany ? ` (${escapeHtml(cleanCompany)})` : ''
       } has shared <strong>${escapeHtml(documentTitle || 'a document')}</strong> with you for electronic review and signing.`,
     ],
     metaRows,
@@ -194,7 +215,7 @@ export function buildSigningInviteEmail({
   const text = [
     `Hi ${recipientName || 'there'},`,
     '',
-    `${senderName || 'A sender'}${senderCompany ? ` (${senderCompany})` : ''} requested your signature on "${documentTitle}".`,
+    `${cleanName || 'A sender'}${cleanCompany ? ` (${cleanCompany})` : ''} requested your signature on "${documentTitle}".`,
     `Review & Sign Document: ${signingUrl}`,
     expiresAt ? `Expires: ${expiresAt}` : '',
     '',
@@ -220,6 +241,10 @@ export function buildEnvelopeCompletedEmail({
   statusUrl,
   logoUrl,
 }) {
+  const { name: cleanName, company: cleanCompany } = normalizeSenderPair(
+    senderName,
+    senderCompany
+  );
   const metaRows = [
     ['Document', documentTitle || 'Untitled PDF'],
     ['Envelope ID', envelopeId || '—'],
@@ -231,8 +256,8 @@ export function buildEnvelopeCompletedEmail({
     badgeText: 'Completed',
     heading: 'All Parties Have Signed',
     recipientName,
-    senderName,
-    senderCompany,
+    senderName: cleanName,
+    senderCompany: cleanCompany,
     documentTitle,
     bodyParagraphs: [
       `Signing is complete for <strong>${escapeHtml(documentTitle || 'your document')}</strong>. The finalized PDF and ECT Act completion certificate are attached to this email.`,
@@ -270,20 +295,24 @@ export function buildTurnReminderEmail({
   signingUrl,
   logoUrl,
 }) {
+  const { name: cleanName, company: cleanCompany } = normalizeSenderPair(
+    senderName,
+    senderCompany
+  );
   const html = renderEmailShell({
     preheader: `It is now your turn to sign "${documentTitle}".`,
     badgeText: 'Your Turn',
     heading: 'Your Turn to Sign',
     recipientName,
-    senderName,
-    senderCompany,
+    senderName: cleanName,
+    senderCompany: cleanCompany,
     documentTitle,
     bodyParagraphs: [
       `Previous signatories have completed their steps on <strong>${escapeHtml(documentTitle || 'this document')}</strong>. Please review and add your signature to finish the envelope.`,
     ],
     metaRows: [
       ['Document', documentTitle || 'Untitled PDF'],
-      ['From', [senderName, senderCompany].filter(Boolean).join(' · ') || 'InkPDF Sender'],
+      ['From', formatSenderLine(senderName, senderCompany) || 'InkPDF Sender'],
     ],
     ctaLabel: 'Review & Sign Document',
     ctaUrl: signingUrl,

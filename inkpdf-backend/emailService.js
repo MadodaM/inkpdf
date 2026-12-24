@@ -216,7 +216,7 @@ export async function sendSigningInviteEmail({
     text: template.text,
   };
   if (resolvedReplyTo) {
-    payload.reply_to = resolvedReplyTo;
+    payload.replyTo = resolvedReplyTo;
   }
 
   const { data, error } = await resend.emails.send(payload);
@@ -279,7 +279,7 @@ export async function sendEnvelopeCompletedEmail({
     text: template.text,
   };
   if (resolvedReplyTo) {
-    payload.reply_to = resolvedReplyTo;
+    payload.replyTo = resolvedReplyTo;
   }
   if (Array.isArray(attachments) && attachments.length > 0) {
     payload.attachments = attachments;
