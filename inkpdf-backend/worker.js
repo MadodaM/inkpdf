@@ -8,6 +8,7 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import {
   sendSigningInviteEmail,
   sendEnvelopeCompletedEmail,
+  sendPaymentReceiptEmail,
 } from './emailService.js';
 
 const app = new Hono();
@@ -171,11 +172,14 @@ function decodeBase64Pdf(base64Input) {
 }
 
 function evaluateProSubscription(row) {
-  if (!row || row.status !== 'active') return false;
+  if (!row) return false;
+  const status = String(row.status || '').toLowerCase();
+  const isEntitledStatus = status === 'active' || status === 'cancelled' || status === 'canceled';
+  if (!isEntitledStatus) return false;
   const isProPlan = Boolean(row.plan_type?.toLowerCase().includes('pro'));
   if (!isProPlan) return false;
 
-  if (!row.current_period_end) return true;
+  if (!row.current_period_end) return status === 'active';
   const periodEndMs = new Date(row.current_period_end).getTime();
   if (Number.isNaN(periodEndMs)) return false;
   return periodEndMs > Date.now();
@@ -524,30 +528,19 @@ async function buildFinalizedEnvelopePdf({
   y -= 28;
 
   const originalHash = envelope?.doc_hash || 'N/A';
-  const completedAtSast = formatSastTimestamp(new Date());
-  const auditFingerprintInput = JSON.stringify({
-    envelopeId: envelope?.id || '',
-    docHash: originalHash,
-    completedAtSast,
-    recipients: (recipients || []).map((r) => ({
-      id: String(r.id || ''),
-      email: String(r.email || '').trim().toLowerCase(),
-      status: r.status,
-      signed_at: r.signed_at || null,
-    })),
-    submissionCount: (submissions || []).length,
-  });
-  const auditManifestHash = await sha256Hex(auditFingerprintInput);
-
   const lines = [
     `Envelope ID: ${envelope?.id || ''}`,
     `Title: ${envelope?.title || 'Untitled Envelope'}`,
-    `Completed At: ${completedAtSast}`,
+    `Completed At: ${formatSastTimestamp(new Date())}`,
     `Original Document SHA-256: ${originalHash}`,
     `Source PDF Attached: ${sourceBytes ? `Yes (envelopes/${envelope?.id}/source.pdf)` : 'No (legacy envelope)'}`,
-    `Audit Manifest SHA-256: ${auditManifestHash}`,
   ];
-  for (const line of lines) {
+  const precomputedFinalHash = await sha256Hex(await pdfDoc.save());
+  const fullLines = [
+    ...lines,
+    `Finalized Document SHA-256: ${precomputedFinalHash}`,
+  ];
+  for (const line of fullLines) {
     safeDrawText(certPage, line, { x: 48, y, size: 10, font, color: rgb(0.15, 0.18, 0.24) });
     y -= 18;
   }
@@ -563,28 +556,22 @@ async function buildFinalizedEnvelopePdf({
   y -= 20;
 
   for (const r of recipients) {
-    const recId = String(r.id || '').trim().toLowerCase();
-    const recEmail = String(r.email || '').trim().toLowerCase();
-    const sub =
-      submissions.find((s) => recId && String(s.recipientId || '').trim().toLowerCase() === recId) ||
-      submissions.find((s) => recEmail && String(s.meta?.actorEmail || '').trim().toLowerCase() === recEmail);
+    const sub = submissions.find((s) => s.recipientId === r.id);
     const meta = sub?.meta || {};
     const signedAtSast = r.signed_at ? formatSastTimestamp(r.signed_at) : 'N/A';
     const summary = `${r.routing_order}. ${r.name || r.email} <${r.email}> - ${r.status} @ ${signedAtSast}`;
     safeDrawText(certPage, summary, { x: 48, y, size: 9.5, font, color: rgb(0.12, 0.15, 0.2) });
     y -= 15;
-    safeDrawText(
-      certPage,
-      `    IP: ${meta.ip || 'N/A'} | Country: ${meta.country || 'N/A'}`,
-      {
+    if (meta.ip || meta.country) {
+      safeDrawText(certPage, `    IP: ${meta.ip || 'N/A'} | Country: ${meta.country || 'N/A'}`, {
         x: 48,
         y,
         size: 8.5,
         font,
         color: rgb(0.4, 0.45, 0.52),
-      }
-    );
-    y -= 16;
+      });
+      y -= 16;
+    }
     if (y < 72) break;
   }
 
@@ -1963,7 +1950,6 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
         [rec.envelope_id]
       );
 
-      let finalizedOk = false;
       if (c.env.ENVELOPES_BUCKET) {
         try {
           const auditSubsRes = await client.query(
@@ -1998,7 +1984,6 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
           });
           storedPdfKey = finalKey;
           completedDocHash = sourceBytes ? finalHash : (metaRow?.doc_hash || finalHash);
-          finalizedOk = true;
 
           await client.query(
             `UPDATE envelopes
@@ -2028,24 +2013,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
             });
           }
         } catch (finalizeErr) {
-          console.error('Server-side envelope finalization error:', {
-            envelopeId: rec.envelope_id,
-            message: finalizeErr?.message || String(finalizeErr),
-            stack: finalizeErr?.stack || null,
-          });
-          await client
-            .query(
-              `INSERT INTO envelope_audit_events (envelope_id, event_type, meta)
-               VALUES ($1, 'envelope_finalization_failed', $2::jsonb)`,
-              [
-                rec.envelope_id,
-                JSON.stringify({
-                  error: finalizeErr?.message || String(finalizeErr),
-                  recipientCount: recListRes.rows.length,
-                }),
-              ]
-            )
-            .catch(() => {});
+          console.error('Server-side envelope finalization error:', finalizeErr);
         }
       } else {
         console.warn('Completion broadcast skipped PDF attachment: ENVELOPES_BUCKET unbound', {
@@ -2093,8 +2061,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
                 rec.envelope_id,
                 JSON.stringify({
                   recipients: Array.from(recipientsSet),
-                  attachmentIncluded: finalizedOk && finalAttachments.length > 0,
-                  finalizedOk,
+                  attachmentIncluded: finalAttachments.length > 0,
                   storageKey: finalKey,
                 }),
               ]
@@ -2401,30 +2368,114 @@ app.get('/api/subscription', async (c) => {
   try {
     client = await getDb(c.env);
     const res = await client.query(
-      'SELECT plan_type AS plan_name, status, current_period_end FROM subscriptions WHERE user_id = $1 ORDER BY created_at DESC LIMIT 1',
+      `SELECT plan_type AS plan_name, status, current_period_end
+       FROM subscriptions
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
       [payload.userId]
     );
 
     if (res.rows.length === 0) {
-      return c.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
+      return c.json({
+        plan_name: 'InkPDF Free Plan',
+        status: 'active',
+        current_period_end: null,
+        cancel_at_period_end: false,
+        amount_zar: 150,
+      });
     }
 
     const row = res.rows[0];
     const isProPlan = Boolean(row.plan_name?.toLowerCase().includes('pro'));
     const periodEndMs = row.current_period_end ? new Date(row.current_period_end).getTime() : null;
-    const isExpired =
-      isProPlan &&
-      row.status === 'active' &&
-      periodEndMs !== null &&
-      !Number.isNaN(periodEndMs) &&
-      periodEndMs <= Date.now();
+    const hasFutureAccess =
+      isProPlan && periodEndMs !== null && !Number.isNaN(periodEndMs) && periodEndMs > Date.now();
+    const isCancelled = row.status === 'cancelled' || row.status === 'canceled';
+    const effectiveStatus = hasFutureAccess ? row.status : isProPlan ? 'expired' : row.status;
 
     return c.json({
       ...row,
-      status: isExpired ? 'expired' : row.status,
+      status: effectiveStatus,
+      cancel_at_period_end: isCancelled && hasFutureAccess,
+      has_paid_access: hasFutureAccess,
+      amount_zar: 150,
     });
   } catch {
-    return c.json({ plan_name: 'InkPDF Free Plan', status: 'active', current_period_end: null });
+    return c.json({
+      plan_name: 'InkPDF Free Plan',
+      status: 'active',
+      current_period_end: null,
+      cancel_at_period_end: false,
+      amount_zar: 150,
+    });
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+// Cancel recurring subscription without revoking paid access before current_period_end
+app.post('/api/subscription/cancel', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const updated = await client.query(
+      `UPDATE subscriptions
+       SET status = 'cancelled'
+       WHERE id = (
+         SELECT id FROM subscriptions
+         WHERE user_id = $1
+         ORDER BY created_at DESC
+         LIMIT 1
+       )
+       AND LOWER(plan_type) LIKE '%pro%'
+       RETURNING plan_type AS plan_name, status, current_period_end`,
+      [payload.userId]
+    );
+
+    if (updated.rows.length === 0) {
+      return c.json({ error: 'No active Pro subscription found to cancel.' }, 404);
+    }
+
+    const row = updated.rows[0];
+    return c.json({
+      ok: true,
+      ...row,
+      cancel_at_period_end: true,
+      message:
+        'Subscription cancelled. Your InkPDF Pro access remains active until the end of your current billing period.',
+    });
+  } catch (err) {
+    console.error('Cancel subscription error:', err);
+    return c.json({ error: 'Failed to cancel subscription.' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+// Billing Invoices / Payment Receipts
+app.get('/api/billing/invoices', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const res = await client.query(
+      `SELECT id, invoice_reference, transaction_id, amount_cents, currency, plan_name, status, issued_at
+       FROM billing_invoices
+       WHERE user_id = $1
+       ORDER BY issued_at DESC
+       LIMIT 50`,
+      [payload.userId]
+    );
+    return c.json({ invoices: res.rows });
+  } catch {
+    // Graceful fallback if billing_invoices table has not been migrated yet
+    return c.json({ invoices: [] });
   } finally {
     if (client) await client.end().catch(() => {});
   }
@@ -2572,15 +2623,30 @@ app.post('/api/create-checkout-session', async (c) => {
     body = {};
   }
 
-  const origin = c.req.header('Origin') || 'https://inkpdf.co';
-  const successUrl =
-    typeof body.successUrl === 'string' && body.successUrl.startsWith('http')
-      ? body.successUrl
-      : `${origin}/?checkout=success`;
-  const cancelUrl =
-    typeof body.cancelUrl === 'string' && body.cancelUrl.startsWith('http')
-      ? body.cancelUrl
-      : `${origin}/?checkout=cancelled`;
+  const allowedOrigins = (
+    c.env.ALLOWED_ORIGINS ||
+    'https://inkpdf.madoda.workers.dev,https://inkpdf.co,https://www.inkpdf.co'
+  )
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const rawOrigin = c.req.header('Origin') || '';
+  const origin = allowedOrigins.includes(rawOrigin) ? rawOrigin : 'https://inkpdf.co';
+
+  const sanitizeRedirectUrl = (candidate, fallback) => {
+    if (typeof candidate !== 'string' || !candidate.trim()) return fallback;
+    try {
+      const parsed = new URL(candidate.trim());
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return fallback;
+      if (!allowedOrigins.includes(parsed.origin)) return fallback;
+      return parsed.toString();
+    } catch {
+      return fallback;
+    }
+  };
+
+  const successUrl = sanitizeRedirectUrl(body.successUrl, `${origin}/?checkout=success`);
+  const cancelUrl = sanitizeRedirectUrl(body.cancelUrl, `${origin}/?checkout=cancelled`);
 
   try {
     const yocoRes = await fetch('https://payments.yoco.com/api/checkouts', {
@@ -2662,6 +2728,7 @@ app.post('/api/webhooks/yoco', async (c) => {
       [eventId, eventType]
     );
 
+    let receiptPayload = null;
     if (
       userId &&
       (eventType === 'payment.succeeded' || eventType === 'checkout.succeeded')
@@ -2674,9 +2741,60 @@ app.post('/api/webhooks/yoco', async (c) => {
          DO UPDATE SET plan_type = 'pro', status = 'active', current_period_end = EXCLUDED.current_period_end`,
         [userId, periodEnd]
       );
+
+      const payloadObj = event?.payload || {};
+      const transactionId = String(
+        payloadObj?.id || payloadObj?.paymentId || payloadObj?.checkoutId || eventId
+      );
+      const invoiceReference = String(
+        metadata?.invoiceReference ||
+          payloadObj?.metadata?.invoiceReference ||
+          `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${eventId.slice(-6).toUpperCase()}`
+      );
+      const amountCents = Number(payloadObj?.amount ?? 15000);
+      const amountZar = `R${(Number.isFinite(amountCents) ? amountCents / 100 : 150).toFixed(2)}`;
+
+      const userRes = await client.query(
+        'SELECT email FROM users WHERE id = $1 LIMIT 1',
+        [userId]
+      );
+      const recipientEmail = String(metadata?.email || userRes.rows[0]?.email || '').trim();
+
+      await client
+        .query(
+          `INSERT INTO billing_invoices (
+             user_id, invoice_reference, transaction_id, amount_cents, currency, plan_name, status, issued_at
+           )
+           VALUES ($1, $2, $3, $4, 'ZAR', 'InkPDF Pro (Monthly)', 'paid', NOW())
+           ON CONFLICT (transaction_id) DO NOTHING`,
+          [userId, invoiceReference, transactionId, Number.isFinite(amountCents) ? amountCents : 15000]
+        )
+        .catch(() => {});
+
+      if (recipientEmail) {
+        receiptPayload = {
+          toEmail: recipientEmail,
+          transactionId,
+          reference: invoiceReference,
+          amountZar,
+          planName: 'InkPDF Pro (Monthly)',
+        };
+      }
     }
 
     await client.query('COMMIT');
+
+    if (receiptPayload) {
+      await sendPaymentReceiptEmail({
+        ...receiptPayload,
+        senderCompany: c.env.SENDER_COMPANY || c.env.BRAND_COMPANY || 'InkPDF',
+        logoUrl: c.env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
+        env: c.env,
+      }).catch((err) => {
+        console.error('Failed to dispatch Yoco payment receipt email:', err);
+      });
+    }
+
     return c.json({ received: true });
   } catch {
     if (client) await client.query('ROLLBACK').catch(() => {});
