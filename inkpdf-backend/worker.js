@@ -419,6 +419,27 @@ function formatSastTimestamp(value) {
   return `${formatted} SAST (UTC+2)`;
 }
 
+function sanitizePdfText(value) {
+  return String(value ?? '')
+    .replace(/[\u2014\u2013]/g, '-')
+    .replace(/[\u2018\u2019]/g, "'")
+    .replace(/[\u201C\u201D]/g, '"')
+    .replace(/[^\x20-\x7E\xA0-\xFF]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function safeDrawText(page, text, options) {
+  const clean = sanitizePdfText(text);
+  if (!clean) return;
+  try {
+    page.drawText(clean, options);
+  } catch {
+    const asciiOnly = clean.replace(/[^\x20-\x7E]/g, '?');
+    page.drawText(asciiOnly, options);
+  }
+}
+
 async function buildFinalizedEnvelopePdf({
   sourceBytes,
   envelope,
@@ -493,7 +514,7 @@ async function buildFinalizedEnvelopePdf({
 
   const certPage = pdfDoc.addPage([595.28, 841.89]); // A4
   let y = 790;
-  certPage.drawText('InkPDF Completion & Integrity Certificate (ECT Act s 13(3))', {
+  safeDrawText(certPage, 'InkPDF Completion & Integrity Certificate (ECT Act s 13(3))', {
     x: 48,
     y,
     size: 14,
@@ -516,12 +537,12 @@ async function buildFinalizedEnvelopePdf({
     `Finalized Document SHA-256: ${precomputedFinalHash}`,
   ];
   for (const line of fullLines) {
-    certPage.drawText(line, { x: 48, y, size: 10, font, color: rgb(0.15, 0.18, 0.24) });
+    safeDrawText(certPage, line, { x: 48, y, size: 10, font, color: rgb(0.15, 0.18, 0.24) });
     y -= 18;
   }
 
   y -= 10;
-  certPage.drawText('Signatories & Audit Trail', {
+  safeDrawText(certPage, 'Signatories & Audit Trail', {
     x: 48,
     y,
     size: 12,
@@ -534,11 +555,11 @@ async function buildFinalizedEnvelopePdf({
     const sub = submissions.find((s) => s.recipientId === r.id);
     const meta = sub?.meta || {};
     const signedAtSast = r.signed_at ? formatSastTimestamp(r.signed_at) : 'N/A';
-    const summary = `${r.routing_order}. ${r.name || r.email} <${r.email}> — ${r.status} @ ${signedAtSast}`;
-    certPage.drawText(summary, { x: 48, y, size: 9.5, font, color: rgb(0.12, 0.15, 0.2) });
+    const summary = `${r.routing_order}. ${r.name || r.email} <${r.email}> - ${r.status} @ ${signedAtSast}`;
+    safeDrawText(certPage, summary, { x: 48, y, size: 9.5, font, color: rgb(0.12, 0.15, 0.2) });
     y -= 15;
     if (meta.ip || meta.country) {
-      certPage.drawText(`    IP: ${meta.ip || 'N/A'} | Country: ${meta.country || 'N/A'}`, {
+      safeDrawText(certPage, `    IP: ${meta.ip || 'N/A'} | Country: ${meta.country || 'N/A'}`, {
         x: 48,
         y,
         size: 8.5,
