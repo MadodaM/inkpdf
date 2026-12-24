@@ -1293,7 +1293,10 @@ app.get('/api/envelopes/:id/download', async (c) => {
           `SELECT id
            FROM envelope_recipients
            WHERE envelope_id = $1
-             AND TRIM(access_token_hash) = $2
+             AND (
+               TRIM(access_token_hash) = $2
+               OR TRIM(COALESCE(used_token_hash, '')) = $2
+             )
            LIMIT 1`,
           [envelopeId, tokenHash]
         );
@@ -1710,6 +1713,7 @@ app.get('/api/envelopes/sign/:token', async (c) => {
               r.routing_order,
               r.status AS recipient_status,
               r.signed_at,
+              (r.access_token_hash IS NULL AND r.used_token_hash IS NOT NULL) AS is_used_token,
               e.id AS envelope_id,
               e.title,
               e.doc_hash,
@@ -1722,6 +1726,7 @@ app.get('/api/envelopes/sign/:token', async (c) => {
        FROM envelope_recipients r
        JOIN envelopes e ON e.id = r.envelope_id
        WHERE TRIM(r.access_token_hash) = $1
+          OR TRIM(COALESCE(r.used_token_hash, '')) = $1
        LIMIT 1`,
       [tokenHash]
     );
@@ -1843,6 +1848,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
       `UPDATE envelope_recipients
        SET status = 'signed',
            signed_at = NOW(),
+           used_token_hash = COALESCE(used_token_hash, access_token_hash),
            access_token_hash = NULL
        WHERE id = $1`,
       [rec.id]
