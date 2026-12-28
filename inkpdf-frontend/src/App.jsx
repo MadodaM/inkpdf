@@ -13,6 +13,8 @@ import {
   CheckCircle2,
   Lock,
   FileSignature,
+  Building2,
+  Scale,
 } from 'lucide-react';
 import AuthForm from './components/AuthForm';
 import PdfViewer from './components/PdfViewer';
@@ -33,10 +35,15 @@ import Footer from './components/Footer';
 
 const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
 
+// Keep false until live ad tags are active so raw placeholders stay hidden
+const SHOW_AD_PLACEHOLDERS = false;
+
 const PATH_TO_TAB = {
   '/terms': 'terms',
   '/privacy': 'privacy',
   '/refunds': 'refunds',
+  '/security': 'security',
+  '/compliance': 'security',
   '/convert': 'converter',
   '/converter': 'converter',
   '/jpg-to-pdf': 'converter',
@@ -51,6 +58,7 @@ const TAB_TO_PATH = {
   terms: '/terms',
   privacy: '/privacy',
   refunds: '/refunds',
+  security: '/security',
   converter: '/convert',
   ocr: '/ocr',
 };
@@ -446,8 +454,8 @@ export default function App() {
         </div>
       ) : (
         <div className="w-full max-w-[1560px] mx-auto flex items-start justify-center gap-6">
-          {/* Left Side Ad Placeholder (Free Users Only) */}
-          {!isPro && <SideAdSlot position="Left" />}
+          {/* Left Side Ad Placeholder (Hidden until live ads are enabled) */}
+          {!isPro && SHOW_AD_PLACEHOLDERS && <SideAdSlot position="Left" />}
 
           {/* Main Centered Column */}
           <div className="w-full max-w-5xl min-w-0 space-y-6">
@@ -541,6 +549,15 @@ export default function App() {
                     }`}
                   >
                     Billing
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateTab('security')}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
+                      activeTab === 'security' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Security
                   </button>
                   <button
                     type="button"
@@ -819,6 +836,44 @@ export default function App() {
                     </div>
                   </div>
 
+                  {/* Verifiable Compliance & Company Trust Strip */}
+                  <div className="p-5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+                    <div className="space-y-1.5">
+                      <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-slate-900">
+                        <Building2 className="w-4 h-4 text-indigo-600" />
+                        <span>Operated by Seabe Digital (Pty) Ltd</span>
+                        <span className="text-[11px] font-semibold px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-600">
+                          Reg: 2026/065440/07
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        South African legal entity • 3 Le Saint Geran, Scrooby Street, Roodepoort, Johannesburg, 1724 •{' '}
+                        <strong className="text-slate-700">POPIA</strong> &amp;{' '}
+                        <strong className="text-slate-700">ECT Act s 13(3)</strong> aligned • Support:{' '}
+                        <a href="mailto:privacy@inkpdf.co" className="text-indigo-600 hover:underline font-medium">
+                          privacy@inkpdf.co
+                        </a>
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => navigateTab('security')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg text-xs font-semibold transition"
+                      >
+                        <Scale className="w-3.5 h-3.5" />
+                        <span>Security &amp; Compliance</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigateTab('privacy')}
+                        className="px-3.5 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold transition"
+                      >
+                        POPIA Notice
+                      </button>
+                    </div>
+                  </div>
+
                   {/* Tool Cards Grid */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-6 border-t border-slate-100">
                     {TOOL_CARDS.map(({ id, title, badge, badgeStyle, description, Icon }) => {
@@ -860,8 +915,8 @@ export default function App() {
               </section>
             )}
 
-            {/* Top Ad Banner - Displayed to Free Users Only */}
-            {!isPro && <AdBanner width="728" height="90" />}
+            {/* Top Ad Banner - Hidden until live ads are enabled */}
+            {!isPro && SHOW_AD_PLACEHOLDERS && <AdBanner width="728" height="90" />}
 
             {/* Active Workspace */}
             <div id="pdf-workspace" className="w-full">
@@ -961,6 +1016,116 @@ export default function App() {
                   onSubscriptionUpdated={checkProStatus}
                 />
               )}
+              {activeTab === 'security' && (
+                <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-sm space-y-6">
+                  <div className="flex flex-wrap items-start justify-between gap-4 pb-5 border-b border-slate-100">
+                    <div className="space-y-2 max-w-2xl">
+                      <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold">
+                        <ShieldCheck className="w-4 h-4" />
+                        <span>Security, POPIA &amp; ECT Act Compliance</span>
+                      </div>
+                      <h2 className="text-xl sm:text-2xl font-bold text-slate-900">
+                        Built for sensitive South African business documents.
+                      </h2>
+                      <p className="text-sm text-slate-600 leading-relaxed">
+                        InkPDF separates zero-upload client-side PDF processing from cloud-routed multi-signer
+                        envelopes, so teams know exactly how and where documents are handled.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => navigateTab('viewer')}
+                      className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 rounded-lg text-xs font-semibold transition"
+                    >
+                      Back to Workspace
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <div className="p-5 rounded-xl bg-emerald-50/40 border border-emerald-200 space-y-2">
+                      <h3 className="text-sm font-bold text-emerald-900 flex items-center gap-2">
+                        <Lock className="w-4 h-4 text-emerald-600" />
+                        <span>Local WASM Processing (Zero Upload)</span>
+                      </h3>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Supported local PDF tools process document bytes directly in your browser using WebAssembly.
+                        Files are not uploaded to InkPDF servers for inspection or retained server-side.
+                      </p>
+                    </div>
+
+                    <div className="p-5 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-2">
+                      <h3 className="text-sm font-bold text-indigo-900 flex items-center gap-2">
+                        <FileSignature className="w-4 h-4 text-indigo-600" />
+                        <span>ECT Act s 13(3) Multi-Signer Audit Trails</span>
+                      </h3>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Multi-signer envelopes store source and finalized PDFs in Cloudflare R2, metadata in Neon
+                        Postgres, and capture SHA-256 digests, SAST (UTC+2) timestamps, IP addresses, and country codes.
+                      </p>
+                    </div>
+
+                    <div className="p-5 rounded-xl bg-[#fdfbf7] border border-slate-200 space-y-2">
+                      <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                        <Building2 className="w-4 h-4 text-indigo-600" />
+                        <span>Verifiable South African Operator</span>
+                      </h3>
+                      <ul className="text-xs text-slate-600 space-y-1 leading-relaxed">
+                        <li><strong>Legal Name:</strong> Seabe Digital (Pty) Ltd</li>
+                        <li><strong>Registration No:</strong> 2026/065440/07 (South Africa)</li>
+                        <li><strong>Address:</strong> 3 Le Saint Geran, Scrooby Street, Roodepoort, Johannesburg, 1724</li>
+                        <li><strong>Contacts:</strong> support@inkpdf.co • billing@inkpdf.co • privacy@inkpdf.co</li>
+                      </ul>
+                    </div>
+
+                    <div className="p-5 rounded-xl bg-[#fdfbf7] border border-slate-200 space-y-2">
+                      <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                        <Scale className="w-4 h-4 text-indigo-600" />
+                        <span>POPIA &amp; Information Regulator</span>
+                      </h3>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Data-subject access, correction, and deletion requests (POPIA s 24) are handled at{' '}
+                        <a href="mailto:privacy@inkpdf.co" className="text-indigo-600 hover:underline font-medium">
+                          privacy@inkpdf.co
+                        </a>
+                        . Complaints may also be lodged with the{' '}
+                        <a
+                          href="https://inforegulator.org.za"
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-indigo-600 hover:underline font-medium"
+                        >
+                          Information Regulator of South Africa
+                        </a>
+                        .
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => navigateTab('terms')}
+                      className="px-4 py-2 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 transition"
+                    >
+                      Terms of Service
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigateTab('privacy')}
+                      className="px-4 py-2 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 transition"
+                    >
+                      Privacy Policy &amp; POPIA Notice
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => navigateTab('refunds')}
+                      className="px-4 py-2 bg-white hover:bg-slate-50 border border-slate-200 rounded-lg text-xs font-semibold text-slate-700 transition"
+                    >
+                      Refund &amp; Billing Policy
+                    </button>
+                  </div>
+                </div>
+              )}
               {activeTab === 'settings' && (
                 <AccountSettings
                   user={user}
@@ -978,8 +1143,8 @@ export default function App() {
             />
           </div>
 
-          {/* Right Side Ad Placeholder (Free Users Only) */}
-          {!isPro && <SideAdSlot position="Right" />}
+          {/* Right Side Ad Placeholder (Hidden until live ads are enabled) */}
+          {!isPro && SHOW_AD_PLACEHOLDERS && <SideAdSlot position="Right" />}
         </div>
       )}
     </div>
