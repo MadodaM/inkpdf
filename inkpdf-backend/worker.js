@@ -10,6 +10,10 @@ import {
   sendEnvelopeCompletedEmail,
   sendPaymentReceiptEmail,
 } from './emailService.js';
+import {
+  normalizeE164,
+  sendEnvelopeWhatsAppTemplate,
+} from './services/whatsappMeta.js';
 
 const app = new Hono();
 const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
@@ -39,6 +43,204 @@ function timingSafeEqual(a, b) {
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
+}
+
+function timingSafeHexEqual(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+export async function verifyMetaSignature(rawBodyText, signatureHeader, appSecret) {
+  if (!signatureHeader?.startsWith('sha256=') || !appSecret) return false;
+  const expectedHex = signatureHeader.slice('sha256='.length).trim().toLowerCase();
+
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(appSecret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sigBuf = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(rawBodyText));
+  const actualHex = [...new Uint8Array(sigBuf)]
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  return timingSafeHexEqual(actualHex, expectedHex);
+}
+
+export async function handleWhatsAppWebhook(request, env, db) {
+  const url = new URL(request.url);
+
+  if (request.method === 'GET') {
+    const mode = url.searchParams.get('hub.mode');
+    const token = url.searchParams.get('hub.verify_token');
+    const challenge = url.searchParams.get('hub.challenge');
+    if (mode === 'subscribe' && token === env.WHATSAPP_WEBHOOK_VERIFY_TOKEN) {
+      return new Response(challenge || '', { status: 200 });
+    }
+    return new Response('Forbidden', { status: 403 });
+  }
+
+  const rawBody = await request.text();
+  const sigHeader = request.headers.get('X-Hub-Signature-256');
+  const valid = await verifyMetaSignature(rawBody, sigHeader, env.WHATSAPP_WEBHOOK_APP_SECRET);
+  if (!valid) {
+    return new Response('Invalid signature', { status: 401 });
+  }
+
+  let body;
+  try {
+    body = JSON.parse(rawBody);
+  } catch {
+    return new Response('Bad JSON', { status: 400 });
+  }
+
+  for (const entry of body?.entry || []) {
+    for (const change of entry?.changes || []) {
+      const value = change?.value || {};
+
+      for (const st of value?.statuses || []) {
+        const wamid = st?.id;
+        const status = st?.status; // sent | delivered | read | failed
+        const errDetail = st?.errors?.[0]?.message || st?.errors?.[0]?.title || null;
+        if (!wamid || !status) continue;
+
+        await db.query(
+          `UPDATE envelope_notifications
+              SET status = $2,
+                  error_detail = COALESCE($3, error_detail),
+                  updated_at = NOW()
+            WHERE provider_message_id = $1`,
+          [wamid, status, errDetail]
+        );
+      }
+
+      for (const msg of value?.messages || []) {
+        const text = (msg?.text?.body || msg?.button?.text || '').trim().toUpperCase();
+        const fromDigits = String(msg?.from || '').replace(/\D/g, '');
+        if (!fromDigits) continue;
+        const e164 = `+${fromDigits}`;
+
+        if (['STOP', 'UNSUBSCRIBE', 'OPT OUT', 'OPTOUT'].includes(text)) {
+          await db.query(
+            `UPDATE envelope_recipients
+                SET whatsapp_opt_in = FALSE,
+                    whatsapp_opted_out_at = COALESCE(whatsapp_opted_out_at, NOW())
+              WHERE phone_e164 = $1`,
+            [e164]
+          );
+        }
+      }
+    }
+  }
+
+  return new Response(JSON.stringify({ ok: true }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+async function recordEnvelopeNotification(db, {
+  envelopeId,
+  recipientId = null,
+  channel,
+  eventType,
+  recipient,
+  providerMessageId = null,
+  status = 'queued',
+  errorDetail = null,
+}) {
+  if (!envelopeId || !channel || !eventType || !recipient) return null;
+  if (providerMessageId) {
+    const res = await db.query(
+      `INSERT INTO envelope_notifications (
+         envelope_id, recipient_id, channel, event_type, recipient,
+         provider_message_id, status, error_detail
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (provider_message_id) DO NOTHING
+       RETURNING id, provider_message_id, status`,
+      [envelopeId, recipientId, channel, eventType, recipient, providerMessageId, status, errorDetail]
+    );
+    return res.rows[0] || null;
+  }
+  const res = await db.query(
+    `INSERT INTO envelope_notifications (
+       envelope_id, recipient_id, channel, event_type, recipient,
+       provider_message_id, status, error_detail
+     )
+     VALUES ($1, $2, $3, $4, $5, NULL, $6, $7)
+     RETURNING id, provider_message_id, status`,
+    [envelopeId, recipientId, channel, eventType, recipient, status, errorDetail]
+  );
+  return res.rows[0] || null;
+}
+
+async function dispatchEnvelopeWhatsApp(env, db, {
+  envelopeId,
+  recipientId,
+  recipientName,
+  phoneE164,
+  whatsappOptIn,
+  eventType,
+  templateName,
+  parameters,
+  languageCode = 'en',
+}) {
+  const normalizedPhone = normalizeE164(phoneE164);
+  if (!normalizedPhone) return { skipped: 'no_phone' };
+
+  if (!whatsappOptIn) {
+    await recordEnvelopeNotification(db, {
+      envelopeId,
+      recipientId,
+      channel: 'whatsapp',
+      eventType,
+      recipient: normalizedPhone,
+      status: 'opted_out',
+      errorDetail: 'Recipient has not opted in to WhatsApp notifications',
+    }).catch(() => {});
+    return { skipped: 'opted_out' };
+  }
+
+  if (!env.WHATSAPP_ACCESS_TOKEN || !env.WHATSAPP_PHONE_NUMBER_ID || !templateName) {
+    return { skipped: 'not_configured' };
+  }
+
+  try {
+    const { wamid } = await sendEnvelopeWhatsAppTemplate(env, {
+      toE164: normalizedPhone,
+      templateName,
+      languageCode,
+      parameters,
+    });
+    await recordEnvelopeNotification(db, {
+      envelopeId,
+      recipientId,
+      channel: 'whatsapp',
+      eventType,
+      recipient: normalizedPhone,
+      providerMessageId: wamid,
+      status: 'sent',
+    });
+    return { sent: true, wamid };
+  } catch (err) {
+    const errMsg = err?.message || 'WhatsApp dispatch failed';
+    await recordEnvelopeNotification(db, {
+      envelopeId,
+      recipientId,
+      channel: 'whatsapp',
+      eventType,
+      recipient: normalizedPhone,
+      status: 'failed',
+      errorDetail: errMsg,
+    }).catch(() => {});
+    console.error(`WhatsApp ${eventType} error for ${recipientName || normalizedPhone}:`, err);
+    return { failed: true, error: errMsg };
+  }
 }
 
 async function sha256Hex(value) {
@@ -600,6 +802,21 @@ app.use('*', async (c, next) => {
     credentials: Boolean(matchedOrigin) && !matchedOrigin.startsWith('chrome-extension://'),
   });
   return corsMiddleware(c, next);
+});
+
+// Meta WhatsApp Cloud API Webhook (verification challenge + signature-verified statuses/opt-outs)
+app.on(['GET', 'POST'], '/api/webhooks/whatsapp', async (c) => {
+  let client;
+  try {
+    client = await getDb(c.env);
+    const dbAdapter = { query: (text, params) => client.query(text, params) };
+    return await handleWhatsAppWebhook(c.req.raw, c.env, dbAdapter);
+  } catch (err) {
+    console.error('WhatsApp webhook error:', err);
+    return c.json({ error: 'Failed to process WhatsApp webhook' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
 });
 
 async function findOrCreateOAuthUser(client, { email, provider, providerSub }) {
@@ -1250,10 +1467,21 @@ app.get('/api/envelopes/:id', async (c) => {
     }
 
     const recRes = await client.query(
-      `SELECT id, name, email, role_name, routing_order, status, sent_at, viewed_at, signed_at, declined_at
+      `SELECT id, name, email, phone_e164, whatsapp_opt_in, whatsapp_opted_out_at,
+              role_name, routing_order, status, sent_at, viewed_at, signed_at, declined_at
        FROM envelope_recipients
        WHERE envelope_id = $1
        ORDER BY routing_order, email`,
+      [envelopeId]
+    );
+
+    const notifRes = await client.query(
+      `SELECT id, recipient_id, channel, event_type, recipient, provider_message_id,
+              status, error_detail, created_at, updated_at
+       FROM envelope_notifications
+       WHERE envelope_id = $1
+       ORDER BY created_at DESC
+       LIMIT 200`,
       [envelopeId]
     );
 
@@ -1268,6 +1496,7 @@ app.get('/api/envelopes/:id', async (c) => {
     return c.json({
       envelope: envRes.rows[0],
       recipients: recRes.rows,
+      notifications: notifRes.rows,
       auditEvents: auditRes.rows,
     });
   } catch (err) {
@@ -1541,6 +1770,8 @@ app.post('/api/envelopes', async (c) => {
     .map((r, i) => ({
       name: String(r?.name || '').trim(),
       email: String(r?.email || '').trim().toLowerCase(),
+      phone_e164: normalizeE164(r?.phone_e164 ?? r?.phone),
+      whatsapp_opt_in: Boolean(r?.whatsapp_opt_in),
       role_name: String(r?.role_name || 'signer').trim() || 'signer',
       routing_order: Math.max(1, Number(r?.routing_order) || i + 1),
     }))
@@ -1605,6 +1836,10 @@ app.post('/api/envelopes', async (c) => {
     const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
     const senderName = senderNameInput || payload.name || payload.email;
     const senderCompany = c.env.SENDER_COMPANY || c.env.BRAND_COMPANY || 'InkPDF';
+    const minOrder = cleanRecipients.reduce(
+      (min, r) => Math.min(min, r.routing_order),
+      Infinity
+    );
     const insertedRecipients = [];
 
     for (const r of cleanRecipients) {
@@ -1612,11 +1847,21 @@ app.post('/api/envelopes', async (c) => {
       const tokenHash = await sha256Hex(rawToken);
       const recRes = await client.query(
         `INSERT INTO envelope_recipients (
-           envelope_id, name, email, role_name, routing_order, access_token_hash, status, sent_at
+           envelope_id, name, email, phone_e164, whatsapp_opt_in,
+           role_name, routing_order, access_token_hash, status, sent_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, 'sent', NOW())
-         RETURNING id, name, email, role_name, routing_order, status`,
-        [envelope.id, r.name || r.email, r.email, r.role_name, r.routing_order, tokenHash]
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'sent', NOW())
+         RETURNING id, name, email, phone_e164, whatsapp_opt_in, role_name, routing_order, status`,
+        [
+          envelope.id,
+          r.name || r.email,
+          r.email,
+          r.phone_e164,
+          r.whatsapp_opt_in,
+          r.role_name,
+          r.routing_order,
+          tokenHash,
+        ]
       );
       const rec = recRes.rows[0];
       const signUrl = `${appBaseUrl}/sign/${encodeURIComponent(rawToken)}`;
@@ -1637,6 +1882,21 @@ app.post('/api/envelopes', async (c) => {
       }).catch((err) => {
         console.error('Envelope invite email error:', err);
       });
+
+      const isActiveTurn = routingMode !== 'sequential' || r.routing_order === minOrder;
+      if (isActiveTurn && rec.phone_e164) {
+        await dispatchEnvelopeWhatsApp(c.env, client, {
+          envelopeId: envelope.id,
+          recipientId: rec.id,
+          recipientName: rec.name || rec.email,
+          phoneE164: rec.phone_e164,
+          whatsappOptIn: rec.whatsapp_opt_in,
+          eventType: 'dispatched',
+          templateName: c.env.WHATSAPP_TEMPLATE_DISPATCH || c.env.WHATSAPP_TEMPLATE_INVITE,
+          languageCode: c.env.WHATSAPP_TEMPLATE_LANG || 'en',
+          parameters: [rec.name || rec.email, title, senderCompany, signUrl],
+        });
+      }
 
       insertedRecipients.push(rec);
     }
@@ -1943,7 +2203,7 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
       completedDocHash = metaRow?.doc_hash || '';
 
       const recListRes = await client.query(
-        `SELECT id, name, email, routing_order, status, signed_at
+        `SELECT id, name, email, phone_e164, whatsapp_opt_in, routing_order, status, signed_at
          FROM envelope_recipients
          WHERE envelope_id = $1
          ORDER BY routing_order, email`,
@@ -2067,9 +2327,125 @@ app.post('/api/envelopes/sign/:token/submit', async (c) => {
               ]
             )
             .catch(() => {});
+
+          const waCompletedTemplate =
+            c.env.WHATSAPP_TEMPLATE_COMPLETED ||
+            c.env.WHATSAPP_TEMPLATE_DISPATCH ||
+            c.env.WHATSAPP_TEMPLATE_INVITE;
+          if (waCompletedTemplate) {
+            for (const party of recListRes.rows) {
+              if (!party.phone_e164) continue;
+              await dispatchEnvelopeWhatsApp(c.env, client, {
+                envelopeId: rec.envelope_id,
+                recipientId: party.id,
+                recipientName: party.name || party.email,
+                phoneE164: party.phone_e164,
+                whatsappOptIn: party.whatsapp_opt_in,
+                eventType: 'completed',
+                templateName: waCompletedTemplate,
+                languageCode: c.env.WHATSAPP_TEMPLATE_LANG || 'en',
+                parameters: [party.name || party.email, metaRow?.title || 'Signed Envelope', portalUrl],
+              });
+            }
+          }
         } catch (broadcastErr) {
           console.error('Envelope completion broadcast error:', broadcastErr);
         }
+      }
+    }
+
+    if (!envelopeCompleted && rec.routing_mode === 'sequential') {
+      try {
+        const envMetaRes = await client.query(
+          `SELECT e.id, e.title, e.expires_at, u.email AS owner_email
+           FROM envelopes e
+           JOIN users u ON u.id = e.owner_id
+           WHERE e.id = $1
+           LIMIT 1`,
+          [rec.envelope_id]
+        );
+        const envMeta = envMetaRes.rows[0];
+
+        const nextOrderRes = await client.query(
+          `SELECT MIN(routing_order) AS next_order
+           FROM envelope_recipients
+           WHERE envelope_id = $1 AND status <> 'signed'`,
+          [rec.envelope_id]
+        );
+        const nextOrder = nextOrderRes.rows[0]?.next_order;
+
+        if (nextOrder !== null && nextOrder !== undefined) {
+          const nextRecsRes = await client.query(
+            `SELECT id, name, email, phone_e164, whatsapp_opt_in, routing_order, status
+             FROM envelope_recipients
+             WHERE envelope_id = $1 AND routing_order = $2 AND status <> 'signed'
+             ORDER BY email`,
+            [rec.envelope_id, nextOrder]
+          );
+
+          const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
+          const portalUrl = `${appBaseUrl}/envelopes/${encodeURIComponent(rec.envelope_id)}`;
+          const senderCompany = c.env.SENDER_COMPANY || c.env.BRAND_COMPANY || 'InkPDF';
+          const waHandoffTemplate =
+            c.env.WHATSAPP_TEMPLATE_HANDOFF ||
+            c.env.WHATSAPP_TEMPLATE_DISPATCH ||
+            c.env.WHATSAPP_TEMPLATE_INVITE;
+
+          for (const nextRec of nextRecsRes.rows) {
+            await sendSigningInviteEmail({
+              toEmail: nextRec.email,
+              recipientName: nextRec.name || nextRec.email,
+              envelopeTitle: envMeta?.title || 'Document awaiting your signature',
+              signUrl: portalUrl,
+              expiresAt: envMeta?.expires_at || null,
+              routingMode: 'sequential',
+              senderName: envMeta?.owner_email || '',
+              senderCompany,
+              replyTo: envMeta?.owner_email,
+              logoUrl: c.env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
+              isReminder: false,
+              env: c.env,
+            }).catch((err) => console.error('Sequential handoff email error:', err));
+
+            if (nextRec.phone_e164) {
+              await dispatchEnvelopeWhatsApp(c.env, client, {
+                envelopeId: rec.envelope_id,
+                recipientId: nextRec.id,
+                recipientName: nextRec.name || nextRec.email,
+                phoneE164: nextRec.phone_e164,
+                whatsappOptIn: nextRec.whatsapp_opt_in,
+                eventType: 'handoff',
+                templateName: waHandoffTemplate,
+                languageCode: c.env.WHATSAPP_TEMPLATE_LANG || 'en',
+                parameters: [
+                  nextRec.name || nextRec.email,
+                  envMeta?.title || 'Document awaiting your signature',
+                  senderCompany,
+                  portalUrl,
+                ],
+              });
+            }
+
+            await client
+              .query(
+                `INSERT INTO envelope_audit_events (envelope_id, recipient_id, event_type, meta)
+                 VALUES ($1, $2, 'sequential_handoff_dispatched', $3::jsonb)`,
+                [
+                  rec.envelope_id,
+                  nextRec.id,
+                  JSON.stringify({
+                    previousRecipientId: rec.id,
+                    previousRecipientEmail: rec.email,
+                    nextRecipientEmail: nextRec.email,
+                    routingOrder: nextOrder,
+                  }),
+                ]
+              )
+              .catch(() => {});
+          }
+        }
+      } catch (handoffErr) {
+        console.error('Sequential handoff dispatch error:', handoffErr);
       }
     }
 
@@ -2116,6 +2492,8 @@ async function runWorkerEnvelopeMaintenance(env, { maxReminders = 3, reminderInt
               r.envelope_id,
               r.email,
               r.name,
+              r.phone_e164,
+              r.whatsapp_opt_in,
               r.reminder_count,
               e.title,
               e.updated_at
@@ -2157,6 +2535,20 @@ async function runWorkerEnvelopeMaintenance(env, { maxReminders = 3, reminderInt
           isReminder: true,
           env,
         });
+
+        if (row.phone_e164) {
+          await dispatchEnvelopeWhatsApp(env, client, {
+            envelopeId: row.envelope_id,
+            recipientId: row.recipient_id,
+            recipientName: row.name || row.email,
+            phoneE164: row.phone_e164,
+            whatsappOptIn: row.whatsapp_opt_in,
+            eventType: 'reminder',
+            templateName: env.WHATSAPP_TEMPLATE_REMINDER || env.WHATSAPP_TEMPLATE_DISPATCH || env.WHATSAPP_TEMPLATE_INVITE,
+            languageCode: env.WHATSAPP_TEMPLATE_LANG || 'en',
+            parameters: [row.name || row.email, row.title || 'Document awaiting your signature', senderCompany, portalUrl],
+          });
+        }
 
         await client.query(
           `UPDATE envelope_recipients
@@ -2205,6 +2597,260 @@ app.post('/api/envelopes/maintenance/run', async (c) => {
   } catch (err) {
     console.error('Worker envelope maintenance error:', err);
     return c.json({ error: 'Maintenance run failed.' }, 500);
+  }
+});
+
+app.patch('/api/envelopes/:id/recipients/:recipientId/whatsapp', async (c) => {
+  const envelopeId = String(c.req.param('id') || '').trim();
+  const recipientId = String(c.req.param('recipientId') || '').trim();
+  if (!envelopeId || !recipientId) {
+    return c.json({ error: 'Missing envelope id or recipient id' }, 400);
+  }
+
+  let body;
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: 'Invalid JSON request body' }, 400);
+  }
+
+  const hasPhoneField =
+    Object.prototype.hasOwnProperty.call(body || {}, 'phone_e164') ||
+    Object.prototype.hasOwnProperty.call(body || {}, 'phone');
+  const rawPhone = body?.phone_e164 ?? body?.phone;
+  const normalizedPhone = rawPhone === null || rawPhone === '' ? null : normalizeE164(rawPhone);
+  if (hasPhoneField && rawPhone !== null && rawPhone !== '' && !normalizedPhone) {
+    return c.json({ error: 'Invalid E.164 phone number' }, 400);
+  }
+
+  const hasOptInField = Object.prototype.hasOwnProperty.call(body || {}, 'whatsapp_opt_in');
+  if (hasOptInField && typeof body.whatsapp_opt_in !== 'boolean') {
+    return c.json({ error: 'whatsapp_opt_in must be a boolean' }, 400);
+  }
+
+  let client;
+  try {
+    client = await getDb(c.env);
+
+    let authorized = false;
+    let actorEmail = null;
+
+    const authHeader = c.req.header('Authorization');
+    if (authHeader?.startsWith('Bearer ')) {
+      const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+      if (errorResponse) return errorResponse;
+      const envRes = await client.query(
+        `SELECT id, owner_id FROM envelopes WHERE id = $1 LIMIT 1`,
+        [envelopeId]
+      );
+      if (envRes.rows.length === 0) return c.json({ error: 'Envelope not found' }, 404);
+      authorized = String(envRes.rows[0].owner_id) === String(payload.userId);
+      actorEmail = payload.email || null;
+    }
+
+    if (!authorized) {
+      const rawToken = String(body?.token || c.req.query('token') || '').trim();
+      if (rawToken) {
+        const tokenHash = await sha256Hex(rawToken);
+        const recTokenRes = await client.query(
+          `SELECT id, email
+           FROM envelope_recipients
+           WHERE envelope_id = $1
+             AND id = $2
+             AND (
+               TRIM(access_token_hash) = $3
+               OR TRIM(COALESCE(used_token_hash, '')) = $3
+             )
+           LIMIT 1`,
+          [envelopeId, recipientId, tokenHash]
+        );
+        if (recTokenRes.rows.length > 0) {
+          authorized = true;
+          actorEmail = recTokenRes.rows[0].email;
+        }
+      }
+    }
+
+    if (!authorized) {
+      return c.json({ error: 'Unauthorized' }, 401);
+    }
+
+    const existingRes = await client.query(
+      `SELECT id, email, phone_e164, whatsapp_opt_in, whatsapp_opted_out_at
+       FROM envelope_recipients
+       WHERE envelope_id = $1 AND id = $2
+       LIMIT 1`,
+      [envelopeId, recipientId]
+    );
+    if (existingRes.rows.length === 0) {
+      return c.json({ error: 'Recipient not found' }, 404);
+    }
+    const existing = existingRes.rows[0];
+
+    const nextPhone = hasPhoneField ? normalizedPhone : existing.phone_e164;
+    const nextOptIn = hasOptInField ? body.whatsapp_opt_in : existing.whatsapp_opt_in;
+    const nextOptedOutAt =
+      nextOptIn === false
+        ? (existing.whatsapp_opted_out_at || new Date().toISOString())
+        : null;
+
+    const updatedRes = await client.query(
+      `UPDATE envelope_recipients
+       SET phone_e164 = $1,
+           whatsapp_opt_in = $2,
+           whatsapp_opted_out_at = $3
+       WHERE envelope_id = $4 AND id = $5
+       RETURNING id, name, email, phone_e164, whatsapp_opt_in, whatsapp_opted_out_at, status`,
+      [nextPhone, nextOptIn, nextOptedOutAt, envelopeId, recipientId]
+    );
+
+    await client
+      .query(
+        `INSERT INTO envelope_audit_events (envelope_id, recipient_id, event_type, meta)
+         VALUES ($1, $2, 'whatsapp_preferences_updated', $3::jsonb)`,
+        [
+          envelopeId,
+          recipientId,
+          JSON.stringify({
+            actorEmail,
+            phone_e164: nextPhone,
+            whatsapp_opt_in: nextOptIn,
+          }),
+        ]
+      )
+      .catch(() => {});
+
+    return c.json({ ok: true, recipient: updatedRes.rows[0] });
+  } catch (err) {
+    console.error('Update recipient WhatsApp preferences error:', err);
+    return c.json({ error: 'Failed to update WhatsApp preferences' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+app.post('/api/envelopes/:id/notify', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  const envelopeId = String(c.req.param('id') || '').trim();
+  if (!envelopeId) return c.json({ error: 'Missing envelope id' }, 400);
+
+  let body = {};
+  try {
+    body = await c.req.json();
+  } catch {
+    body = {};
+  }
+
+  const eventType = ['dispatched', 'reminder', 'completed'].includes(body?.event_type)
+    ? body.event_type
+    : 'reminder';
+  const recipientIdFilter = body?.recipient_id ? String(body.recipient_id).trim() : null;
+  const channels = Array.isArray(body?.channels) && body.channels.length > 0
+    ? body.channels
+    : ['email', 'whatsapp'];
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const envRes = await client.query(
+      `SELECT id, title, status, routing_mode, expires_at
+       FROM envelopes
+       WHERE id = $1 AND owner_id = $2
+       LIMIT 1`,
+      [envelopeId, payload.userId]
+    );
+    if (envRes.rows.length === 0) return c.json({ error: 'Envelope not found' }, 404);
+    const envelope = envRes.rows[0];
+
+    const recQuery = recipientIdFilter
+      ? `SELECT id, name, email, phone_e164, whatsapp_opt_in, routing_order, status
+         FROM envelope_recipients WHERE envelope_id = $1 AND id = $2`
+      : `SELECT id, name, email, phone_e164, whatsapp_opt_in, routing_order, status
+         FROM envelope_recipients WHERE envelope_id = $1 ORDER BY routing_order, email`;
+    const recRes = await client.query(
+      recQuery,
+      recipientIdFilter ? [envelopeId, recipientIdFilter] : [envelopeId]
+    );
+
+    const appBaseUrl = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
+    const portalUrl = `${appBaseUrl}/envelopes/${encodeURIComponent(envelopeId)}`;
+    const senderCompany = c.env.SENDER_COMPANY || c.env.BRAND_COMPANY || 'InkPDF';
+    const results = [];
+
+    for (const rec of recRes.rows) {
+      const entry = { recipient_id: rec.id, email: rec.email, whatsapp: null, emailStatus: null };
+
+      if (channels.includes('email')) {
+        try {
+          if (eventType === 'completed') {
+            await sendEnvelopeCompletedEmail({
+              toEmail: rec.email,
+              recipientName: rec.name || rec.email,
+              envelopeTitle: envelope.title,
+              envelopeId,
+              docHash: '',
+              statusUrl: portalUrl,
+              senderName: payload.email,
+              senderCompany,
+              replyTo: payload.email,
+              logoUrl: c.env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
+              env: c.env,
+            });
+          } else {
+            await sendSigningInviteEmail({
+              toEmail: rec.email,
+              recipientName: rec.name || rec.email,
+              envelopeTitle: envelope.title,
+              signUrl: portalUrl,
+              expiresAt: envelope.expires_at,
+              routingMode: envelope.routing_mode,
+              senderName: payload.email,
+              senderCompany,
+              replyTo: payload.email,
+              logoUrl: c.env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
+              isReminder: eventType === 'reminder',
+              env: c.env,
+            });
+          }
+          entry.emailStatus = 'sent';
+        } catch (err) {
+          entry.emailStatus = 'failed';
+          entry.emailError = err?.message || 'Email send failed';
+        }
+      }
+
+      if (channels.includes('whatsapp') && rec.phone_e164) {
+        const templateName =
+          eventType === 'completed'
+            ? (c.env.WHATSAPP_TEMPLATE_COMPLETED || c.env.WHATSAPP_TEMPLATE_DISPATCH || c.env.WHATSAPP_TEMPLATE_INVITE)
+            : eventType === 'reminder'
+            ? (c.env.WHATSAPP_TEMPLATE_REMINDER || c.env.WHATSAPP_TEMPLATE_DISPATCH || c.env.WHATSAPP_TEMPLATE_INVITE)
+            : (c.env.WHATSAPP_TEMPLATE_DISPATCH || c.env.WHATSAPP_TEMPLATE_INVITE);
+
+        entry.whatsapp = await dispatchEnvelopeWhatsApp(c.env, client, {
+          envelopeId,
+          recipientId: rec.id,
+          recipientName: rec.name || rec.email,
+          phoneE164: rec.phone_e164,
+          whatsappOptIn: rec.whatsapp_opt_in,
+          eventType,
+          templateName,
+          languageCode: c.env.WHATSAPP_TEMPLATE_LANG || 'en',
+          parameters: [rec.name || rec.email, envelope.title, senderCompany, portalUrl],
+        });
+      }
+
+      results.push(entry);
+    }
+
+    return c.json({ ok: true, event_type: eventType, results });
+  } catch (err) {
+    console.error('Notify envelope error:', err);
+    return c.json({ error: 'Failed to dispatch notifications' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
   }
 });
 
