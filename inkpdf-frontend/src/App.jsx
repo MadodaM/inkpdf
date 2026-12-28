@@ -15,6 +15,7 @@ import {
   FileSignature,
   Building2,
   Scale,
+  AlertCircle,
 } from 'lucide-react';
 import AuthForm from './components/AuthForm';
 import PdfViewer from './components/PdfViewer';
@@ -741,6 +742,10 @@ export default function App() {
                       <ul className="space-y-1.5 text-xs text-slate-700">
                         <li className="flex items-center gap-2">
                           <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                          <span><strong>Unlimited envelopes/month</strong> — flat R150/mo, no per-envelope fees</span>
+                        </li>
+                        <li className="flex items-center gap-2">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
                           <span>SHA-256 document digests &amp; SAST (UTC+2) timestamps</span>
                         </li>
                         <li className="flex items-center gap-2">
@@ -815,7 +820,7 @@ export default function App() {
                           </li>
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                            <span><strong>ECT Act Multi-Signer Envelopes</strong> &amp; audit certificates</span>
+                            <span><strong>Unlimited ECT Act Multi-Signer Envelopes</strong> (R0 extra per envelope)</span>
                           </li>
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
@@ -833,6 +838,48 @@ export default function App() {
                           <span>Upgrade to Pro — R150/mo</span>
                         </button>
                       )}
+                    </div>
+                  </div>
+
+                  {/* ECT Act Section 13(3) vs SAAA-Accredited AES Guidance */}
+                  <div className="p-5 rounded-xl bg-amber-50/40 border border-amber-200 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="inline-flex items-center gap-2 text-slate-900 font-bold text-sm">
+                        <Scale className="w-4 h-4 text-amber-600" />
+                        <span>When is InkPDF&apos;s ECT Act s 13(3) signature valid vs. an SAAA-accredited AES?</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => navigateTab('security')}
+                        className="text-xs font-semibold text-indigo-600 hover:underline"
+                      >
+                        Read full compliance guide
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs leading-relaxed">
+                      <div className="p-3.5 rounded-lg bg-white border border-emerald-200 space-y-1.5">
+                        <div className="font-bold text-emerald-800 flex items-center gap-1.5">
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                          <span>Valid with InkPDF (ECT Act s 13(3))</span>
+                        </div>
+                        <p className="text-slate-600">
+                          Everyday business agreements where parties agree to sign electronically:
+                          <strong> commercial contracts, SLAs, NDAs, vendor agreements, quotes, purchase orders,
+                          employment contracts, and standard residential/commercial leases</strong>.
+                        </p>
+                      </div>
+                      <div className="p-3.5 rounded-lg bg-white border border-amber-200 space-y-1.5">
+                        <div className="font-bold text-amber-900 flex items-center gap-1.5">
+                          <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                          <span>Requires SAAA-Accredited AES (Not InkPDF)</span>
+                        </div>
+                        <p className="text-slate-600">
+                          Documents where South African law specifically mandates an Advanced Electronic
+                          Signature (or wet-ink): <strong>immovable property sales (Alienation of Land Act),
+                          wills &amp; codicils, long-term leases (&gt;20 years), suretyships, and certain
+                          statutory oaths/affidavits</strong>.
+                        </p>
+                      </div>
                     </div>
                   </div>
 
@@ -1099,6 +1146,22 @@ export default function App() {
                         .
                       </p>
                     </div>
+                  </div>
+
+                  <div className="p-5 rounded-xl bg-amber-50/40 border border-amber-200 space-y-2">
+                    <h3 className="text-sm font-bold text-amber-900 flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 text-amber-600" />
+                      <span>Scope Note: Ordinary Electronic Signatures vs. SAAA-Accredited AES</span>
+                    </h3>
+                    <p className="text-xs text-slate-700 leading-relaxed">
+                      InkPDF Pro provides <strong>unlimited ECT Act s 13(3) multi-signer envelopes</strong> with
+                      cryptographic SHA-256 hashes, SAST (UTC+2) timestamps, and IP/country audit trails—suitable
+                      for commercial contracts, leases, NDAs, vendor agreements, and internal approvals. InkPDF is
+                      <strong> not</strong> a South African Accreditation Authority (SAAA) Accredited Certification
+                      Provider and does not issue Advanced Electronic Signatures (AES). For deeds, wills, suretyships,
+                      or sale-of-land agreements where statute requires an AES or wet-ink signature, please use an
+                      SAAA-accredited provider or physical signing.
+                    </p>
                   </div>
 
                   <div className="pt-4 border-t border-slate-100 flex flex-wrap items-center gap-3">
