@@ -16,6 +16,7 @@ import {
   Building2,
   Scale,
   AlertCircle,
+  ChevronDown,
 } from 'lucide-react';
 import AuthForm from './components/AuthForm';
 import PdfViewer from './components/PdfViewer';
@@ -222,6 +223,8 @@ export default function App() {
   const [loadingRemotePdf, setLoadingRemotePdf] = useState(false);
   const [remotePdfError, setRemotePdfError] = useState('');
   const pendingTabRef = useRef('viewer');
+  const toolsMenuRef = useRef(null);
+  const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
 
   const [quota, setQuota] = useState({
     loading: false,
@@ -271,6 +274,44 @@ export default function App() {
     },
     [navigateTab, scrollToWorkspace]
   );
+
+  const TOOL_TABS = new Set([
+    'viewer',
+    'merger',
+    'signer',
+    'splitter',
+    'compressor',
+    'converter',
+    'ocr',
+  ]);
+
+  const TOOL_NAV_LABELS = {
+    viewer: 'View & Edit',
+    merger: 'Merge (Pro)',
+    signer: 'Sign',
+    splitter: 'Split (Pro)',
+    compressor: 'Compress (Pro)',
+    converter: 'Convert',
+    ocr: 'OCR',
+  };
+
+  useEffect(() => {
+    if (!toolsMenuOpen) return;
+    const handleOutsideClick = (e) => {
+      if (toolsMenuRef.current && !toolsMenuRef.current.contains(e.target)) {
+        setToolsMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (e) => {
+      if (e.key === 'Escape') setToolsMenuOpen(false);
+    };
+    document.addEventListener('mousedown', handleOutsideClick);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handleOutsideClick);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [toolsMenuOpen]);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -478,73 +519,67 @@ export default function App() {
                 <span className="text-xs px-2.5 py-0.5 bg-indigo-50 text-indigo-600 rounded-full border border-indigo-200 font-medium">
                   POPIA Compliant • ZAR
                 </span>
-                <nav className="flex bg-slate-100 p-1 rounded-lg border border-slate-200 overflow-x-auto max-w-full">
+                <nav className="flex items-center bg-slate-100 p-1 rounded-lg border border-slate-200 gap-1">
+                  <div className="relative" ref={toolsMenuRef}>
+                    <button
+                      type="button"
+                      aria-expanded={toolsMenuOpen}
+                      aria-haspopup="menu"
+                      onClick={() => setToolsMenuOpen((prev) => !prev)}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
+                        TOOL_TABS.has(activeTab)
+                          ? 'bg-white text-indigo-600 shadow-sm'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <span>
+                        {TOOL_TABS.has(activeTab) && activeTab !== 'viewer'
+                          ? `Tools • ${TOOL_NAV_LABELS[activeTab]}`
+                          : 'Tools'}
+                      </span>
+                      <ChevronDown className={`w-3.5 h-3.5 transition-transform ${toolsMenuOpen ? 'rotate-180' : ''}`} />
+                    </button>
+
+                    {toolsMenuOpen && (
+                      <div
+                        role="menu"
+                        className="absolute left-0 mt-2 w-64 bg-white border border-slate-200 rounded-xl shadow-lg py-1.5 z-40"
+                      >
+                        {TOOL_CARDS.map(({ id, title, badge, badgeStyle, Icon }) => (
+                          <button
+                            key={id}
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setToolsMenuOpen(false);
+                              navigateTab(id);
+                              setTimeout(scrollToWorkspace, 50);
+                            }}
+                            className={`w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-2 text-xs transition ${
+                              activeTab === id
+                                ? 'bg-indigo-50 text-indigo-700 font-semibold'
+                                : 'text-slate-700 hover:bg-slate-50'
+                            }`}
+                          >
+                            <span className="inline-flex items-center gap-2.5 font-medium">
+                              <Icon className="w-4 h-4 text-indigo-600 shrink-0" />
+                              <span>{title}</span>
+                            </span>
+                            <span className={`text-[10px] px-1.5 py-0.5 rounded-full border font-semibold ${badgeStyle}`}>
+                              {badge}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
                   <button
                     type="button"
-                    onClick={() => navigateTab('viewer')}
-                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
-                      activeTab === 'viewer' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    View & Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTab('merger')}
-                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
-                      activeTab === 'merger' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Merge (Pro)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTab('signer')}
-                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
-                      activeTab === 'signer' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Sign
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTab('splitter')}
-                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
-                      activeTab === 'splitter' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Split (Pro)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTab('compressor')}
-                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
-                      activeTab === 'compressor' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Compress (Pro)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTab('converter')}
-                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
-                      activeTab === 'converter' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    Convert
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTab('ocr')}
-                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
-                      activeTab === 'ocr' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    OCR
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => navigateTab('billing')}
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      navigateTab('billing');
+                    }}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'billing' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                     }`}
@@ -553,7 +588,10 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => navigateTab('security')}
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      navigateTab('security');
+                    }}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'security' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                     }`}
@@ -562,7 +600,10 @@ export default function App() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => navigateTab('settings')}
+                    onClick={() => {
+                      setToolsMenuOpen(false);
+                      navigateTab('settings');
+                    }}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
                       activeTab === 'settings' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
                     }`}
