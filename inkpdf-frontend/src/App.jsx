@@ -847,7 +847,7 @@ export default function App() {
                         </span>
                       </div>
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        South African legal entity • 3 Le Saint Geran, Scrooby Street, Roodepoort, Johannesburg, 1724 •{' '}
+                        South African legal entity • {' '}
                         <strong className="text-slate-700">POPIA</strong> &amp;{' '}
                         <strong className="text-slate-700">ECT Act s 13(3)</strong> aligned • Support:{' '}
                         <a href="mailto:privacy@inkpdf.co" className="text-indigo-600 hover:underline font-medium">
