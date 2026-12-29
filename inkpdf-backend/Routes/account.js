@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { normalizeE164 } from '../services/whatsappTwilio.js';
+import { sendEmailVerification } from '../emailService.js'; 
 
 const accountRoutes = new Hono();
 
@@ -123,8 +124,14 @@ accountRoutes.patch('/api/account/profile', async (c) => {
       );
 
       // Send verification link via your existing email service (e.g. Resend/Postmark)
-      const verifyUrl = `${env.APP_URL || 'https://inkpdf.co'}/verify-email?token=${rawToken}`;
-      await sendEmailVerification?.(env, { to: requestedEmail, verifyUrl });
+      const verifyUrl = `${env.APP_URL || env.APP_BASE_URL || 'https://inkpdf.co'}/verify-email?token=${rawToken}`;
+		await sendEmailVerification({
+			  toEmail: requestedEmail,
+			  verifyUrl,
+			  senderCompany: env.SENDER_COMPANY || env.BRAND_COMPANY || 'InkPDF',
+			  logoUrl: env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
+			  env,
+		});
 
       emailChangePending = true;
       pendingEmail = requestedEmail;

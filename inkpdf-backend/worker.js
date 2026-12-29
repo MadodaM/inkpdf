@@ -17,9 +17,6 @@ import {
 } from './services/whatsappTwilio.js';
 import accountRoutes from './Routes/account.js';
 
-// After CORS, DB, and JWT auth middleware:
-app.route('/', accountRoutes);
-
 const app = new Hono();
 const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
 
@@ -38,6 +35,83 @@ const PRO_ONLY_OPERATIONS = new Set([
   'pdf_to_office',
   'in_doc_edit',
 ]);
+
+app.use('*', async (c, next) => {
+  const allowed = (
+    c.env.ALLOWED_ORIGINS ||
+    'https://inkpdf.madoda.workers.dev,https://inkpdf.co,https://www.inkpdf.co'
+  )
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const origin = c.req.header('Origin') || '';
+  const isAllowed = isAllowedOrigin(origin, allowed);
+
+  if (c.req.method === 'OPTIONS') {
+    const headers = new Headers();
+    if (isAllowed) {
+      headers.set('Access-Control-Allow-Origin', origin);
+      headers.set('Vary', 'Origin');
+      if (!origin.startsWith('chrome-extension://')) {
+        headers.set('Access-Control-Allow-Credentials', 'true');
+      }
+    }
+    headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    headers.set('Access-Control-Max-Age', '86400');
+    return new Response(null, { status: 204, headers });
+  }
+
+  await next();
+
+  if (isAllowed && c.res) {
+    const headers = new Headers(c.res.headers);
+    headers.set('Access-Control-Allow-Origin', origin);
+    if (!origin.startsWith('chrome-extension://')) {
+      headers.set('Access-Control-Allow-Credentials', 'true');
+    }
+    const vary = headers.get('Vary') || '';
+    if (!vary.toLowerCase().includes('origin')) {
+      headers.append('Vary', 'Origin');
+    }
+    c.res = new Response(c.res.body, {
+      status: c.res.status,
+      statusText: c.res.statusText,
+      headers,
+    });
+  }
+});
+
+
+app.use('/api/account/*', async (c, next) => {
+  if (c.req.method === 'OPTIONS') return next();
+
+  const isPublicVerify =
+    c.req.path === '/api/account/email/verify' && c.req.method === 'POST';
+
+  let payload = null;
+  if (!isPublicVerify) {
+    const auth = await requireJwtPayload(c, c.env);
+    if (auth.errorResponse) return auth.errorResponse;
+    payload = auth.payload;
+  }
+
+  const client = await getDb(c.env);
+  try {
+    c.set('db', { query: (text, params) => client.query(text, params) });
+    if (payload) {
+      c.set('user', { id: payload.userId, email: payload.email });
+    }
+    await next();
+  } finally {
+    await client.end().catch(() => {});
+  }
+});
+
+
+
+app.route('/', accountRoutes);
 
 function timingSafeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
@@ -771,27 +845,7 @@ async function buildFinalizedEnvelopePdf({
   return { finalBytes, finalHash };
 }
 
-// CORS Middleware (includes Chrome Extension origins)
-app.use('*', async (c, next) => {
-  const allowed = (
-    c.env.ALLOWED_ORIGINS ||
-    'https://inkpdf.madoda.workers.dev,https://inkpdf.co,https://www.inkpdf.co'
-  )
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
 
-  const origin = c.req.header('Origin') || '';
-  const matchedOrigin = isAllowedOrigin(origin, allowed) ? origin : '';
-
-  const corsMiddleware = cors({
-    origin: matchedOrigin,
-    allowMethods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization'],
-    credentials: Boolean(matchedOrigin) && !matchedOrigin.startsWith('chrome-extension://'),
-  });
-  return corsMiddleware(c, next);
-});
 
 // Meta WhatsApp Cloud API Webhook (verification challenge + signature-verified statuses/opt-outs)
 app.on(['GET', 'POST'], '/api/webhooks/whatsapp', async (c) => {
@@ -3363,20 +3417,11 @@ app.post('/api/webhooks/yoco', async (c) => {
       [eventId, eventType]
     );
 
-    let receiptPayload = null;
+let receiptPayload = null;
     if (
       userId &&
       (eventType === 'payment.succeeded' || eventType === 'checkout.succeeded')
     ) {
-      const periodEnd = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-      await client.query(
-        `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
-         VALUES ($1, 'pro', 'active', $2, NOW())
-         ON CONFLICT (user_id)
-         DO UPDATE SET plan_type = 'pro', status = 'active', current_period_end = EXCLUDED.current_period_end`,
-        [userId, periodEnd]
-      );
-
       const payloadObj = event?.payload || {};
       const transactionId = String(
         payloadObj?.id || payloadObj?.paymentId || payloadObj?.checkoutId || eventId
@@ -3386,8 +3431,26 @@ app.post('/api/webhooks/yoco', async (c) => {
           payloadObj?.metadata?.invoiceReference ||
           `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${eventId.slice(-6).toUpperCase()}`
       );
-      const amountCents = Number(payloadObj?.amount ?? 15000);
-      const amountZar = `R${(Number.isFinite(amountCents) ? amountCents / 100 : 150).toFixed(2)}`;
+      const rawAmount = Number(payloadObj?.amount ?? 15000);
+      const amountCents = Number.isFinite(rawAmount) ? Math.round(rawAmount) : 15000;
+      const currency = String(payloadObj?.currency || metadata?.currency || 'ZAR').toUpperCase();
+      const planName = 'InkPDF Pro (Monthly)';
+      const amountZar = `R${(amountCents / 100).toFixed(2)}`;
+
+      // Append 30 days to current_period_end if still active; if expired/null, start 30 days from NOW()
+      await client.query(
+        `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
+         VALUES ($1, 'pro', 'active', NOW() + INTERVAL '30 days', NOW())
+         ON CONFLICT (user_id)
+         DO UPDATE SET
+           plan_type = 'pro',
+           status = 'active',
+           current_period_end = GREATEST(
+             COALESCE(subscriptions.current_period_end, NOW()),
+             NOW()
+           ) + INTERVAL '30 days'`,
+        [userId]
+      );
 
       const userRes = await client.query(
         'SELECT email FROM users WHERE id = $1 LIMIT 1',
@@ -3395,16 +3458,22 @@ app.post('/api/webhooks/yoco', async (c) => {
       );
       const recipientEmail = String(metadata?.email || userRes.rows[0]?.email || '').trim();
 
-      await client
-        .query(
-          `INSERT INTO billing_invoices (
-             user_id, invoice_reference, transaction_id, amount_cents, currency, plan_name, status, issued_at
-           )
-           VALUES ($1, $2, $3, $4, 'ZAR', 'InkPDF Pro (Monthly)', 'paid', NOW())
-           ON CONFLICT (transaction_id) DO NOTHING`,
-          [userId, invoiceReference, transactionId, Number.isFinite(amountCents) ? amountCents : 15000]
-        )
-        .catch(() => {});
+      await client.query(
+        `INSERT INTO billing_invoices (
+           user_id, invoice_reference, transaction_id, amount_cents, currency, plan_name, status, issued_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, 'paid', NOW())
+         ON CONFLICT (transaction_id)
+         DO UPDATE SET
+           user_id = EXCLUDED.user_id,
+           invoice_reference = COALESCE(billing_invoices.invoice_reference, EXCLUDED.invoice_reference),
+           amount_cents = EXCLUDED.amount_cents,
+           currency = EXCLUDED.currency,
+           plan_name = EXCLUDED.plan_name,
+           status = 'paid',
+           issued_at = COALESCE(billing_invoices.issued_at, NOW())`,
+        [userId, invoiceReference, transactionId, amountCents, currency, planName]
+      );
 
       if (recipientEmail) {
         receiptPayload = {
@@ -3412,7 +3481,7 @@ app.post('/api/webhooks/yoco', async (c) => {
           transactionId,
           reference: invoiceReference,
           amountZar,
-          planName: 'InkPDF Pro (Monthly)',
+          planName,
         };
       }
     }

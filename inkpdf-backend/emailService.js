@@ -340,3 +340,65 @@ export async function sendEnvelopeCompletedEmail({
   }
   return data;
 }
+
+export async function sendEmailVerification({
+  toEmail,
+  verifyUrl,
+  senderName,
+  senderCompany,
+  logoUrl,
+  env,
+}) {
+  const apiKey = env?.RESEND_API_KEY || process.env.RESEND_API_KEY;
+  if (!toEmail || !apiKey) return;
+  if (!isSafeHttpUrl(verifyUrl)) {
+    console.error('Refusing to send verification email with invalid URL:', verifyUrl);
+    return;
+  }
+
+  const resend = getResendClient(apiKey);
+  const resolvedSenderName = resolveSenderDisplayName({
+    senderName,
+    senderCompany,
+    env,
+  });
+  const resolvedSenderCompany = resolveSenderCompany({
+    senderName: resolvedSenderName,
+    senderCompany,
+    env,
+  });
+  const resolvedLogo = logoUrl || env?.BRAND_LOGO_URL || process.env.BRAND_LOGO_URL;
+
+  const subject = 'Verify your new InkPDF email address';
+  const text = [
+    `Confirm your new email address for InkPDF (${toEmail}).`,
+    `This verification link expires in 24 hours: ${verifyUrl}`,
+    'If you did not request this change, you can ignore this message.',
+  ].join('\n\n');
+  const html = `
+    <div style="font-family:sans-serif;max-width:560px;margin:0 auto;line-height:1.5;color:#111827;">
+      ${resolvedLogo ? `<img src="${resolvedLogo}" alt="InkPDF" style="height:28px;margin-bottom:16px;" />` : ''}
+      <h2 style="margin:0 0 12px;">Verify your new email address</h2>
+      <p>Confirm <strong>${toEmail}</strong> for your ${resolvedSenderCompany || resolvedSenderName || 'InkPDF'} account.</p>
+      <p style="margin:24px 0;">
+        <a href="${verifyUrl}" style="background:#4f46e5;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;display:inline-block;">
+          Verify Email Address
+        </a>
+      </p>
+      <p style="font-size:13px;color:#6b7280;">This link expires in 24 hours. If you didn't request this change, ignore this email.</p>
+    </div>
+  `;
+
+  const { data, error } = await resend.emails.send({
+    from: getFromAddress(env?.EMAIL_FROM),
+    to: [toEmail],
+    subject,
+    html,
+    text,
+  });
+
+  if (error) {
+    console.error('Failed to send email verification:', error);
+  }
+  return data;
+}
