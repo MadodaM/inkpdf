@@ -12,8 +12,13 @@ import {
 } from './emailService.js';
 import {
   normalizeE164,
+  verifyTwilioSignature,
   sendEnvelopeWhatsAppTemplate,
-} from './services/whatsappMeta.js';
+} from './services/whatsappTwilio.js';
+import accountRoutes from './Routes/account.js';
+
+// After CORS, DB, and JWT auth middleware:
+app.route('/', accountRoutes);
 
 const app = new Hono();
 const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
@@ -72,74 +77,58 @@ export async function verifyMetaSignature(rawBodyText, signatureHeader, appSecre
 }
 
 export async function handleWhatsAppWebhook(request, env, db) {
-  const url = new URL(request.url);
-
   if (request.method === 'GET') {
-    const mode = url.searchParams.get('hub.mode');
-    const token = url.searchParams.get('hub.verify_token');
-    const challenge = url.searchParams.get('hub.challenge');
-    if (mode === 'subscribe' && token === env.WHATSAPP_WEBHOOK_VERIFY_TOKEN) {
-      return new Response(challenge || '', { status: 200 });
-    }
-    return new Response('Forbidden', { status: 403 });
+    return new Response('OK', { status: 200 });
   }
 
   const rawBody = await request.text();
-  const sigHeader = request.headers.get('X-Hub-Signature-256');
-  const valid = await verifyMetaSignature(rawBody, sigHeader, env.WHATSAPP_WEBHOOK_APP_SECRET);
+  const form = new URLSearchParams(rawBody);
+  const params = Object.fromEntries(form.entries());
+
+  const sigHeader = request.headers.get('X-Twilio-Signature');
+  const webhookUrl = env.TWILIO_WEBHOOK_URL || request.url;
+  const valid = await verifyTwilioSignature(
+    webhookUrl,
+    params,
+    sigHeader,
+    env.TWILIO_AUTH_TOKEN
+  );
   if (!valid) {
     return new Response('Invalid signature', { status: 401 });
   }
 
-  let body;
-  try {
-    body = JSON.parse(rawBody);
-  } catch {
-    return new Response('Bad JSON', { status: 400 });
+  // Status callback (queued | sent | delivered | read | failed | undelivered)
+  const messageSid = params.MessageSid || params.SmsSid;
+  const messageStatus = params.MessageStatus || params.SmsStatus;
+  const errDetail = params.ErrorMessage || params.ErrorCode || null;
+
+  if (messageSid && messageStatus) {
+    await db.query(
+      `UPDATE envelope_notifications
+          SET status = $2,
+              error_detail = COALESCE($3, error_detail),
+              updated_at = NOW()
+        WHERE provider_message_id = $1`,
+      [messageSid, messageStatus, errDetail]
+    );
   }
 
-  for (const entry of body?.entry || []) {
-    for (const change of entry?.changes || []) {
-      const value = change?.value || {};
-
-      for (const st of value?.statuses || []) {
-        const wamid = st?.id;
-        const status = st?.status; // sent | delivered | read | failed
-        const errDetail = st?.errors?.[0]?.message || st?.errors?.[0]?.title || null;
-        if (!wamid || !status) continue;
-
-        await db.query(
-          `UPDATE envelope_notifications
-              SET status = $2,
-                  error_detail = COALESCE($3, error_detail),
-                  updated_at = NOW()
-            WHERE provider_message_id = $1`,
-          [wamid, status, errDetail]
-        );
-      }
-
-      for (const msg of value?.messages || []) {
-        const text = (msg?.text?.body || msg?.button?.text || '').trim().toUpperCase();
-        const fromDigits = String(msg?.from || '').replace(/\D/g, '');
-        if (!fromDigits) continue;
-        const e164 = `+${fromDigits}`;
-
-        if (['STOP', 'UNSUBSCRIBE', 'OPT OUT', 'OPTOUT'].includes(text)) {
-          await db.query(
-            `UPDATE envelope_recipients
-                SET whatsapp_opt_in = FALSE,
-                    whatsapp_opted_out_at = COALESCE(whatsapp_opted_out_at, NOW())
-              WHERE phone_e164 = $1`,
-            [e164]
-          );
-        }
-      }
-    }
+  // Inbound opt-out handling (STOP / UNSUBSCRIBE / OPT OUT / OPTOUT)
+  const text = String(params.Body || '').trim().toUpperCase();
+  const fromE164 = normalizeE164(params.From);
+  if (fromE164 && ['STOP', 'UNSUBSCRIBE', 'OPT OUT', 'OPTOUT'].includes(text)) {
+    await db.query(
+      `UPDATE envelope_recipients
+          SET whatsapp_opt_in = FALSE,
+              whatsapp_opted_out_at = COALESCE(whatsapp_opted_out_at, NOW())
+        WHERE phone_e164 = $1`,
+      [fromE164]
+    );
   }
 
-  return new Response(JSON.stringify({ ok: true }), {
+  return new Response('<Response></Response>', {
     status: 200,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'text/xml' },
   });
 }
 
@@ -206,9 +195,9 @@ async function dispatchEnvelopeWhatsApp(env, db, {
     return { skipped: 'opted_out' };
   }
 
-  if (!env.WHATSAPP_ACCESS_TOKEN || !env.WHATSAPP_PHONE_NUMBER_ID || !templateName) {
-    return { skipped: 'not_configured' };
-  }
+  if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN || (!env.TWILIO_WHATSAPP_FROM && !env.TWILIO_MESSAGING_SERVICE_SID)) {
+  return { skipped: 'not_configured' };
+}
 
   try {
     const { wamid } = await sendEnvelopeWhatsAppTemplate(env, {
