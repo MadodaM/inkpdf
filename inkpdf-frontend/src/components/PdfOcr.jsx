@@ -1,8 +1,10 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import { createWorker } from 'tesseract.js';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { ScanText, Search, Download, Copy, Check, AlertTriangle, Eye, Sparkles } from 'lucide-react';
+import { trackPdfOperation } from '../utils/usageTracker';
+import ItemisedDownloadModal from './ItemisedDownloadModal.jsx';
 
 // Configure pdfjs-dist worker automatically for Vite / ESM builds
 if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
@@ -12,8 +14,27 @@ if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
   ).toString();
 }
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
+const RAW_API_BASE = (import.meta.env?.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const API_BASE_URL =
+  RAW_API_BASE ||
+  (typeof window !== 'undefined' && window.location.hostname === 'inkpdf.co'
+    ? 'https://api.inkpdf.co'
+    : 'https://inkpdf-api.madoda.workers.dev');
+
+const OPERATION = 'ocr_pdf';
+const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
+const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
 const FREE_OCR_MAX_PAGES = 10;
+
+function resolveAuthToken(explicitToken) {
+  if (explicitToken) return String(explicitToken);
+  if (typeof window === 'undefined') return '';
+  for (const key of ['inkpdf_token', 'auth_token', 'token', 'access_token']) {
+    const val = window.localStorage?.getItem(key);
+    if (val) return val;
+  }
+  return '';
+}
 
 function searchOcrPages(pages, query) {
   const q = (query || '').trim().toLowerCase();
@@ -35,13 +56,17 @@ function searchOcrPages(pages, query) {
 
 export default function PdfOcr({
   user,
+  authToken: propAuthToken = '',
   isPro = false,
   initialFile = null,
   onRequireAuth,
   onOperationComplete,
   onQuotaExceeded,
+  onOpenProCheckout,
   onOpenInViewer,
 }) {
+  const authToken = resolveAuthToken(propAuthToken);
+
   const [file, setFile] = useState(initialFile);
   const [pageCount, setPageCount] = useState(null);
   const [lang, setLang] = useState('eng');
@@ -53,8 +78,49 @@ export default function PdfOcr({
   const [fullText, setFullText] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
   const [copied, setCopied] = useState(false);
+  const [redemptionToken, setRedemptionToken] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return window.sessionStorage?.getItem(REDEMPTION_TOKEN_KEY) || '';
+  });
+  const [itemisedModal, setItemisedModal] = useState({
+    open: false,
+    operation: OPERATION,
+    artifactId: null,
+    fileName: 'searchable-document.pdf',
+  });
+
   const activeUrlRef = useRef('');
   const resultBlobRef = useRef(null);
+  const retryGuardRef = useRef(false);
+
+  const clearRedemptionToken = useCallback(() => {
+    setRedemptionToken('');
+    try {
+      window.sessionStorage?.removeItem(REDEMPTION_TOKEN_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const openItemisedCheckout = useCallback(
+    (err = {}) => {
+      const targetName = file?.name
+        ? `${file.name.replace(/\.pdf$/i, '')}-searchable.pdf`
+        : 'searchable-document.pdf';
+      const job = {
+        operation: err.operation || OPERATION,
+        artifactId: err.artifactId ?? null,
+        fileName: targetName,
+      };
+      try {
+        window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
+      } catch {
+        // ignore
+      }
+      setItemisedModal({ open: true, ...job });
+    },
+    [file?.name]
+  );
 
   useEffect(() => {
     if (initialFile) {
@@ -62,6 +128,87 @@ export default function PdfOcr({
       setError('');
     }
   }, [initialFile]);
+
+  // Post-checkout return for R19.99 itemised OCR download
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const checkoutState = url.searchParams.get('checkout');
+    if (checkoutState !== 'itemised_success' && checkoutState !== 'itemised_cancelled') {
+      return;
+    }
+
+    const opFromQuery = url.searchParams.get('op');
+    if (opFromQuery && opFromQuery !== OPERATION) return;
+
+    url.searchParams.delete('checkout');
+    url.searchParams.delete('op');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+
+    if (checkoutState === 'itemised_cancelled') {
+      setError('Itemised R19.99 download checkout was cancelled.');
+      return;
+    }
+
+    if (retryGuardRef.current) return;
+    retryGuardRef.current = true;
+
+    let pending = null;
+    try {
+      pending = JSON.parse(window.sessionStorage?.getItem(PENDING_ITEMISED_KEY) || 'null');
+    } catch {
+      pending = null;
+    }
+
+    const operation = pending?.operation || opFromQuery || OPERATION;
+    if (operation !== OPERATION) return;
+
+    const artifactId = pending?.artifactId || null;
+    const targetName =
+      pending?.fileName ||
+      (file?.name ? `${file.name.replace(/\.pdf$/i, '')}-searchable.pdf` : 'searchable-document.pdf');
+
+    fetch(`${API_BASE_URL}/api/downloads/redeem`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
+      body: JSON.stringify({ operation, artifactId }),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 402) {
+          clearRedemptionToken();
+          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not redeem download entitlement.');
+        }
+
+        if (data.redemptionToken) {
+          setRedemptionToken(data.redemptionToken);
+          try {
+            window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, data.redemptionToken);
+          } catch {
+            // ignore
+          }
+        }
+
+        try {
+          window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+        } catch {
+          // ignore
+        }
+
+        setError('');
+        onOperationComplete?.();
+      })
+      .catch((err) => {
+        setError(err.message || 'Unable to complete itemised download.');
+      });
+  }, [authToken, clearRedemptionToken, file?.name, onOperationComplete]);
 
   useEffect(() => {
     let cancelled = false;
@@ -118,36 +265,45 @@ export default function PdfOcr({
 
   const authorizeFreeOcr = async () => {
     if (isPro) {
-      return true;
+      return { allowed: true };
     }
 
-    const token = localStorage.getItem('inkpdf_token');
-    if (!token || !user) {
+    if (!authToken && !user) {
       onRequireAuth?.('ocr');
-      return false;
+      return { allowed: false };
     }
 
-    const res = await fetch(`${API_BASE_URL}/api/usage/log`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ operation: 'ocr_pdf' }),
-    });
+    const usageRes = await trackPdfOperation(OPERATION, {
+      token: authToken,
+      redemptionToken: redemptionToken || undefined,
+    }).catch((e) => e);
 
-    if (res.status === 429) {
-      onQuotaExceeded?.();
-      return false;
+    if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
+      clearRedemptionToken();
+      openItemisedCheckout(usageRes);
+      return { allowed: false };
     }
 
-    if (!res.ok) {
-      const data = await res.json().catch(() => ({}));
-      throw new Error(data.error || 'Failed to record OCR usage quota.');
+    if (usageRes instanceof Error) {
+      if (usageRes.isAuthRequired || usageRes.status === 401) {
+        onRequireAuth?.('ocr');
+        return { allowed: false };
+      }
+      if (usageRes.isQuotaExceeded || usageRes.status === 429) {
+        onQuotaExceeded?.();
+        return { allowed: false };
+      }
+      throw usageRes;
     }
 
+    clearRedemptionToken();
+    try {
+      window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+    } catch {
+      // ignore
+    }
     onOperationComplete?.();
-    return true;
+    return { allowed: true };
   };
 
   const handleRunOcr = async () => {
@@ -177,7 +333,6 @@ export default function PdfOcr({
       const totalPages = pdfJsDoc.numPages;
       setPageCount(totalPages);
 
-      // Enforce 10-page limit for free-tier users only
       if (!isPro && totalPages > FREE_OCR_MAX_PAGES) {
         setError(
           `Free-tier browser OCR supports up to ${FREE_OCR_MAX_PAGES} pages per run. This PDF has ${totalPages} pages—upgrade to Pro (R150/mo) for unlimited pages or select a document with ${FREE_OCR_MAX_PAGES} pages or fewer.`
@@ -185,13 +340,12 @@ export default function PdfOcr({
         return;
       }
 
-      const allowed = await authorizeFreeOcr();
+      const { allowed } = await authorizeFreeOcr();
       if (!allowed) return;
 
       setRunning(true);
       setProgress({ percent: 3, stage: 'Preparing PDF pages...' });
 
-      // Read a fresh buffer for pdf-lib so a worker-transferred buffer never detaches it
       const pdfLibBuffer = await file.arrayBuffer();
       const pdfLibDoc = await PDFDocument.load(pdfLibBuffer);
       const font = await pdfLibDoc.embedFont(StandardFonts.Helvetica);
@@ -341,9 +495,20 @@ export default function PdfOcr({
             <ScanText className="w-5 h-5" />
           </div>
           <div>
-            <h2 className="text-lg font-bold text-slate-900">
-              OCR Searchable PDF {isPro ? '(Pro Unlimited)' : '(Free Tier)'}
-            </h2>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h2 className="text-lg font-bold text-slate-900">
+                OCR Searchable PDF {isPro ? '(Pro Unlimited)' : '(Free Tier)'}
+              </h2>
+              {!isPro && (
+                <button
+                  type="button"
+                  onClick={() => openItemisedCheckout()}
+                  className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold hover:bg-amber-100"
+                >
+                  R19.99 / download
+                </button>
+              )}
+            </div>
             <p className="text-xs text-slate-500">
               Turns scanned PDFs into selectable, searchable text locally in your browser.
             </p>
@@ -372,6 +537,13 @@ export default function PdfOcr({
               <strong>{FREE_OCR_MAX_PAGES} pages or fewer</strong> on Free to avoid high browser memory usage, or upgrade to Pro (R150/mo) for unlimited pages and operations.
             </p>
           </div>
+        </div>
+      )}
+
+      {redemptionToken && !isPro && (
+        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
+          Payment confirmed! Select your PDF (if cleared after checkout) and click{' '}
+          <strong>Run OCR &amp; Make Searchable</strong>.
         </div>
       )}
 
@@ -515,6 +687,20 @@ export default function PdfOcr({
           )}
         </div>
       )}
+
+      <ItemisedDownloadModal
+        isOpen={itemisedModal.open}
+        onClose={() => setItemisedModal((prev) => ({ ...prev, open: false }))}
+        operation={itemisedModal.operation}
+        artifactId={itemisedModal.artifactId}
+        fileName={itemisedModal.fileName}
+        apiBaseUrl={API_BASE_URL}
+        authToken={authToken}
+        onUpgradeToPro={() => {
+          setItemisedModal((prev) => ({ ...prev, open: false }));
+          onOpenProCheckout?.();
+        }}
+      />
     </div>
   );
 }
