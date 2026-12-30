@@ -74,6 +74,8 @@ export default function PdfOcr({
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState({ percent: 0, stage: '' });
   const [error, setError] = useState('');
+  const [redeemStatus, setRedeemStatus] = useState('');
+  const [redeeming, setRedeeming] = useState(false);
   const [resultUrl, setResultUrl] = useState('');
   const [pagesText, setPagesText] = useState([]);
   const [fullText, setFullText] = useState('');
@@ -93,6 +95,11 @@ export default function PdfOcr({
   const activeUrlRef = useRef('');
   const resultBlobRef = useRef(null);
   const retryGuardRef = useRef(false);
+  const authTokenRef = useRef(authToken);
+
+  useEffect(() => {
+    authTokenRef.current = authToken;
+  }, [authToken]);
 
   const hasSubscription = Boolean(isPro || hasValidSubscription);
   const hasRedemptionToken = Boolean(redemptionToken);
@@ -129,6 +136,59 @@ export default function PdfOcr({
     [file?.name]
   );
 
+  const redeemItemisedEntitlement = useCallback(
+    async ({ operation = OPERATION, artifactId = null, targetName = 'searchable-document.pdf' } = {}) => {
+      const token = resolveAuthToken(authTokenRef.current);
+      setRedeeming(true);
+      setRedeemStatus('Confirming R19.99 payment and unlocking download...');
+
+      try {
+        const res = await fetch(`${API_BASE_URL}/api/downloads/redeem`, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ operation, artifactId }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 402) {
+          clearRedemptionToken();
+          setRedeemStatus('');
+          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
+          return false;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || `Could not redeem download entitlement (${res.status}).`);
+        }
+
+        const tokenFromResponse =
+          data.redemptionToken || data.token || data.entitlementToken || 'entitled';
+
+        setRedemptionToken(tokenFromResponse);
+        try {
+          window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, tokenFromResponse);
+          window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+        } catch {
+          // ignore
+        }
+
+        setError('');
+        setRedeemStatus('R19.99 entitlement confirmed! Ready to run OCR and download.');
+        onOperationComplete?.();
+        return true;
+      } catch (err) {
+        setRedeemStatus('');
+        setError(err?.message || 'Unable to complete itemised download redemption.');
+        return false;
+      } finally {
+        setRedeeming(false);
+      }
+    },
+    [clearRedemptionToken, onOperationComplete]
+  );
+
   useEffect(() => {
     if (initialFile) {
       setFile(initialFile);
@@ -136,29 +196,18 @@ export default function PdfOcr({
     }
   }, [initialFile]);
 
-  // Post-checkout return for R19.99 itemised OCR download
+  // Post-checkout return for R19.99 itemised OCR download (handles query or hash params)
   useEffect(() => {
     if (typeof window === 'undefined') return;
     const url = new URL(window.location.href);
-    const checkoutState = url.searchParams.get('checkout');
-    if (checkoutState !== 'itemised_success' && checkoutState !== 'itemised_cancelled') {
-      return;
-    }
+    const hashParams = new URLSearchParams(
+      url.hash.startsWith('#') ? url.hash.slice(1).split('?')[1] || '' : ''
+    );
 
-    const opFromQuery = url.searchParams.get('op');
-    if (opFromQuery && opFromQuery !== OPERATION) return;
-
-    url.searchParams.delete('checkout');
-    url.searchParams.delete('op');
-    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
-
-    if (checkoutState === 'itemised_cancelled') {
-      setError('Itemised R19.99 download checkout was cancelled.');
-      return;
-    }
-
-    if (retryGuardRef.current) return;
-    retryGuardRef.current = true;
+    const checkoutState =
+      url.searchParams.get('checkout') ||
+      url.searchParams.get('status') ||
+      hashParams.get('checkout');
 
     let pending = null;
     try {
@@ -166,6 +215,43 @@ export default function PdfOcr({
     } catch {
       pending = null;
     }
+
+    const opFromQuery = url.searchParams.get('op') || hashParams.get('op');
+    const isSuccessReturn =
+      checkoutState === 'itemised_success' ||
+      checkoutState === 'success' ||
+      checkoutState === 'paid';
+    const isCancelledReturn =
+      checkoutState === 'itemised_cancelled' || checkoutState === 'cancelled';
+
+    if (!isSuccessReturn && !isCancelledReturn) {
+      // Fallback: if a pending itemised OCR job exists and no token is set yet, attempt redeem once
+      if (!pending || retryGuardRef.current || redemptionToken) return;
+      if (pending.operation && pending.operation !== OPERATION) return;
+      retryGuardRef.current = true;
+      redeemItemisedEntitlement({
+        operation: OPERATION,
+        artifactId: pending.artifactId || null,
+        targetName: pending.fileName || 'searchable-document.pdf',
+      });
+      return;
+    }
+
+    if (opFromQuery && opFromQuery !== OPERATION) return;
+
+    url.searchParams.delete('checkout');
+    url.searchParams.delete('status');
+    url.searchParams.delete('op');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+
+    if (isCancelledReturn) {
+      setRedeemStatus('');
+      setError('Itemised R19.99 download checkout was cancelled.');
+      return;
+    }
+
+    if (retryGuardRef.current) return;
+    retryGuardRef.current = true;
 
     const operation = pending?.operation || opFromQuery || OPERATION;
     if (operation !== OPERATION) return;
@@ -175,47 +261,8 @@ export default function PdfOcr({
       pending?.fileName ||
       (file?.name ? `${file.name.replace(/\.pdf$/i, '')}-searchable.pdf` : 'searchable-document.pdf');
 
-    fetch(`${API_BASE_URL}/api/downloads/redeem`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-      },
-      body: JSON.stringify({ operation, artifactId }),
-    })
-      .then(async (res) => {
-        const data = await res.json().catch(() => ({}));
-        if (res.status === 402) {
-          clearRedemptionToken();
-          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
-          return;
-        }
-        if (!res.ok) {
-          throw new Error(data.error || 'Could not redeem download entitlement.');
-        }
-
-        if (data.redemptionToken) {
-          setRedemptionToken(data.redemptionToken);
-          try {
-            window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, data.redemptionToken);
-          } catch {
-            // ignore
-          }
-        }
-
-        try {
-          window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
-        } catch {
-          // ignore
-        }
-
-        setError('');
-        onOperationComplete?.();
-      })
-      .catch((err) => {
-        setError(err.message || 'Unable to complete itemised download.');
-      });
-  }, [authToken, clearRedemptionToken, file?.name, onOperationComplete]);
+    redeemItemisedEntitlement({ operation, artifactId, targetName });
+  }, [file?.name, redeemItemisedEntitlement, redemptionToken]);
 
   useEffect(() => {
     let cancelled = false;
@@ -306,6 +353,7 @@ export default function PdfOcr({
     }
 
     clearRedemptionToken();
+    setRedeemStatus('');
     try {
       window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
     } catch {
@@ -542,7 +590,13 @@ export default function PdfOcr({
         </div>
       )}
 
-      {hasRedemptionToken && !hasSubscription && (
+      {redeemStatus && (
+        <div className="p-3 rounded-xl bg-indigo-50 border border-indigo-200 text-xs text-indigo-900 font-medium">
+          {redeemStatus}
+        </div>
+      )}
+
+      {hasRedemptionToken && !hasSubscription && !redeemStatus && (
         <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
           R19.99 entitlement confirmed! Click <strong>Run OCR &amp; Make Searchable</strong> to process this document.
         </div>
@@ -585,24 +639,42 @@ export default function PdfOcr({
         <button
           type="button"
           onClick={handleRunOcr}
-          disabled={running || !file}
+          disabled={running || redeeming || !file}
           className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold transition"
         >
           {running
             ? `Processing (${progress.percent}%)...`
-            : !canRunWithCurrentEntitlement
-              ? 'Pay R19.99 / Subscribe to OCR'
-              : 'Run OCR & Make Searchable'}
+            : redeeming
+              ? 'Confirming Payment...'
+              : !canRunWithCurrentEntitlement
+                ? 'Pay R19.99 / Subscribe to OCR'
+                : 'Run OCR & Make Searchable'}
         </button>
 
         {requiresPaidOrSubForFile && !hasRedemptionToken && (
-          <button
-            type="button"
-            onClick={() => openItemisedCheckout()}
-            className="px-3.5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold transition"
-          >
-            Unlock R19.99
-          </button>
+          <>
+            <button
+              type="button"
+              onClick={() => openItemisedCheckout()}
+              disabled={redeeming}
+              className="px-3.5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-white text-xs font-semibold transition"
+            >
+              Unlock R19.99
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                redeemItemisedEntitlement({
+                  operation: OPERATION,
+                  targetName: downloadName,
+                })
+              }
+              disabled={redeeming}
+              className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold transition"
+            >
+              {redeeming ? 'Checking...' : 'Already Paid? Redeem'}
+            </button>
+          </>
         )}
 
         {resultUrl && (
