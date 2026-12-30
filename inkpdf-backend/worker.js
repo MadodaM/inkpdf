@@ -3237,7 +3237,7 @@ app.get('/api/usage/status', async (c) => {
 async function claimDownloadEntitlement(client, { userId, operation, artifactId = null }) {
   const res = artifactId
     ? await client.query(
-        `SELECT id, operation, artifact_id, provider_ref
+        `SELECT id, operation, artifact_id
          FROM download_entitlements
          WHERE user_id = $1
            AND operation = $2
@@ -3250,7 +3250,7 @@ async function claimDownloadEntitlement(client, { userId, operation, artifactId 
         [userId, operation, artifactId]
       )
     : await client.query(
-        `SELECT id, operation, artifact_id, provider_ref
+        `SELECT id, operation, artifact_id 
          FROM download_entitlements
          WHERE user_id = $1
            AND operation = $2
@@ -3574,6 +3574,11 @@ app.post('/api/webhooks/yoco', async (c) => {
   const rawBody = await c.req.text();
   const valid = await verifyYocoSignature(rawBody, c.req.raw.headers, c.env.YOCO_WEBHOOK_SECRET);
   if (!valid) {
+    console.warn('Yoco webhook invalid signature', {
+      hasId: Boolean(c.req.header('webhook-id')),
+      hasTs: Boolean(c.req.header('webhook-timestamp')),
+      hasSig: Boolean(c.req.header('webhook-signature')),
+    });
     return c.json({ error: 'Invalid webhook signature' }, 401);
   }
 
@@ -3581,17 +3586,35 @@ app.post('/api/webhooks/yoco', async (c) => {
   try {
     event = JSON.parse(rawBody);
   } catch {
+    console.warn('Yoco webhook invalid JSON');
     return c.json({ error: 'Invalid JSON payload' }, 400);
   }
 
   const eventId = String(event?.id || c.req.header('webhook-id') || '');
   const eventType = String(event?.type || '');
-  const metadata = event?.payload?.metadata || event?.metadata || {};
-  const userId = metadata.userId;
-
   if (!eventId) {
     return c.json({ error: 'Missing webhook event id' }, 400);
   }
+
+  const payloadObj = event?.payload || event?.data || event?.checkout || {};
+  const metadata =
+    payloadObj?.metadata ||
+    payloadObj?.checkout?.metadata ||
+    event?.metadata ||
+    {};
+  const userId = metadata.userId || metadata.user_id || payloadObj?.userId || null;
+
+  const isSuccessEvent = [
+    'payment.succeeded',
+    'checkout.succeeded',
+    'checkout.completed',
+    'payment.completed',
+  ].includes(eventType);
+
+  const isItemised = metadata?.kind === 'itemised_download';
+  const transactionId = String(
+    payloadObj?.id || payloadObj?.paymentId || payloadObj?.checkoutId || eventId
+  );
 
   let client;
   try {
@@ -3604,33 +3627,15 @@ app.post('/api/webhooks/yoco', async (c) => {
     );
     if (seen.rows.length > 0) {
       await client.query('COMMIT');
+      console.log('Yoco webhook duplicate:', { eventId, eventType, isItemised, userId });
       return c.json({ received: true, duplicate: true });
     }
 
-    await client.query(
-      'INSERT INTO webhook_events (event_id, event_type, processed_at) VALUES ($1, $2, NOW())',
-      [eventId, eventType]
-    );
-
-const payloadObj = event?.payload || event?.data || {};
-    const metadata =
-      payloadObj?.metadata ||
-      payloadObj?.checkout?.metadata ||
-      event?.metadata ||
-      {};
-    const userId = metadata.userId || metadata.user_id || payloadObj?.userId || null;
-
-    const isSuccessEvent = [
-      'payment.succeeded',
-      'checkout.succeeded',
-      'checkout.completed',
-      'payment.completed',
-    ].includes(eventType);
-
     if (!isSuccessEvent || !userId) {
-      console.warn('Yoco webhook ignored (event/userId mismatch):', {
+      console.warn('Yoco webhook ignored:', {
         eventId,
         eventType,
+        isSuccessEvent,
         hasUserId: Boolean(userId),
         metadataKeys: Object.keys(metadata || {}),
       });
@@ -3638,11 +3643,6 @@ const payloadObj = event?.payload || event?.data || {};
       return c.json({ received: true, ignored: true });
     }
 
-    let receiptPayload = null;
-    const transactionId = String(
-      payloadObj?.id || payloadObj?.paymentId || payloadObj?.checkoutId || eventId
-    );
-    const isItemised = metadata?.kind === 'itemised_download';
     const defaultAmount = isItemised ? ITEMISED_PRICE_CENTS : PRO_SUBSCRIPTION_CENTS;
     const invoiceReference = String(
       metadata?.invoiceReference ||
@@ -3663,10 +3663,10 @@ const payloadObj = event?.payload || event?.data || {};
 
       await client.query(
         `INSERT INTO download_entitlements (
-           user_id, operation, artifact_id, provider_ref, amount_cents, currency, expires_at
+           user_id, operation, artifact_id, amount_cents, currency, expires_at
          )
-         VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '24 hours')`,
-        [userId, operation, artifactId, transactionId, amountCents, currency]
+         VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '24 hours')`,
+        [userId, operation, artifactId, amountCents, currency]
       );
     } else {
       await client.query(
@@ -3707,20 +3707,28 @@ const payloadObj = event?.payload || event?.data || {};
       [userId, invoiceReference, transactionId, amountCents, currency, planName]
     );
 
+    await client.query(
+      'INSERT INTO webhook_events (event_id, event_type, processed_at) VALUES ($1, $2, NOW())',
+      [eventId, eventType]
+    );
+
+    await client.query('COMMIT');
+    console.log('Yoco webhook committed:', {
+      eventId,
+      eventType,
+      isItemised,
+      userId,
+      transactionId,
+      invoiceReference,
+    });
+
     if (recipientEmail) {
-      receiptPayload = {
+      await sendPaymentReceiptEmail({
         toEmail: recipientEmail,
         transactionId,
         reference: invoiceReference,
         amountZar,
         planName,
-      };
-    }
-    await client.query('COMMIT');
-
-    if (receiptPayload) {
-      await sendPaymentReceiptEmail({
-        ...receiptPayload,
         senderCompany: c.env.SENDER_COMPANY || c.env.BRAND_COMPANY || 'InkPDF',
         logoUrl: c.env.BRAND_LOGO_URL || 'https://inkpdf.co/logo.png',
         env: c.env,
@@ -3730,8 +3738,16 @@ const payloadObj = event?.payload || event?.data || {};
     }
 
     return c.json({ received: true });
-  } catch {
+  } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});
+    console.error('Yoco webhook DB error:', {
+      eventId,
+      eventType,
+      isItemised,
+      userId,
+      code: err?.code,
+      message: err?.message,
+    });
     return c.json({ error: 'Webhook processing failed' }, 500);
   } finally {
     if (client) await client.end().catch(() => {});
