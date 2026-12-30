@@ -30,7 +30,6 @@ import PrivacyModal from './components/PrivacyModal';
 import UpgradeModal from './components/UpgradeModal';
 import AccountSettings from './components/AccountSettings';
 import BillingPortal from './components/BillingPortal';
-import ProGate from './components/ProGate';
 import AdBanner from './components/AdBanner';
 import LegalPage from './components/LegalPage';
 import Footer from './components/Footer';
@@ -122,8 +121,8 @@ const TOOL_CARDS = [
   {
     id: 'viewer',
     title: 'View & Edit',
-    badge: 'Free • 3/day',
-    badgeStyle: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    badge: 'R19.99 / dl',
+    badgeStyle: 'bg-amber-50 text-amber-800 border-amber-200',
     description: 'Inspect pages, navigate multi-page PDFs, and prepare edits fast in your browser.',
     Icon: FileText,
     pro: false,
@@ -131,43 +130,43 @@ const TOOL_CARDS = [
   {
     id: 'merger',
     title: 'Merge PDF',
-    badge: 'Pro • R150/mo',
-    badgeStyle: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    badge: 'R19.99 / dl',
+    badgeStyle: 'bg-amber-50 text-amber-800 border-amber-200',
     description: 'Combine multiple PDF documents into a single clean file in your preferred order.',
     Icon: Files,
-    pro: true,
+    pro: false,
   },
   {
     id: 'signer',
     title: 'Sign PDF',
-    badge: 'Free • 3/day',
-    badgeStyle: 'bg-emerald-50 text-emerald-700 border-emerald-200',
-    description: 'Apply your signature cleanly to contracts, forms, and agreements without printing.',
+    badge: 'Envelopes / R19.99',
+    badgeStyle: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    description: 'Apply signatures locally or route envelopes on monthly plan quotas (1/mo Free, 50/mo Pro).',
     Icon: PenTool,
     pro: false,
   },
   {
     id: 'splitter',
     title: 'Split & Extract',
-    badge: 'Pro • R150/mo',
-    badgeStyle: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    badge: 'R19.99 / dl',
+    badgeStyle: 'bg-amber-50 text-amber-800 border-amber-200',
     description: 'Separate specific pages or extract key sections into standalone PDF files.',
     Icon: Scissors,
-    pro: true,
+    pro: false,
   },
   {
     id: 'compressor',
     title: 'Compress PDF',
-    badge: 'Pro • R150/mo',
-    badgeStyle: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    badge: 'R19.99 / dl',
+    badgeStyle: 'bg-amber-50 text-amber-800 border-amber-200',
     description: 'Shrink heavy PDF files for effortless email, portal uploads, and sharing.',
     Icon: Minimize2,
-    pro: true,
+    pro: false,
   },
   {
     id: 'converter',
     title: 'Format Convert',
-    badge: 'Free & Pro',
+    badge: 'R19.99 / dl',
     badgeStyle: 'bg-sky-50 text-sky-700 border-sky-200',
     description: 'Convert between PDF, JPG/PNG images, Word/Excel, web pages, and Office files.',
     Icon: RefreshCw,
@@ -176,8 +175,8 @@ const TOOL_CARDS = [
   {
     id: 'ocr',
     title: 'OCR Searchable PDF',
-    badge: 'Free • 3/day',
-    badgeStyle: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+    badge: 'R19.99 / dl',
+    badgeStyle: 'bg-amber-50 text-amber-800 border-amber-200',
     description: 'Turn scanned or image-based PDFs into selectable, searchable text in your browser.',
     Icon: ScanText,
     pro: false,
@@ -228,9 +227,9 @@ export default function App() {
 
   const [quota, setQuota] = useState({
     loading: false,
-    usedToday: 0,
-    dailyLimit: 3,
-    remaining: 3,
+    envelopeUsed: 0,
+    envelopeLimit: 1,
+    itemisedPriceZar: 19.99,
   });
 
   const scrollToWorkspace = useCallback(() => {
@@ -287,10 +286,10 @@ export default function App() {
 
   const TOOL_NAV_LABELS = {
     viewer: 'View & Edit',
-    merger: 'Merge (Pro)',
+    merger: 'Merge',
     signer: 'Sign',
-    splitter: 'Split (Pro)',
-    compressor: 'Compress (Pro)',
+    splitter: 'Split',
+    compressor: 'Compress',
     converter: 'Convert',
     ocr: 'OCR',
   };
@@ -406,7 +405,7 @@ export default function App() {
   const refreshQuota = useCallback(async () => {
     const token = localStorage.getItem('inkpdf_token');
     if (!token) {
-      setQuota({ loading: false, usedToday: 0, dailyLimit: 3, remaining: 3 });
+      setQuota({ loading: false, envelopeUsed: 0, envelopeLimit: 1, itemisedPriceZar: 19.99 });
       return;
     }
 
@@ -417,12 +416,13 @@ export default function App() {
       });
       if (!res.ok) throw new Error('Failed to fetch usage status');
       const data = await res.json();
-      setIsPro(Boolean(data.isPro));
+      const pro = Boolean(data.isPro);
+      setIsPro(pro);
       setQuota({
         loading: false,
-        usedToday: data.usedToday ?? 0,
-        dailyLimit: data.dailyLimit ?? 3,
-        remaining: data.remaining ?? 0,
+        envelopeUsed: data.envelopeUsed ?? 0,
+        envelopeLimit: data.envelopeLimit ?? (pro ? 50 : 1),
+        itemisedPriceZar: data.itemisedPriceZar ?? 19.99,
       });
     } catch (err) {
       console.error('Failed to verify usage status:', err);
@@ -467,7 +467,7 @@ export default function App() {
     setShowUpgradeModal(false);
     setOcrViewerPayload(null);
     setActiveTab('viewer');
-    setQuota({ loading: false, usedToday: 0, dailyLimit: 3, remaining: 3 });
+    setQuota({ loading: false, envelopeUsed: 0, envelopeLimit: 1, itemisedPriceZar: 19.99 });
   };
 
   const handleQuotaExceeded = useCallback(() => {
@@ -476,6 +476,12 @@ export default function App() {
   }, [refreshQuota]);
 
   const isLegalTab = activeTab === 'terms' || activeTab === 'privacy' || activeTab === 'refunds';
+  const authToken = typeof window !== 'undefined' ? localStorage.getItem('inkpdf_token') || '' : '';
+  const tier = isPro ? 'pro' : 'free';
+  const envelopeQuota = {
+    used: quota.envelopeUsed,
+    limit: quota.envelopeLimit,
+  };
 
   return (
     <div className="min-h-screen bg-[#fdfbf7] text-slate-900 flex flex-col justify-between px-4 py-6 sm:px-6 relative">
@@ -486,8 +492,6 @@ export default function App() {
         onClose={() => setShowUpgradeModal(false)}
         onGoToBilling={() => navigateTab('billing')}
         onRequireAuth={() => handleRequireAuth('billing')}
-        usedToday={quota.usedToday}
-        dailyLimit={quota.dailyLimit}
       />
 
       {isLegalTab ? (
@@ -613,29 +617,25 @@ export default function App() {
                 </nav>
               </div>
 
-              {/* Daily Quota Badge + User Controls */}
-              <div className="flex items-center gap-3">
+              {/* Billing Status + User Controls */}
+              <div className="flex items-center gap-3 flex-wrap">
                 {user && (
                   quota.loading ? (
                     <span className="text-xs px-2.5 py-1 rounded-full bg-slate-100 text-slate-500 font-medium">
-                      Checking quota...
+                      Checking plan...
                     </span>
                   ) : isPro ? (
                     <span className="text-xs px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
-                      Pro • Unlimited ops
+                      Pro • {envelopeQuota.used}/{envelopeQuota.limit} envelopes
                     </span>
-                  ) : quota.remaining === 0 ? (
+                  ) : (
                     <button
                       type="button"
-                      onClick={() => setShowUpgradeModal(true)}
+                      onClick={() => navigateTab('billing')}
                       className="text-xs px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-300 hover:bg-amber-100 font-semibold transition"
                     >
-                      0 / {quota.dailyLimit} free ops left • Upgrade
+                      R19.99 / download • Envelopes {envelopeQuota.used}/{envelopeQuota.limit}
                     </button>
-                  ) : (
-                    <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-                      {quota.remaining} / {quota.dailyLimit} free ops left
-                    </span>
                   )
                 )}
 
@@ -707,8 +707,9 @@ export default function App() {
                       </h1>
                       <p className="text-sm sm:text-base text-slate-600 leading-relaxed">
                         Keep everyday PDF edits private in your browser with{' '}
-                        <strong className="text-slate-800">zero file uploads</strong>, or send legally
-                        traceable multi-signer contracts backed by SHA-256 hashes and audit trails for{' '}
+                        <strong className="text-slate-800">zero file uploads</strong>, pay{' '}
+                        <strong className="text-amber-700">R19.99 per itemised download</strong> on PDF tools,
+                        or upgrade to Pro for{' '}
                         <strong className="text-indigo-600">R150.00/month</strong>.
                       </p>
                     </div>
@@ -773,17 +774,17 @@ export default function App() {
                           <span>ECT Act Multi-Signer Envelopes</span>
                         </div>
                         <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-600 text-white font-semibold">
-                          Pro • R150/mo
+                          Quota • 1/50 mo
                         </span>
                       </div>
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        Route contracts to multiple signatories via cloud-secured envelopes (Cloudflare R2
-                        storage &amp; NeonDB metadata) with automated completion emails and audit certificates.
+                        Route contracts to multiple signatories via cloud-secured envelopes with WhatsApp &amp;
+                        email dispatch, excluded from R19.99 per-download billing.
                       </p>
                       <ul className="space-y-1.5 text-xs text-slate-700">
                         <li className="flex items-center gap-2">
                           <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                          <span><strong>Unlimited envelopes/month</strong> — flat R150/mo, no per-envelope fees</span>
+                          <span><strong>Free: 1 envelope/mo</strong> • <strong>Pro: 50 envelopes/mo</strong></span>
                         </li>
                         <li className="flex items-center gap-2">
                           <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
@@ -797,27 +798,27 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Pricing Comparison: Free vs Pro (R150/month ZAR) */}
+                  {/* Pricing Comparison: Pay-Per-Download vs Pro (R150/month ZAR) */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
                     <div className="p-5 rounded-xl bg-[#fdfbf7] border border-slate-200 flex flex-col justify-between gap-4">
                       <div className="space-y-3">
                         <div className="flex items-baseline justify-between">
-                          <h2 className="font-bold text-base text-slate-900">Free Plan</h2>
+                          <h2 className="font-bold text-base text-slate-900">Itemised Pay-As-You-Go</h2>
                           <span className="text-lg font-bold text-slate-900">
-                            R0 <span className="text-xs font-normal text-slate-500">/ month</span>
+                            R19.99 <span className="text-xs font-normal text-slate-500">/ download</span>
                           </span>
                         </div>
                         <p className="text-xs text-slate-600">
-                          Stays free for everyday local PDF tasks with a rolling 24-hour allowance.
+                          No free daily ops allowance; pay per non-envelope PDF tool download with VAT receipt.
                         </p>
                         <ul className="space-y-1.5 text-xs text-slate-700">
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span>Up to <strong>3 PDF operations</strong> per rolling 24 hours</span>
+                            <span><strong>R19.99 ZAR</strong> per download on Sign, Merge, Split, Compress &amp; Convert</span>
                           </li>
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span>View &amp; Edit, Sign PDF, OCR &amp; standard Convert</span>
+                            <span><strong>1 envelope/month</strong> quota included (no per-download fee)</span>
                           </li>
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
@@ -830,7 +831,7 @@ export default function App() {
                         onClick={scrollToWorkspace}
                         className="w-full py-2.5 px-4 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-semibold rounded-lg text-xs transition"
                       >
-                        Start Free
+                        Open Tools
                       </button>
                     </div>
 
@@ -853,7 +854,7 @@ export default function App() {
                         <ul className="space-y-1.5 text-xs text-slate-700">
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                            <span><strong>Unlimited</strong> PDF operations (no 3/day cap)</span>
+                            <span><strong>Unlimited</strong> PDF tool downloads (no R19.99 per-download charge)</span>
                           </li>
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
@@ -861,7 +862,7 @@ export default function App() {
                           </li>
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                            <span><strong>Unlimited ECT Act Multi-Signer Envelopes</strong> (R0 extra per envelope)</span>
+                            <span><strong>50 ECT Act Multi-Signer Envelopes/month</strong> with WhatsApp dispatch</span>
                           </li>
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
@@ -935,7 +936,7 @@ export default function App() {
                         </span>
                       </div>
                       <p className="text-xs text-slate-600 leading-relaxed">
-                        South African legal entity • {' '}
+                        South African legal entity •{' '}
                         <strong className="text-slate-700">POPIA</strong> &amp;{' '}
                         <strong className="text-slate-700">ECT Act s 13(3)</strong> aligned • Support:{' '}
                         <a href="mailto:privacy@inkpdf.co" className="text-indigo-600 hover:underline font-medium">
@@ -1023,77 +1024,94 @@ export default function App() {
                 <PdfViewer
                   user={user}
                   isPro={isPro}
+                  tier={tier}
+                  authToken={authToken}
                   initialFile={sharedPdfFile}
                   ocrPages={ocrViewerPayload?.pages || []}
                   ocrFullText={ocrViewerPayload?.fullText || ''}
                   onRequireAuth={() => handleRequireAuth('viewer')}
                   onOperationComplete={refreshQuota}
                   onQuotaExceeded={handleQuotaExceeded}
+                  onOpenProCheckout={() => navigateTab('billing')}
                 />
               )}
               {activeTab === 'merger' && (
-                <ProGate featureName="PDF Merging" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
-                  <PdfMerger
-                    user={user}
-                    initialFile={sharedPdfFile}
-                    onRequireAuth={() => handleRequireAuth('merger')}
-                    onOperationComplete={refreshQuota}
-                    onQuotaExceeded={handleQuotaExceeded}
-                  />
-                </ProGate>
+                <PdfMerger
+                  user={user}
+                  tier={tier}
+                  authToken={authToken}
+                  initialFile={sharedPdfFile}
+                  onRequireAuth={() => handleRequireAuth('merger')}
+                  onOperationComplete={refreshQuota}
+                  onQuotaExceeded={handleQuotaExceeded}
+                  onOpenProCheckout={() => navigateTab('billing')}
+                />
               )}
               {activeTab === 'signer' && (
                 <PdfSigner
                   user={user}
                   isPro={isPro}
+                  tier={tier}
+                  authToken={authToken}
+                  envelopeQuota={envelopeQuota}
                   signingToken={signToken}
                   initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('signer')}
                   onOperationComplete={refreshQuota}
                   onQuotaExceeded={handleQuotaExceeded}
+                  onOpenProCheckout={() => navigateTab('billing')}
                 />
               )}
               {activeTab === 'splitter' && (
-                <ProGate featureName="PDF Splitter & Extractor" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
-                  <PdfSplitter
-                    user={user}
-                    initialFile={sharedPdfFile}
-                    onRequireAuth={() => handleRequireAuth('splitter')}
-                    onOperationComplete={refreshQuota}
-                    onQuotaExceeded={handleQuotaExceeded}
-                  />
-                </ProGate>
+                <PdfSplitter
+                  user={user}
+                  tier={tier}
+                  authToken={authToken}
+                  initialFile={sharedPdfFile}
+                  onRequireAuth={() => handleRequireAuth('splitter')}
+                  onOperationComplete={refreshQuota}
+                  onQuotaExceeded={handleQuotaExceeded}
+                  onOpenProCheckout={() => navigateTab('billing')}
+                />
               )}
               {activeTab === 'compressor' && (
-                <ProGate featureName="PDF Compression & Optimization" isPro={isPro} onUpgrade={() => navigateTab('billing')}>
-                  <PdfCompressor
-                    user={user}
-                    initialFile={sharedPdfFile}
-                    onRequireAuth={() => handleRequireAuth('compressor')}
-                    onOperationComplete={refreshQuota}
-                    onQuotaExceeded={handleQuotaExceeded}
-                  />
-                </ProGate>
+                <PdfCompressor
+                  user={user}
+                  isPro={isPro}
+                  tier={tier}
+                  authToken={authToken}
+                  initialFile={sharedPdfFile}
+                  onRequireAuth={() => handleRequireAuth('compressor')}
+                  onOperationComplete={refreshQuota}
+                  onQuotaExceeded={handleQuotaExceeded}
+                  onOpenProCheckout={() => navigateTab('billing')}
+                />
               )}
               {activeTab === 'converter' && (
                 <PdfConverter
                   user={user}
                   isPro={isPro}
+                  tier={tier}
+                  authToken={authToken}
                   initialFile={sharedPdfFile}
                   initialMode={converterMode}
                   onRequireAuth={() => handleRequireAuth('converter')}
                   onOperationComplete={refreshQuota}
                   onQuotaExceeded={handleQuotaExceeded}
+                  onOpenProCheckout={() => navigateTab('billing')}
                 />
               )}
               {activeTab === 'ocr' && (
                 <PdfOcr
                   user={user}
                   isPro={isPro}
+                  tier={tier}
+                  authToken={authToken}
                   initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('ocr')}
                   onOperationComplete={refreshQuota}
                   onQuotaExceeded={handleQuotaExceeded}
+                  onOpenProCheckout={() => navigateTab('billing')}
                   onOpenInViewer={handleOpenOcrInViewer}
                 />
               )}
@@ -1195,7 +1213,7 @@ export default function App() {
                       <span>Scope Note: Ordinary Electronic Signatures vs. SAAA-Accredited AES</span>
                     </h3>
                     <p className="text-xs text-slate-700 leading-relaxed">
-                      InkPDF Pro provides <strong>unlimited ECT Act s 13(3) multi-signer envelopes</strong> with
+                      InkPDF Pro provides <strong>50 ECT Act s 13(3) multi-signer envelopes/month</strong> with
                       cryptographic SHA-256 hashes, SAST (UTC+2) timestamps, and IP/country audit trails—suitable
                       for commercial contracts, leases, NDAs, vendor agreements, and internal approvals. InkPDF is
                       <strong> not</strong> a South African Accreditation Authority (SAAA) Accredited Certification

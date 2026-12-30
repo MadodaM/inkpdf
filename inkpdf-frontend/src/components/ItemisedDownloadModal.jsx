@@ -11,6 +11,9 @@ const TOOL_LABELS = {
   blind_cv_redact: 'Blind CV Redaction',
   watermark_pdf: 'PDF Watermark',
   url_to_pdf: 'Web Page URL to PDF',
+  merge: 'Merge PDF Documents',
+  split: 'Split & Extract PDF Pages',
+  sign: 'Sign & Fill PDF',
 };
 
 function formatZarFromCents(cents) {
