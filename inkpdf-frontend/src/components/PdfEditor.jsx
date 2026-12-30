@@ -1,24 +1,194 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
-import { PenTool, Type, Download, Undo2, Trash2 } from 'lucide-react';
+import { PenTool, Type, Download, Undo2, Trash2, CheckCircle2, AlertCircle } from 'lucide-react';
+import { trackPdfOperation } from '../utils/usageTracker';
+import ItemisedDownloadModal from './ItemisedDownloadModal.jsx';
+
+const RAW_API_BASE = (import.meta.env?.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const API_BASE =
+  RAW_API_BASE ||
+  (typeof window !== 'undefined' && window.location.hostname === 'inkpdf.co'
+    ? 'https://api.inkpdf.co'
+    : '');
+
+const OPERATION = 'in_doc_edit';
+const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
+const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
+
+function resolveAuthToken(explicitToken) {
+  if (explicitToken) return String(explicitToken);
+  if (typeof window === 'undefined') return '';
+  for (const key of ['inkpdf_token', 'auth_token', 'token', 'access_token']) {
+    const val = window.localStorage?.getItem(key);
+    if (val) return val;
+  }
+  return '';
+}
 
 function sanitizeWinAnsiText(str) {
   // Replace non-Latin1/emoji characters that StandardFonts.Helvetica cannot encode in WinAnsi
   return String(str || '').replace(/[^\u0020-\u007E\u00A0-\u00FF]/g, '').trim();
 }
 
-export default function PdfEditor({ originalPdfBytes, fileName, children }) {
-  const [annotations, setAnnotations] = useState([]); // [{ id, type, xRatio, yRatio, text, content }]
+export default function PdfEditor({
+  originalPdfBytes,
+  fileName,
+  authToken: propAuthToken = '',
+  tier = 'free',
+  onOperationComplete,
+  onQuotaExceeded,
+  onRequireAuth,
+  onOpenProCheckout,
+  children,
+}) {
+  const authToken = resolveAuthToken(propAuthToken);
+  const isPro = tier === 'pro';
+
+  const [annotations, setAnnotations] = useState([]); // [{ id, type, xRatio, yRatio, content }]
   const [activeTool, setActiveTool] = useState('text'); // 'text' | 'sig'
   const [inputText, setInputText] = useState('Approved by InkPDF');
   const [signerLabel, setSignerLabel] = useState('[Signed by User]');
   const [isProcessing, setIsProcessing] = useState(false);
+  const [success, setSuccess] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const [downloadCopy, setDownloadCopy] = useState(null);
+  const [redemptionToken, setRedemptionToken] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return window.sessionStorage?.getItem(REDEMPTION_TOKEN_KEY) || '';
+  });
+  const [itemisedModal, setItemisedModal] = useState({
+    open: false,
+    operation: OPERATION,
+    artifactId: null,
+    fileName: `stamped-${fileName || 'document.pdf'}`,
+  });
 
   const containerRef = useRef(null);
+  const retryGuardRef = useRef(false);
+  const downloadCopyRef = useRef(null);
+
+  useEffect(() => {
+    downloadCopyRef.current = downloadCopy;
+  }, [downloadCopy]);
+
+  useEffect(() => {
+    return () => {
+      if (downloadCopyRef.current?.url) {
+        URL.revokeObjectURL(downloadCopyRef.current.url);
+      }
+    };
+  }, []);
+
+  const replaceDownloadCopy = useCallback((nextCopy) => {
+    setDownloadCopy((prev) => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return nextCopy;
+    });
+  }, []);
+
+  const clearRedemptionToken = useCallback(() => {
+    setRedemptionToken('');
+    try {
+      window.sessionStorage?.removeItem(REDEMPTION_TOKEN_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const triggerDownload = (url, name) => {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
 
   useEffect(() => {
     setAnnotations([]);
+    setSuccess(false);
+    setActionError('');
   }, [originalPdfBytes, fileName]);
+
+  // Post-checkout return for R19.99 itemised editor download
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const checkoutState = url.searchParams.get('checkout');
+    if (checkoutState !== 'itemised_success' && checkoutState !== 'itemised_cancelled') {
+      return;
+    }
+
+    const opFromQuery = url.searchParams.get('op');
+    if (opFromQuery && opFromQuery !== OPERATION) return;
+
+    url.searchParams.delete('checkout');
+    url.searchParams.delete('op');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+
+    if (checkoutState === 'itemised_cancelled') {
+      setActionError('Itemised R19.99 download checkout was cancelled.');
+      return;
+    }
+
+    if (retryGuardRef.current) return;
+    retryGuardRef.current = true;
+
+    let pending = null;
+    try {
+      pending = JSON.parse(window.sessionStorage?.getItem(PENDING_ITEMISED_KEY) || 'null');
+    } catch {
+      pending = null;
+    }
+
+    const operation = pending?.operation || opFromQuery || OPERATION;
+    if (operation !== OPERATION) return;
+
+    const artifactId = pending?.artifactId || null;
+    const targetName = pending?.fileName || `stamped-${fileName || 'document.pdf'}`;
+
+    fetch(`${API_BASE}/api/downloads/redeem`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
+      body: JSON.stringify({ operation, artifactId }),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 402) {
+          clearRedemptionToken();
+          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not redeem download entitlement.');
+        }
+
+        if (data.redemptionToken) {
+          setRedemptionToken(data.redemptionToken);
+          try {
+            window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, data.redemptionToken);
+          } catch {
+            // ignore
+          }
+        }
+
+        try {
+          window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+        } catch {
+          // ignore
+        }
+
+        setSuccess(true);
+        setActionError('');
+        onOperationComplete?.();
+      })
+      .catch((err) => {
+        setActionError(err.message || 'Unable to complete itemised download.');
+      });
+  }, [authToken, clearRedemptionToken, fileName, onOperationComplete]);
 
   const handleCanvasClick = (e) => {
     const container = containerRef.current;
@@ -44,21 +214,58 @@ export default function PdfEditor({ originalPdfBytes, fileName, children }) {
     };
 
     setAnnotations((prev) => [...prev, newAnnotation]);
+    setSuccess(false);
+    setActionError('');
   };
 
   const handleUndo = () => {
     setAnnotations((prev) => prev.slice(0, -1));
+    setSuccess(false);
   };
 
   const handleClear = () => {
     setAnnotations([]);
+    setSuccess(false);
+  };
+
+  const openItemisedCheckout = (err = {}) => {
+    const outName = `stamped-${fileName || 'document.pdf'}`;
+    const job = {
+      operation: err.operation || OPERATION,
+      artifactId: err.artifactId ?? null,
+      fileName: outName,
+    };
+    try {
+      window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
+    } catch {
+      // ignore
+    }
+    setItemisedModal({ open: true, ...job });
   };
 
   const handleSaveWithAnnotations = async () => {
     if (!originalPdfBytes || isProcessing || annotations.length === 0) return;
     setIsProcessing(true);
+    setSuccess(false);
+    setActionError('');
+
+    const outName = `stamped-${fileName || 'document.pdf'}`;
 
     try {
+      const usageRes = await trackPdfOperation(OPERATION, {
+        token: authToken,
+        redemptionToken: redemptionToken || undefined,
+      }).catch((e) => e);
+
+      if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
+        clearRedemptionToken();
+        openItemisedCheckout(usageRes);
+        return;
+      }
+      if (usageRes instanceof Error) {
+        throw usageRes;
+      }
+
       const pdfDoc = await PDFDocument.load(originalPdfBytes);
       const pages = pdfDoc.getPages();
       const firstPage = pages[0];
@@ -90,16 +297,29 @@ export default function PdfEditor({ originalPdfBytes, fileName, children }) {
       const modifiedPdfBytes = await pdfDoc.save();
       const blob = new Blob([modifiedPdfBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = `stamped-${fileName || 'document.pdf'}`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      replaceDownloadCopy({ name: outName, url });
+      triggerDownload(url, outName);
+
+      try {
+        window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+      } catch {
+        // ignore
+      }
+      clearRedemptionToken();
+      setSuccess(true);
+      onOperationComplete?.();
     } catch (error) {
       console.error('Error stamping PDF:', error);
-      alert(error?.message || 'Failed to stamp annotations.');
+      if (error?.isAuthRequired || error?.status === 401) {
+        onRequireAuth?.();
+      } else if (error?.status === 402 || error?.code === 'ITEMISED_PAYMENT_REQUIRED') {
+        clearRedemptionToken();
+        openItemisedCheckout(error);
+      } else if (error?.isQuotaExceeded || error?.status === 429) {
+        onQuotaExceeded?.();
+      } else {
+        setActionError(error?.message || 'Failed to stamp annotations.');
+      }
     } finally {
       setIsProcessing(false);
     }
@@ -128,6 +348,16 @@ export default function PdfEditor({ originalPdfBytes, fileName, children }) {
         >
           <PenTool className="w-4 h-4" /> Add Signature Stamp
         </button>
+
+        {!isPro && (
+          <button
+            type="button"
+            onClick={() => openItemisedCheckout()}
+            className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold hover:bg-amber-100"
+          >
+            R19.99 / download
+          </button>
+        )}
 
         {activeTool === 'text' ? (
           <input
@@ -180,6 +410,49 @@ export default function PdfEditor({ originalPdfBytes, fileName, children }) {
         </div>
       </div>
 
+      {redemptionToken && !isPro && (
+        <div className="w-full p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-800 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>
+            Payment confirmed! Place your annotations (if cleared after checkout) and click{' '}
+            <strong>Download Stamped PDF</strong> to generate your file.
+          </span>
+        </div>
+      )}
+
+      {actionError && (
+        <div className="w-full p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700 flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{actionError}</span>
+        </div>
+      )}
+
+      {downloadCopy && (
+        <div className="w-full p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-sm text-indigo-900 flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2 font-medium">
+            <CheckCircle2 className="w-4 h-4 text-indigo-600 shrink-0" />
+            <span>
+              Your stamped copy <strong>{downloadCopy.name}</strong> is ready.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => triggerDownload(downloadCopy.url, downloadCopy.name)}
+            className="flex items-center gap-1.5 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Download Copy</span>
+          </button>
+        </div>
+      )}
+
+      {success && !downloadCopy && (
+        <div className="w-full p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-700 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>Entitlement redeemed. Ready to stamp and download.</span>
+        </div>
+      )}
+
       {/* Clickable Overlay Container */}
       <div
         ref={containerRef}
@@ -201,6 +474,20 @@ export default function PdfEditor({ originalPdfBytes, fileName, children }) {
           </div>
         ))}
       </div>
+
+      <ItemisedDownloadModal
+        isOpen={itemisedModal.open}
+        onClose={() => setItemisedModal((prev) => ({ ...prev, open: false }))}
+        operation={itemisedModal.operation}
+        artifactId={itemisedModal.artifactId}
+        fileName={itemisedModal.fileName}
+        apiBaseUrl={API_BASE}
+        authToken={authToken}
+        onUpgradeToPro={() => {
+          setItemisedModal((prev) => ({ ...prev, open: false }));
+          onOpenProCheckout?.();
+        }}
+      />
     </div>
   );
 }
