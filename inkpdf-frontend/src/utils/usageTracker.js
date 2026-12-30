@@ -1,4 +1,4 @@
-const API_BASE_URL = (import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev').replace(/\/$/, '');
+const API_BASE_URL = (import.meta.env.VITE_API_URL || 'https://api.inkpdf.co').replace(/\/$/, '');
 
 const ENVELOPE_OPERATIONS = new Set(['envelope', 'envelope_send']);
 
@@ -38,17 +38,24 @@ function createItemisedPaymentError(data = {}, operation, artifactId) {
  * Verify and log non-envelope PDF operations against backend entitlements.
  * Envelopes are excluded from R19.99 per-download billing and use plan quotas.
  *
- * @param {string} operation - e.g. 'sign', 'pdf_to_office', 'in_doc_edit', 'burn_in_redact', 'url_to_pdf'
- * @param {{ artifactId?: string | null, token?: string }} [options]
+ * @param {string} operation - e.g. 'merge', 'split', 'sign', 'pdf_to_office', 'in_doc_edit', 'burn_in_redact', 'url_to_pdf'
+ * @param {{ artifactId?: string | null, redemptionToken?: string | null, token?: string }} [options]
  * @returns {Promise<object>} Entitlement / usage payload if allowed.
  */
 export async function trackPdfOperation(operation = 'pdf_operation', options = {}) {
-  const { artifactId = null, token: explicitToken } = options || {};
+  const { artifactId = null, redemptionToken = null, token: explicitToken } = options || {};
   const token = resolveToken(explicitToken);
 
   if (!token) {
     throw createAuthError('Please sign in to run and track PDF operations.');
   }
+
+  const payload = {
+    operation,
+    artifactId,
+    billingMode: ENVELOPE_OPERATIONS.has(operation) ? 'subscription_quota' : 'itemised_download',
+    ...(redemptionToken ? { redemptionToken } : {}),
+  };
 
   const res = await fetch(`${API_BASE_URL}/api/usage/log`, {
     method: 'POST',
@@ -56,11 +63,7 @@ export async function trackPdfOperation(operation = 'pdf_operation', options = {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${token}`,
     },
-    body: JSON.stringify({
-      operation,
-      artifactId,
-      billingMode: ENVELOPE_OPERATIONS.has(operation) ? 'subscription_quota' : 'itemised_download',
-    }),
+    body: JSON.stringify(payload),
   });
 
   const data = await res.json().catch(() => ({}));
