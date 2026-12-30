@@ -27,6 +27,28 @@ const MAX_EMAIL_ATTACHMENT_BYTES = 10 * 1024 * 1024; // 10 MB
 const PROXY_FETCH_TIMEOUT_MS = 12000;
 const CONVERT_TIMEOUT_MS = 30000;
 const ALLOWED_OFFICE_FORMATS = new Set(['docx', 'xlsx', 'pptx']);
+
+const ITEMISED_PRICE_CENTS = 1999; // R19.99 ZAR
+const PRO_SUBSCRIPTION_CENTS = 15000; // R150.00 ZAR
+
+const ENVELOPE_OPERATIONS = new Set(['envelope', 'envelope_send']);
+
+const ITEMISED_OPERATIONS = new Set([
+  'merge',
+  'split',
+  'compress',
+  'sign',
+  'edit',
+  'pdf_operation',
+  'pdf_to_office',
+  'in_doc_edit',
+  'burn_in_redact',
+  'redact_watermark',
+  'blind_cv_redact',
+  'watermark_pdf',
+  'url_to_pdf',
+]);
+
 const PRO_ONLY_OPERATIONS = new Set([
   'redact_watermark',
   'burn_in_redact',
@@ -2965,7 +2987,7 @@ app.post('/api/auth/login', async (c) => {
 
     const token = await sign({ userId: user.id, email: user.email }, c.env.JWT_SECRET);
     return c.json({ message: 'Login successful', token, user: { id: user.id, email: user.email } });
-  } catch (err) {
+  } catch {
     return c.json({ error: 'Internal server error' }, 500);
   } finally {
     if (client) await client.end().catch(() => {});
@@ -3163,14 +3185,13 @@ app.get('/api/billing/invoices', async (c) => {
     );
     return c.json({ invoices: res.rows });
   } catch {
-    // Graceful fallback if billing_invoices table has not been migrated yet
     return c.json({ invoices: [] });
   } finally {
     if (client) await client.end().catch(() => {});
   }
 });
 
-// 24-Hour Usage Quota Status
+// Usage & Envelope Quota Status (legacy 24-hour 3-op cap removed)
 app.get('/api/usage/status', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
@@ -3186,23 +3207,24 @@ app.get('/api/usage/status', async (c) => {
        LIMIT 1`,
       [payload.userId]
     );
-
     const isPro = evaluateProSubscription(subRes.rows[0]);
+    const envelopeLimit = isPro ? 50 : 1;
 
-    const usageRes = await client.query(
-      `SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND logged_at >= NOW() - INTERVAL '24 hours'`,
+    const envRes = await client.query(
+      `SELECT COUNT(*)::int AS used
+       FROM envelopes
+       WHERE owner_id = $1 AND created_at >= DATE_TRUNC('month', NOW())`,
       [payload.userId]
     );
-
-    const usedToday = parseInt(usageRes.rows[0].count, 10);
-    const dailyLimit = 3;
+    const envelopeUsed = Number(envRes.rows[0]?.used || 0);
 
     return c.json({
       isPro,
       canUseRedaction: isPro,
-      usedToday,
-      dailyLimit,
-      remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - usedToday),
+      itemisedPriceCents: ITEMISED_PRICE_CENTS,
+      itemisedPriceZar: ITEMISED_PRICE_CENTS / 100,
+      envelopeUsed,
+      envelopeLimit,
     });
   } catch {
     return c.json({ error: 'Failed to fetch usage status.' }, 500);
@@ -3211,7 +3233,7 @@ app.get('/api/usage/status', async (c) => {
   }
 });
 
-// Record & Enforce 24-Hour Usage Quota + Pro-Only Operations
+// Enforce R19.99 Itemised Billing (402) for Non-Envelope Tools + Pro-Only Operations
 app.post('/api/usage/log', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
@@ -3222,10 +3244,17 @@ app.post('/api/usage/log', async (c) => {
   } catch {
     body = {};
   }
+
   const operation =
     typeof body.operation === 'string' && body.operation.trim()
       ? body.operation.trim().slice(0, 64)
       : 'pdf_operation';
+  const artifactId =
+    typeof body.artifactId === 'string' && body.artifactId.trim()
+      ? body.artifactId.trim()
+      : null;
+
+  const isEnvelopeOp = ENVELOPE_OPERATIONS.has(operation);
   const requiresPro = PRO_ONLY_OPERATIONS.has(operation);
 
   let client;
@@ -3255,23 +3284,56 @@ app.post('/api/usage/log', async (c) => {
       );
     }
 
-    const dailyLimit = 3;
-    const usageRes = await client.query(
-      `SELECT COUNT(*) FROM usage_logs WHERE user_id = $1 AND logged_at >= NOW() - INTERVAL '24 hours'`,
-      [payload.userId]
-    );
-    const usedToday = parseInt(usageRes.rows[0].count, 10);
+    if (!isPro && !isEnvelopeOp && ITEMISED_OPERATIONS.has(operation)) {
+      const entitlementRes = artifactId
+        ? await client.query(
+            `SELECT id
+             FROM download_entitlements
+             WHERE user_id = $1
+               AND operation = $2
+               AND artifact_id = $3
+               AND redeemed_at IS NULL
+               AND (expires_at IS NULL OR expires_at > NOW())
+             ORDER BY created_at ASC
+             LIMIT 1
+             FOR UPDATE`,
+            [payload.userId, operation, artifactId]
+          )
+        : await client.query(
+            `SELECT id
+             FROM download_entitlements
+             WHERE user_id = $1
+               AND operation = $2
+               AND redeemed_at IS NULL
+               AND (expires_at IS NULL OR expires_at > NOW())
+             ORDER BY created_at ASC
+             LIMIT 1
+             FOR UPDATE`,
+            [payload.userId, operation]
+          );
 
-    if (!isPro && usedToday >= dailyLimit) {
-      await client.query('ROLLBACK');
-      return c.json(
-        {
-          error: 'Daily free limit of 3 operations reached.',
-          code: 'QUOTA_EXCEEDED',
-          usedToday,
-          dailyLimit,
-        },
-        429
+      if (entitlementRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        return c.json(
+          {
+            error: 'Itemised payment of R19.99 is required to download this PDF operation.',
+            code: 'ITEMISED_PAYMENT_REQUIRED',
+            operation,
+            artifactId,
+            amountCents: ITEMISED_PRICE_CENTS,
+            currency: 'ZAR',
+            checkoutMode: 'itemised_download',
+            gateway: 'yoco',
+          },
+          402
+        );
+      }
+
+      await client.query(
+        `UPDATE download_entitlements
+         SET redeemed_at = NOW()
+         WHERE id = $1`,
+        [entitlementRes.rows[0].id]
       );
     }
 
@@ -3284,19 +3346,92 @@ app.post('/api/usage/log', async (c) => {
     return c.json({
       allowed: true,
       isPro,
-      usedToday: usedToday + 1,
-      dailyLimit,
-      remaining: isPro ? 'Unlimited' : Math.max(0, dailyLimit - (usedToday + 1)),
+      billingMode: isEnvelopeOp
+        ? 'subscription_quota'
+        : isPro
+        ? 'pro_unlimited'
+        : 'itemised_entitlement',
     });
-  } catch {
+  } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});
+    console.error('Usage log error:', err);
     return c.json({ error: 'Failed to log usage.' }, 500);
   } finally {
     if (client) await client.end().catch(() => {});
   }
 });
 
-// Yoco Checkout Session Creation
+// Redeem Yoco itemised download entitlement
+app.post('/api/downloads/redeem', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  const body = await c.req.json().catch(() => ({}));
+  const operation = String(body?.operation || 'merge').trim();
+  const artifactId =
+    typeof body?.artifactId === 'string' && body.artifactId.trim()
+      ? body.artifactId.trim()
+      : null;
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    await client.query('BEGIN');
+
+    const res = artifactId
+      ? await client.query(
+          `SELECT id
+           FROM download_entitlements
+           WHERE user_id = $1
+             AND operation = $2
+             AND artifact_id = $3
+             AND redeemed_at IS NULL
+             AND (expires_at IS NULL OR expires_at > NOW())
+           ORDER BY created_at ASC
+           LIMIT 1
+           FOR UPDATE`,
+          [payload.userId, operation, artifactId]
+        )
+      : await client.query(
+          `SELECT id
+           FROM download_entitlements
+           WHERE user_id = $1
+             AND operation = $2
+             AND redeemed_at IS NULL
+             AND (expires_at IS NULL OR expires_at > NOW())
+           ORDER BY created_at ASC
+           LIMIT 1
+           FOR UPDATE`,
+          [payload.userId, operation]
+        );
+
+    if (res.rows.length === 0) {
+      await client.query('ROLLBACK');
+      return c.json(
+        {
+          error: 'Payment confirmation pending. Please retry in a moment.',
+          code: 'ITEMISED_PAYMENT_REQUIRED',
+        },
+        402
+      );
+    }
+
+    await client.query(
+      `UPDATE download_entitlements SET redeemed_at = NOW() WHERE id = $1`,
+      [res.rows[0].id]
+    );
+    await client.query('COMMIT');
+    return c.json({ ok: true, redeemed: true, entitlementId: res.rows[0].id });
+  } catch (err) {
+    if (client) await client.query('ROLLBACK').catch(() => {});
+    console.error('Redeem download error:', err);
+    return c.json({ error: 'Failed to redeem download entitlement.' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+// Yoco Checkout Session Creation (supports both itemised_download R19.99 and Pro R150.00)
 app.post('/api/create-checkout-session', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
@@ -3311,6 +3446,13 @@ app.post('/api/create-checkout-session', async (c) => {
   } catch {
     body = {};
   }
+
+  const mode = body?.mode === 'itemised_download' ? 'itemised_download' : 'subscription';
+  const operation = String(body?.operation || 'merge').trim();
+  const artifactId =
+    typeof body?.artifactId === 'string' && body.artifactId.trim()
+      ? body.artifactId.trim()
+      : null;
 
   const allowedOrigins = (
     c.env.ALLOWED_ORIGINS ||
@@ -3334,8 +3476,20 @@ app.post('/api/create-checkout-session', async (c) => {
     }
   };
 
-  const successUrl = sanitizeRedirectUrl(body.successUrl, `${origin}/?checkout=success`);
-  const cancelUrl = sanitizeRedirectUrl(body.cancelUrl, `${origin}/?checkout=cancelled`);
+  const successUrl = sanitizeRedirectUrl(
+    body.successUrl,
+    mode === 'itemised_download'
+      ? `${origin}/?checkout=itemised_success&op=${encodeURIComponent(operation)}`
+      : `${origin}/?checkout=success`
+  );
+  const cancelUrl = sanitizeRedirectUrl(
+    body.cancelUrl,
+    mode === 'itemised_download'
+      ? `${origin}/?checkout=itemised_cancelled&op=${encodeURIComponent(operation)}`
+      : `${origin}/?checkout=cancelled`
+  );
+
+  const amount = mode === 'itemised_download' ? ITEMISED_PRICE_CENTS : PRO_SUBSCRIPTION_CENTS;
 
   try {
     const yocoRes = await fetch('https://payments.yoco.com/api/checkouts', {
@@ -3345,15 +3499,24 @@ app.post('/api/create-checkout-session', async (c) => {
         Authorization: `Bearer ${c.env.YOCO_SECRET_KEY}`,
       },
       body: JSON.stringify({
-        amount: 15000,
+        amount,
         currency: 'ZAR',
         successUrl,
         cancelUrl,
-        metadata: {
-          userId: String(payload.userId),
-          email: payload.email || '',
-          planType: 'pro',
-        },
+        metadata:
+          mode === 'itemised_download'
+            ? {
+                kind: 'itemised_download',
+                userId: String(payload.userId),
+                email: payload.email || '',
+                operation,
+                artifactId,
+              }
+            : {
+                userId: String(payload.userId),
+                email: payload.email || '',
+                planType: 'pro',
+              },
       }),
     });
 
@@ -3417,7 +3580,7 @@ app.post('/api/webhooks/yoco', async (c) => {
       [eventId, eventType]
     );
 
-let receiptPayload = null;
+    let receiptPayload = null;
     if (
       userId &&
       (eventType === 'payment.succeeded' || eventType === 'checkout.succeeded')
@@ -3426,31 +3589,48 @@ let receiptPayload = null;
       const transactionId = String(
         payloadObj?.id || payloadObj?.paymentId || payloadObj?.checkoutId || eventId
       );
+      const isItemised = metadata?.kind === 'itemised_download';
+      const defaultAmount = isItemised ? ITEMISED_PRICE_CENTS : PRO_SUBSCRIPTION_CENTS;
       const invoiceReference = String(
         metadata?.invoiceReference ||
           payloadObj?.metadata?.invoiceReference ||
           `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${eventId.slice(-6).toUpperCase()}`
       );
-      const rawAmount = Number(payloadObj?.amount ?? 15000);
-      const amountCents = Number.isFinite(rawAmount) ? Math.round(rawAmount) : 15000;
+      const rawAmount = Number(payloadObj?.amount ?? defaultAmount);
+      const amountCents = Number.isFinite(rawAmount) ? Math.round(rawAmount) : defaultAmount;
       const currency = String(payloadObj?.currency || metadata?.currency || 'ZAR').toUpperCase();
-      const planName = 'InkPDF Pro (Monthly)';
+      const planName = isItemised
+        ? `Itemised Download (${metadata?.operation || 'merge'})`
+        : 'InkPDF Pro (Monthly)';
       const amountZar = `R${(amountCents / 100).toFixed(2)}`;
 
-      // Append 30 days to current_period_end if still active; if expired/null, start 30 days from NOW()
-      await client.query(
-        `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
-         VALUES ($1, 'pro', 'active', NOW() + INTERVAL '30 days', NOW())
-         ON CONFLICT (user_id)
-         DO UPDATE SET
-           plan_type = 'pro',
-           status = 'active',
-           current_period_end = GREATEST(
-             COALESCE(subscriptions.current_period_end, NOW()),
-             NOW()
-           ) + INTERVAL '30 days'`,
-        [userId]
-      );
+      if (isItemised) {
+        const operation = String(metadata?.operation || 'merge').trim();
+        const artifactId = metadata?.artifactId ? String(metadata.artifactId).trim() : null;
+
+        await client.query(
+          `INSERT INTO download_entitlements (
+             user_id, operation, artifact_id, provider_ref, amount_cents, currency, expires_at
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '24 hours')`,
+          [userId, operation, artifactId, transactionId, amountCents, currency]
+        );
+      } else {
+        // Append 30 days to current_period_end if still active; if expired/null, start 30 days from NOW()
+        await client.query(
+          `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
+           VALUES ($1, 'pro', 'active', NOW() + INTERVAL '30 days', NOW())
+           ON CONFLICT (user_id)
+           DO UPDATE SET
+             plan_type = 'pro',
+             status = 'active',
+             current_period_end = GREATEST(
+               COALESCE(subscriptions.current_period_end, NOW()),
+               NOW()
+             ) + INTERVAL '30 days'`,
+          [userId]
+        );
+      }
 
       const userRes = await client.query(
         'SELECT email FROM users WHERE id = $1 LIMIT 1',
