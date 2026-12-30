@@ -93,6 +93,9 @@ export default function PdfOcr({
   const resultBlobRef = useRef(null);
   const retryGuardRef = useRef(false);
 
+  const hasRedemptionToken = Boolean(redemptionToken);
+  const bypassPageLimit = isPro || hasRedemptionToken;
+
   const clearRedemptionToken = useCallback(() => {
     setRedemptionToken('');
     try {
@@ -225,9 +228,9 @@ export default function PdfOcr({
         doc = await pdfjsLib.getDocument({ data: inspectBytes }).promise;
         if (!cancelled) {
           setPageCount(doc.numPages);
-          if (!isPro && doc.numPages > FREE_OCR_MAX_PAGES) {
+          if (!bypassPageLimit && doc.numPages > FREE_OCR_MAX_PAGES) {
             setError(
-              `Free-tier browser OCR is limited to ${FREE_OCR_MAX_PAGES} pages per run (this file has ${doc.numPages} pages). Upgrade to Pro (R150/mo) for unlimited pages or split up to ${FREE_OCR_MAX_PAGES} pages first.`
+              `Free-tier browser OCR is limited to ${FREE_OCR_MAX_PAGES} pages per run (this file has ${doc.numPages} pages). Redeem an R19.99 itemised download, upgrade to Pro (R150/mo) for unlimited pages, or split up to ${FREE_OCR_MAX_PAGES} pages first.`
             );
           } else {
             setError('');
@@ -248,7 +251,7 @@ export default function PdfOcr({
     return () => {
       cancelled = true;
     };
-  }, [file, isPro]);
+  }, [file, bypassPageLimit]);
 
   useEffect(() => {
     activeUrlRef.current = resultUrl;
@@ -333,9 +336,9 @@ export default function PdfOcr({
       const totalPages = pdfJsDoc.numPages;
       setPageCount(totalPages);
 
-      if (!isPro && totalPages > FREE_OCR_MAX_PAGES) {
+      if (!bypassPageLimit && totalPages > FREE_OCR_MAX_PAGES) {
         setError(
-          `Free-tier browser OCR supports up to ${FREE_OCR_MAX_PAGES} pages per run. This PDF has ${totalPages} pages—upgrade to Pro (R150/mo) for unlimited pages or select a document with ${FREE_OCR_MAX_PAGES} pages or fewer.`
+          `Free-tier browser OCR supports up to ${FREE_OCR_MAX_PAGES} pages per run. This PDF has ${totalPages} pages—redeem an R19.99 itemised download, upgrade to Pro (R150/mo) for unlimited pages, or select a document with ${FREE_OCR_MAX_PAGES} pages or fewer.`
         );
         return;
       }
@@ -485,7 +488,7 @@ export default function PdfOcr({
     : 'searchable-document.pdf';
 
   const exceedsPageLimit =
-    !isPro && typeof pageCount === 'number' && pageCount > FREE_OCR_MAX_PAGES;
+    !bypassPageLimit && typeof pageCount === 'number' && pageCount > FREE_OCR_MAX_PAGES;
 
   return (
     <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-5">
@@ -526,23 +529,23 @@ export default function PdfOcr({
         )}
       </div>
 
-      {/* Free-Tier Browser OCR Warning (Shown to Free Users Only) */}
-      {!isPro && (
+      {/* Free-Tier Browser OCR Warning (Shown to Free Users Without Redemption Token) */}
+      {!bypassPageLimit && (
         <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50/80 border border-amber-200 text-xs text-amber-900">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
           <div className="space-y-0.5">
             <p className="font-semibold">Free-Tier Browser OCR Limit: Up to {FREE_OCR_MAX_PAGES} pages per run</p>
             <p className="text-amber-800 leading-relaxed">
               OCR runs locally in your browser using WebAssembly and canvas rendering. Keep scans to{' '}
-              <strong>{FREE_OCR_MAX_PAGES} pages or fewer</strong> on Free to avoid high browser memory usage, or upgrade to Pro (R150/mo) for unlimited pages and operations.
+              <strong>{FREE_OCR_MAX_PAGES} pages or fewer</strong> on Free to avoid high browser memory usage, redeem an R19.99 itemised download, or upgrade to Pro (R150/mo) for unlimited pages and operations.
             </p>
           </div>
         </div>
       )}
 
-      {redemptionToken && !isPro && (
+      {hasRedemptionToken && !isPro && (
         <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
-          Payment confirmed! Select your PDF (if cleared after checkout) and click{' '}
+          Payment confirmed! The {FREE_OCR_MAX_PAGES}-page cap is unlocked for this run. Select your PDF (if cleared after checkout) and click{' '}
           <strong>Run OCR &amp; Make Searchable</strong>.
         </div>
       )}
