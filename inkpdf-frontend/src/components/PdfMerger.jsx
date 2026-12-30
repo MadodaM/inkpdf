@@ -21,6 +21,7 @@ const API_BASE =
     : '');
 
 const PENDING_ITEMISED_KEY = 'inkpdf_pending_itemised_job';
+const REDEMPTION_TOKEN_KEY = 'inkpdf_itemised_redemption_token';
 
 function resolveAuthToken(explicitToken) {
   if (explicitToken) return String(explicitToken);
@@ -48,6 +49,12 @@ export default function PdfMerger({
   const [merging, setMerging] = useState(false);
   const [success, setSuccess] = useState(false);
   const [actionError, setActionError] = useState('');
+  const [downloadUrl, setDownloadUrl] = useState('');
+  const [downloadName, setDownloadName] = useState('InkPDF-Merged.pdf');
+  const [redemptionToken, setRedemptionToken] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return window.sessionStorage?.getItem(REDEMPTION_TOKEN_KEY) || '';
+  });
   const [itemisedModal, setItemisedModal] = useState({
     open: false,
     operation: 'merge',
@@ -57,6 +64,13 @@ export default function PdfMerger({
 
   const lastInjectedRef = useRef(null);
   const retryGuardRef = useRef(false);
+
+  // Clean up object URLs on unmount or replacement
+  useEffect(() => {
+    return () => {
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+    };
+  }, [downloadUrl]);
 
   useEffect(() => {
     if (!initialFile || initialFile.type !== 'application/pdf') return;
@@ -109,6 +123,7 @@ export default function PdfMerger({
 
     const artifactId = pending?.artifactId || null;
     const targetName = pending?.fileName || 'InkPDF-Merged.pdf';
+    setDownloadName(targetName);
 
     fetch(`${API_BASE}/api/downloads/redeem`, {
       method: 'POST',
@@ -119,29 +134,32 @@ export default function PdfMerger({
       body: JSON.stringify({ operation, artifactId }),
     })
       .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
         if (res.status === 402) {
           setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
           return;
         }
         if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
           throw new Error(data.error || 'Could not redeem download entitlement.');
         }
-        const blob = await res.blob();
-        const objectUrl = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = objectUrl;
-        link.download = targetName;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+
+        if (data.redemptionToken) {
+          setRedemptionToken(data.redemptionToken);
+          try {
+            window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, data.redemptionToken);
+          } catch {
+            // ignore
+          }
+        }
+
         try {
           window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
         } catch {
           // ignore
         }
+
         setSuccess(true);
+        setActionError('');
         onOperationComplete?.();
       })
       .catch((err) => {
@@ -192,6 +210,15 @@ export default function PdfMerger({
     setItemisedModal({ open: true, ...job });
   };
 
+  const triggerDownload = (url, fileName) => {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
+
   const handleMergeAction = async () => {
     if (files.length < 2 || merging) return;
 
@@ -200,7 +227,11 @@ export default function PdfMerger({
     setActionError('');
 
     try {
-      const usageRes = await trackPdfOperation('merge', { token: authToken }).catch((e) => e);
+      const usageRes = await trackPdfOperation('merge', {
+        token: authToken,
+        redemptionToken: redemptionToken || undefined,
+      }).catch((e) => e);
+
       if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
         openItemisedCheckout(usageRes);
         return;
@@ -210,23 +241,22 @@ export default function PdfMerger({
       }
 
       const mergedBytes = await mergePDFs(files);
-
       const blob = new Blob([mergedBytes], { type: 'application/pdf' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'InkPDF-Merged.pdf';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      const nextUrl = URL.createObjectURL(blob);
+
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+      setDownloadUrl(nextUrl);
+      setDownloadName('InkPDF-Merged.pdf');
+
+      triggerDownload(nextUrl, 'InkPDF-Merged.pdf');
 
       try {
         window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+        window.sessionStorage?.removeItem(REDEMPTION_TOKEN_KEY);
       } catch {
         // ignore
       }
-
+      setRedemptionToken('');
       setSuccess(true);
       onOperationComplete?.();
     } catch (err) {
@@ -278,10 +308,39 @@ export default function PdfMerger({
         </label>
       </div>
 
+      {redemptionToken && !isPro && (
+        <div className="w-full mb-4 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-800 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>
+            Payment confirmed! Add your PDFs (if cleared after checkout) and click{' '}
+            <strong>Merge &amp; Download</strong> to generate your merged file.
+          </span>
+        </div>
+      )}
+
       {actionError && (
         <div className="w-full mb-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700 flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{actionError}</span>
+        </div>
+      )}
+
+      {downloadUrl && (
+        <div className="w-full mb-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-sm text-indigo-900 flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-indigo-600 shrink-0" />
+            <span>
+              Your merged copy <strong>{downloadName}</strong> is ready.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => triggerDownload(downloadUrl, downloadName)}
+            className="flex items-center gap-2 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Download Copy</span>
+          </button>
         </div>
       )}
 
@@ -351,7 +410,7 @@ export default function PdfMerger({
           {success ? (
             <div className="flex items-center gap-2 text-emerald-600 text-sm font-medium">
               <CheckCircle2 className="w-4 h-4" />
-              <span>PDFs merged and downloaded successfully!</span>
+              <span>PDFs merged and ready for download!</span>
             </div>
           ) : (
             <span className="text-xs text-slate-500">
