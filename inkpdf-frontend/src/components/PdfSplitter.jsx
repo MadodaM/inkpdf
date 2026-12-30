@@ -17,8 +17,98 @@ const API_BASE =
     ? 'https://api.inkpdf.co'
     : '');
 
-const PENDING_ITEMISED_KEY = 'inkpdf_pending_itemised_job';
-const REDEMPTION_TOKEN_KEY = 'inkpdf_itemised_redemption_token';
+const OPERATION = 'split';
+const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
+const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
+
+// Zero-dependency CRC-32 + STORE ZIP archive builder for browser PDF bundles
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildZipBlob(entries) {
+  const encoder = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name);
+    const dataBytes = entry.data instanceof Uint8Array ? entry.data : new Uint8Array(entry.data);
+    const checksum = crc32(dataBytes);
+
+    const localHeader = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(localHeader.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true); // version needed
+    lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
+    lv.setUint16(8, 0, true); // STORE (no compression)
+    lv.setUint16(10, 0, true);
+    lv.setUint16(12, 0x0021, true); // DOS date/time
+    lv.setUint32(14, checksum, true);
+    lv.setUint32(18, dataBytes.length, true);
+    lv.setUint32(22, dataBytes.length, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    localHeader.set(nameBytes, 30);
+
+    localParts.push(localHeader, dataBytes);
+
+    const centralHeader = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(centralHeader.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, 0, true);
+    cv.setUint16(14, 0x0021, true);
+    cv.setUint32(16, checksum, true);
+    cv.setUint32(20, dataBytes.length, true);
+    cv.setUint32(24, dataBytes.length, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    centralHeader.set(nameBytes, 46);
+
+    centralParts.push(centralHeader);
+    offset += localHeader.length + dataBytes.length;
+  }
+
+  const centralSize = centralParts.reduce((sum, part) => sum + part.length, 0);
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, centralSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  return new Blob([...localParts, ...centralParts, eocd], { type: 'application/zip' });
+}
 
 function resolveAuthToken(explicitToken) {
   if (explicitToken) return String(explicitToken);
@@ -28,6 +118,10 @@ function resolveAuthToken(explicitToken) {
     if (val) return val;
   }
   return '';
+}
+
+function stripPdfExtension(name = 'document.pdf') {
+  return name.replace(/\.pdf$/i, '') || 'document';
 }
 
 export default function PdfSplitter({
@@ -57,7 +151,7 @@ export default function PdfSplitter({
   });
   const [itemisedModal, setItemisedModal] = useState({
     open: false,
-    operation: 'split',
+    operation: OPERATION,
     artifactId: null,
     fileName: 'Extracted.pdf',
   });
@@ -86,6 +180,15 @@ export default function PdfSplitter({
     });
   }, []);
 
+  const clearRedemptionToken = useCallback(() => {
+    setRedemptionToken('');
+    try {
+      window.sessionStorage?.removeItem(REDEMPTION_TOKEN_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
   const loadPdfFile = useCallback(async (file) => {
     if (!file || file.type !== 'application/pdf') return;
 
@@ -99,7 +202,6 @@ export default function PdfSplitter({
       const bytes = new Uint8Array(buffer);
       setPdfBytes(bytes);
 
-      // Pass a copy of the buffer to pdfjs so worker transfer doesn't detach pdfBytes
       loadedPdf = await pdfjsLib.getDocument({ data: bytes.slice() }).promise;
       setTotalPages(loadedPdf.numPages);
       setPageRange(`1-${loadedPdf.numPages}`);
@@ -128,7 +230,7 @@ export default function PdfSplitter({
     }
 
     const opFromQuery = url.searchParams.get('op');
-    if (opFromQuery && opFromQuery !== 'split') return;
+    if (opFromQuery && opFromQuery !== OPERATION) return;
 
     url.searchParams.delete('checkout');
     url.searchParams.delete('op');
@@ -149,8 +251,8 @@ export default function PdfSplitter({
       pending = null;
     }
 
-    const operation = pending?.operation || opFromQuery || 'split';
-    if (operation !== 'split') return;
+    const operation = pending?.operation || opFromQuery || OPERATION;
+    if (operation !== OPERATION) return;
 
     const artifactId = pending?.artifactId || null;
     const targetName = pending?.fileName || (fileName ? `Extracted-${fileName}` : 'Extracted.pdf');
@@ -166,6 +268,7 @@ export default function PdfSplitter({
       .then(async (res) => {
         const data = await res.json().catch(() => ({}));
         if (res.status === 402) {
+          clearRedemptionToken();
           setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
           return;
         }
@@ -195,7 +298,7 @@ export default function PdfSplitter({
       .catch((err) => {
         setActionError(err.message || 'Unable to complete itemised download.');
       });
-  }, [authToken, fileName, onOperationComplete]);
+  }, [authToken, clearRedemptionToken, fileName, onOperationComplete]);
 
   const handleFileUpload = async (e) => {
     const file = e.target.files?.[0];
@@ -241,10 +344,13 @@ export default function PdfSplitter({
   };
 
   const openItemisedCheckout = (err = {}) => {
+    const baseName = stripPdfExtension(fileName);
+    const defaultName =
+      splitMode === 'all' ? `Split-${baseName}.zip` : `Extracted-${fileName || 'document.pdf'}`;
     const job = {
-      operation: err.operation || 'split',
+      operation: err.operation || OPERATION,
       artifactId: err.artifactId ?? null,
-      fileName: fileName ? `Extracted-${fileName}` : 'Extracted.pdf',
+      fileName: defaultName,
     };
     try {
       window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
@@ -273,12 +379,13 @@ export default function PdfSplitter({
     setActionError('');
 
     try {
-      const usageRes = await trackPdfOperation('split', {
+      const usageRes = await trackPdfOperation(OPERATION, {
         token: authToken,
         redemptionToken: redemptionToken || undefined,
       }).catch((e) => e);
 
       if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
+        clearRedemptionToken();
         openItemisedCheckout(usageRes);
         return;
       }
@@ -296,28 +403,30 @@ export default function PdfSplitter({
         nextCopies.push({ name: outName, url });
         triggerDownload(url, outName);
       } else {
+        const zipEntries = [];
+        const baseName = stripPdfExtension(fileName);
         for (let i = 0; i < totalPages; i++) {
           const extractedBytes = await extractPages(pdfBytes.slice(), [i]);
-          const blob = new Blob([extractedBytes], { type: 'application/pdf' });
-          const url = URL.createObjectURL(blob);
-          const outName = `Page-${i + 1}-${fileName}`;
-          nextCopies.push({ name: outName, url });
-          triggerDownload(url, outName);
-          if (i < totalPages - 1) {
-            await new Promise((resolve) => setTimeout(resolve, 120));
-          }
+          zipEntries.push({
+            name: `Page-${i + 1}-${baseName}.pdf`,
+            data: extractedBytes,
+          });
         }
+        const zipBlob = buildZipBlob(zipEntries);
+        const url = URL.createObjectURL(zipBlob);
+        const outName = `Split-${baseName}.zip`;
+        nextCopies.push({ name: outName, url });
+        triggerDownload(url, outName);
       }
 
       replaceDownloadCopies(nextCopies);
 
       try {
         window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
-        window.sessionStorage?.removeItem(REDEMPTION_TOKEN_KEY);
       } catch {
         // ignore
       }
-      setRedemptionToken('');
+      clearRedemptionToken();
       setSuccess(true);
       onOperationComplete?.();
     } catch (err) {
@@ -325,6 +434,7 @@ export default function PdfSplitter({
       if (err?.isAuthRequired || err?.status === 401) {
         onRequireAuth?.();
       } else if (err?.status === 402 || err?.code === 'ITEMISED_PAYMENT_REQUIRED') {
+        clearRedemptionToken();
         openItemisedCheckout(err);
       } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
@@ -353,7 +463,7 @@ export default function PdfSplitter({
             )}
           </div>
           <p className="text-sm text-slate-600">
-            Extract custom page ranges or split single PDFs into individual files.
+            Extract custom page ranges or bundle every page into a single ZIP download.
           </p>
         </div>
         <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
@@ -368,7 +478,7 @@ export default function PdfSplitter({
           <CheckCircle2 className="w-4 h-4 shrink-0" />
           <span>
             Payment confirmed! Load your PDF (if cleared after checkout) and click{' '}
-            <strong>{splitMode === 'range' ? 'Extract Pages' : 'Split All Pages'}</strong> to generate your file.
+            <strong>{splitMode === 'range' ? 'Extract Pages' : 'Split & Download ZIP'}</strong> to generate your file.
           </span>
         </div>
       )}
@@ -381,28 +491,21 @@ export default function PdfSplitter({
       )}
 
       {downloadCopies.length > 0 && (
-        <div className="w-full mb-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-sm text-indigo-900 space-y-2">
+        <div className="w-full mb-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-sm text-indigo-900 flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2 font-medium">
             <CheckCircle2 className="w-4 h-4 text-indigo-600 shrink-0" />
             <span>
-              {downloadCopies.length === 1
-                ? `Your extracted copy ${downloadCopies[0].name} is ready.`
-                : `${downloadCopies.length} split PDF copies are ready.`}
+              Your bundle <strong>{downloadCopies[0].name}</strong> is ready.
             </span>
           </div>
-          <div className="flex flex-wrap gap-2">
-            {downloadCopies.map((copy) => (
-              <button
-                key={copy.name}
-                type="button"
-                onClick={() => triggerDownload(copy.url, copy.name)}
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Download {copy.name}</span>
-              </button>
-            ))}
-          </div>
+          <button
+            type="button"
+            onClick={() => triggerDownload(downloadCopies[0].url, downloadCopies[0].name)}
+            className="flex items-center gap-1.5 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Download {downloadCopies[0].name}</span>
+          </button>
         </div>
       )}
 
@@ -457,9 +560,9 @@ export default function PdfSplitter({
                   : 'bg-white border-slate-200 hover:border-slate-300'
               }`}
             >
-              <h4 className="font-semibold text-sm text-indigo-900">Split into Single Pages</h4>
+              <h4 className="font-semibold text-sm text-indigo-900">Split into Single Pages (ZIP)</h4>
               <p className="text-xs text-slate-500 mt-1">
-                Export every page as an individual PDF file
+                Export every page as a single bundled ZIP archive
               </p>
             </button>
           </div>
@@ -486,7 +589,7 @@ export default function PdfSplitter({
             {success ? (
               <div className="flex items-center gap-2 text-emerald-600 text-sm font-medium">
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Pages extracted and ready for download!</span>
+                <span>Output bundle generated and ready for download!</span>
               </div>
             ) : (
               <span className="text-xs text-slate-500">
@@ -503,10 +606,10 @@ export default function PdfSplitter({
               <Download className="w-4 h-4" />
               <span>
                 {processing
-                  ? 'Processing...'
+                  ? 'Bundling...'
                   : splitMode === 'range'
                     ? 'Extract Pages'
-                    : 'Split All Pages'}
+                    : 'Split & Download ZIP'}
               </span>
             </button>
           </div>
