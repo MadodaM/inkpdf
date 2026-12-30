@@ -3658,17 +3658,17 @@ app.post('/api/webhooks/yoco', async (c) => {
     const amountZar = `R${(amountCents / 100).toFixed(2)}`;
 
     if (isItemised) {
-      const operation = String(metadata?.operation || 'merge').trim();
-      const artifactId = metadata?.artifactId ? String(metadata.artifactId).trim() : null;
+		  const operation = String(metadata?.operation || 'merge').trim();
+		  const artifactId = metadata?.artifactId ? String(metadata.artifactId).trim() : null;
 
-      await client.query(
-        `INSERT INTO download_entitlements (
-           user_id, operation, artifact_id, amount_cents, currency, expires_at
-         )
-         VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '24 hours')`,
-        [userId, operation, artifactId, amountCents, currency]
-      );
-    } else {
+		  await client.query(
+			`INSERT INTO download_entitlements (
+			   user_id, operation, artifact_id, transaction_id, amount_cents, currency, expires_at
+			 )
+			 VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '24 hours')`,
+			[userId, operation, artifactId, transactionId, amountCents, currency]
+		  );
+	} else {
       await client.query(
         `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
          VALUES ($1, 'pro', 'active', NOW() + INTERVAL '30 days', NOW())
