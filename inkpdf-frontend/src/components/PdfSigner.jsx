@@ -21,9 +21,11 @@ import {
   ChevronDown,
   ChevronUp,
   MapPin,
+  MessageSquare,
 } from 'lucide-react';
 import { signPDF } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
+import ItemisedDownloadModal from './ItemisedDownloadModal.jsx';
 
 const RAW_API_BASE = (import.meta.env?.VITE_API_URL || '').trim().replace(/\/+$/, '');
 const API_BASE =
@@ -31,6 +33,9 @@ const API_BASE =
   (typeof window !== 'undefined' && window.location.hostname === 'inkpdf.co'
     ? 'https://api.inkpdf.co'
     : '');
+
+const PENDING_ITEMISED_KEY = 'inkpdf_pending_itemised_job';
+const ENVELOPE_OPS = new Set(['envelope', 'envelope_send']);
 
 const TYPED_FONTS = [
   { id: 'cursive-1', label: 'Classic Script', css: 'italic Georgia, "Times New Roman", serif' },
@@ -214,15 +219,27 @@ export default function PdfSigner({
   onOperationComplete,
   onQuotaExceeded,
   onRequireAuth,
+  onOpenProCheckout,
+  envelopeQuota = { used: 0, limit: 1 },
   tier = 'free',
 }) {
   const signingToken = extractSigningToken(propSigningToken);
   const isEnvelopeMode = Boolean(signingToken);
   const authToken = resolveAuthToken(propAuthToken);
+  const isPro = tier === 'pro';
 
   const [pdfFile, setPdfFile] = useState(null);
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
+
+  // Itemised R19.99 per-download modal state
+  const [itemisedModal, setItemisedModal] = useState({
+    open: false,
+    operation: 'burn_in_redact',
+    artifactId: null,
+    fileName: 'document.pdf',
+  });
+  const retryGuardRef = useRef(false);
 
   // Multi-sign envelope builder state (owner dispatch)
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -230,8 +247,8 @@ export default function PdfSigner({
   const [routingMode, setRoutingMode] = useState('sequential');
   const [expiresAt, setExpiresAt] = useState('');
   const [recipients, setRecipients] = useState([
-    { name: '', email: '', role_name: 'signer', routing_order: 1 },
-    { name: '', email: '', role_name: 'approver', routing_order: 2 },
+    { name: '', email: '', phone_e164: '', whatsapp_opt_in: false, role_name: 'signer', routing_order: 1 },
+    { name: '', email: '', phone_e164: '', whatsapp_opt_in: false, role_name: 'approver', routing_order: 2 },
   ]);
   const [creatingEnvelope, setCreatingEnvelope] = useState(false);
   const [createdEnvelope, setCreatedEnvelope] = useState(null);
@@ -244,6 +261,9 @@ export default function PdfSigner({
   const [envelopesError, setEnvelopesError] = useState('');
   const [expandedEnvelopeId, setExpandedEnvelopeId] = useState(null);
   const [envelopeDetails, setEnvelopeDetails] = useState({});
+  const [recipientWaEdits, setRecipientWaEdits] = useState({});
+  const [waBusyKey, setWaBusyKey] = useState('');
+  const [waFeedback, setWaFeedback] = useState({});
 
   const loadEnvelopes = useCallback(
     async (filter = statusFilter) => {
@@ -294,9 +314,88 @@ export default function PdfSigner({
       const data = await res.json().catch(() => ({}));
       if (res.ok) {
         setEnvelopeDetails((prev) => ({ ...prev, [envelopeId]: data }));
+        const seedEdits = {};
+        for (const r of data.recipients || []) {
+          seedEdits[r.id] = {
+            phone_e164: r.phone_e164 || '',
+            whatsapp_opt_in: Boolean(r.whatsapp_opt_in),
+          };
+        }
+        setRecipientWaEdits((prev) => ({ ...prev, ...seedEdits }));
       }
     } catch {
       // Keep card expanded even if audit fetch fails
+    }
+  };
+
+  const handleSaveRecipientWhatsApp = async (envelopeId, recipientId) => {
+    if (!authToken || !envelopeId || !recipientId) return;
+    const edit = recipientWaEdits[recipientId];
+    if (!edit) return;
+    const key = `save:${recipientId}`;
+    setWaBusyKey(key);
+    setWaFeedback((prev) => ({ ...prev, [recipientId]: '' }));
+    try {
+      const res = await fetch(
+        `${API_BASE}/api/envelopes/${encodeURIComponent(envelopeId)}/recipients/${encodeURIComponent(recipientId)}/whatsapp`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            phone_e164: edit.phone_e164 || null,
+            whatsapp_opt_in: Boolean(edit.whatsapp_opt_in),
+          }),
+        }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to update WhatsApp settings.');
+      }
+      setWaFeedback((prev) => ({ ...prev, [recipientId]: 'Saved WhatsApp preferences.' }));
+      loadEnvelopes(statusFilter);
+    } catch (err) {
+      setWaFeedback((prev) => ({ ...prev, [recipientId]: err.message || 'Update failed.' }));
+    } finally {
+      setWaBusyKey('');
+    }
+  };
+
+  const handleResendWhatsApp = async (envelopeId, recipientId) => {
+    if (!authToken || !envelopeId || !recipientId) return;
+    const key = `resend:${recipientId}`;
+    setWaBusyKey(key);
+    setWaFeedback((prev) => ({ ...prev, [recipientId]: '' }));
+    try {
+      const res = await fetch(`${API_BASE}/api/envelopes/${encodeURIComponent(envelopeId)}/notify`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${authToken}`,
+        },
+        body: JSON.stringify({
+          event_type: 'reminder',
+          recipient_id: recipientId,
+          channels: ['whatsapp'],
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Failed to resend WhatsApp notification.');
+      }
+      const waStatus = data?.results?.[0]?.whatsapp;
+      const msg = waStatus?.sent
+        ? `WhatsApp queued (${waStatus.wamid || 'sent'}).`
+        : waStatus?.skipped
+        ? `Skipped: ${waStatus.skipped}`
+        : 'WhatsApp resend requested.';
+      setWaFeedback((prev) => ({ ...prev, [recipientId]: msg }));
+    } catch (err) {
+      setWaFeedback((prev) => ({ ...prev, [recipientId]: err.message || 'Resend failed.' }));
+    } finally {
+      setWaBusyKey('');
     }
   };
 
@@ -447,6 +546,79 @@ export default function PdfSigner({
       imageAbortRef.current?.abort();
     };
   }, []);
+
+  // Post-checkout return for R19.99 itemised downloads (never touches envelope quotas)
+  useEffect(() => {
+    if (typeof window === 'undefined' || isEnvelopeMode) return;
+    const url = new URL(window.location.href);
+    const checkoutState = url.searchParams.get('checkout');
+    if (checkoutState !== 'itemised_success' && checkoutState !== 'itemised_cancelled') {
+      return;
+    }
+
+    const opFromQuery = url.searchParams.get('op');
+    url.searchParams.delete('checkout');
+    url.searchParams.delete('op');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+
+    if (checkoutState === 'itemised_cancelled') {
+      setActionError('Itemised R19.99 download checkout was cancelled.');
+      return;
+    }
+
+    if (retryGuardRef.current) return;
+    retryGuardRef.current = true;
+
+    let pending = null;
+    try {
+      pending = JSON.parse(window.sessionStorage?.getItem(PENDING_ITEMISED_KEY) || 'null');
+    } catch {
+      pending = null;
+    }
+
+    const operation = pending?.operation || opFromQuery;
+    if (!operation || ENVELOPE_OPS.has(operation)) return;
+
+    const artifactId = pending?.artifactId || null;
+    const targetName = pending?.fileName || 'document.pdf';
+
+    fetch(`${API_BASE}/api/downloads/redeem`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
+      body: JSON.stringify({ operation, artifactId }),
+    })
+      .then(async (res) => {
+        if (res.status === 402) {
+          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
+          return;
+        }
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || 'Could not redeem download entitlement.');
+        }
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = targetName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        try {
+          window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+        } catch {
+          // ignore
+        }
+        setSuccess(true);
+      })
+      .catch((err) => {
+        setActionError(err.message || 'Unable to complete itemised download.');
+      });
+  }, [authToken, isEnvelopeMode]);
 
   // Render active PDF page on the pin-drop preview canvas when pdfjsLib is available
   useEffect(() => {
@@ -629,7 +801,6 @@ export default function PdfSigner({
           }
         }
 
-        // Best-effort source PDF fetch for preview & optional client-side flattening
         try {
           const pdfRes = await fetch(
             `${API_BASE}/api/envelopes/sign/${encodeURIComponent(signingToken)}/pdf`
@@ -801,7 +972,7 @@ export default function PdfSigner({
   const addRecipient = () => {
     setRecipients((prev) => [
       ...prev,
-      { name: '', email: '', role_name: 'signer', routing_order: prev.length + 1 },
+      { name: '', email: '', phone_e164: '', whatsapp_opt_in: false, role_name: 'signer', routing_order: prev.length + 1 },
     ]);
   };
 
@@ -823,6 +994,8 @@ export default function PdfSigner({
       .map((r, i) => ({
         name: String(r.name || '').trim(),
         email: String(r.email || '').trim(),
+        phone_e164: String(r.phone_e164 || '').trim() || null,
+        whatsapp_opt_in: Boolean(r.whatsapp_opt_in && String(r.phone_e164 || '').trim()),
         role_name: String(r.role_name || 'signer').trim() || 'signer',
         routing_order: Math.max(1, Number(r.routing_order) || i + 1),
       }))
@@ -1016,8 +1189,6 @@ export default function PdfSigner({
       fieldValues.signature = sigDataUrl;
     }
 
-    // Worker stamps source.pdf + envelope_audit_events on final submit;
-    // optionally include signedPdfBase64 if client-side bytes are present.
     let signedPdfBase64 = null;
     if (pdfBytes && sigDataUrl) {
       try {
@@ -1112,8 +1283,28 @@ export default function PdfSigner({
     setSuccess(false);
     setActionError('');
 
+    const artifactId = createdEnvelope?.id || createdEnvelope?.envelope_id || null;
+    const downloadName = `Signed-${fileName}`;
+
     try {
-      await trackPdfOperation('sign');
+      const usageRes = await trackPdfOperation('sign', { artifactId }).catch((e) => e);
+      if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
+        const job = {
+          operation: usageRes.operation || 'sign',
+          artifactId: usageRes.artifactId ?? artifactId,
+          fileName: downloadName,
+        };
+        try {
+          window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
+        } catch {
+          // ignore
+        }
+        setItemisedModal({ open: true, ...job });
+        return;
+      }
+      if (usageRes instanceof Error) {
+        throw usageRes;
+      }
 
       const sigBytes = await dataUrlToUint8Array(sigDataUrl);
       const activeFields = formFields.filter((f) => String(f.value || '').trim());
@@ -1130,9 +1321,8 @@ export default function PdfSigner({
         activeFields
       );
 
-      const envelopeIdForFinalize = createdEnvelope?.id || createdEnvelope?.envelope_id;
-      if (envelopeIdForFinalize && authToken) {
-        await finalizeEnvelopePdfOnServer(envelopeIdForFinalize, signedPdfBytes, authToken).catch(
+      if (artifactId && authToken) {
+        await finalizeEnvelopePdfOnServer(artifactId, signedPdfBytes, authToken).catch(
           (err) => console.error('Finalize PDF upload error:', err)
         );
       }
@@ -1141,11 +1331,17 @@ export default function PdfSigner({
       const url = URL.createObjectURL(resultBlob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `Signed-${fileName}`;
+      link.download = downloadName;
       document.body.appendChild(link);
       link.click();
       link.remove();
       URL.revokeObjectURL(url);
+
+      try {
+        window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+      } catch {
+        // ignore
+      }
 
       setSuccess(true);
       onOperationComplete?.();
@@ -1153,6 +1349,18 @@ export default function PdfSigner({
       console.error('Signing error:', err);
       if (err?.isAuthRequired || err?.status === 401) {
         onRequireAuth?.();
+      } else if (err?.status === 402 || err?.code === 'ITEMISED_PAYMENT_REQUIRED') {
+        const job = {
+          operation: err.operation || 'sign',
+          artifactId: err.artifactId ?? artifactId,
+          fileName: downloadName,
+        };
+        try {
+          window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
+        } catch {
+          // ignore
+        }
+        setItemisedModal({ open: true, ...job });
       } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
       } else {
@@ -1173,13 +1381,34 @@ export default function PdfSigner({
       {/* Header */}
       <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200 gap-4 flex-wrap">
         <div>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-xl font-bold text-indigo-600">
               {isEnvelopeMode ? 'Multi-Signer Envelope' : 'Fill & Sign Studio'}
             </h2>
             <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
               {isEnvelopeMode ? 'Tier 6 ECT Act Signing' : 'Tier 2 E-Signature'}
             </span>
+            {!isEnvelopeMode && (
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 border border-slate-200 font-semibold">
+                Envelopes: {envelopeQuota.used}/{envelopeQuota.limit}
+              </span>
+            )}
+            {!isEnvelopeMode && !isPro && (
+              <button
+                type="button"
+                onClick={() =>
+                  setItemisedModal({
+                    open: true,
+                    operation: 'burn_in_redact',
+                    artifactId: createdEnvelope?.id || null,
+                    fileName: fileName || 'document.pdf',
+                  })
+                }
+                className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold hover:bg-amber-100"
+              >
+                R19.99 / download
+              </button>
+            )}
           </div>
           <p className="text-sm text-slate-600">
             {isEnvelopeMode
@@ -1327,7 +1556,7 @@ export default function PdfSigner({
                           onClick={() => toggleEnvelopeDetail(env.id)}
                           className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-white border border-slate-300 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
                         >
-                          <span>{isExpanded ? 'Hide Audit' : 'Audit Trail'}</span>
+                          <span>{isExpanded ? 'Hide Audit' : 'WhatsApp & Audit'}</span>
                           {isExpanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
                         </button>
                       </div>
@@ -1355,21 +1584,100 @@ export default function PdfSigner({
                     </div>
 
                     {isExpanded && (
-                      <div className="pt-2 border-t border-slate-200 text-xs text-slate-600 space-y-1">
+                      <div className="pt-3 border-t border-slate-200 text-xs text-slate-600 space-y-3">
                         {!detail ? (
-                          <p className="text-slate-400">Loading audit events…</p>
-                        ) : (detail.auditEvents || []).length === 0 ? (
-                          <p className="text-slate-400">No audit events recorded yet.</p>
+                          <p className="text-slate-400">Loading recipients &amp; audit events…</p>
                         ) : (
-                          detail.auditEvents.map((ev) => (
-                            <div key={ev.id} className="flex items-center justify-between gap-2">
-                              <span className="font-mono text-[11px] text-slate-700">{ev.event_type}</span>
-                              <span className="text-[11px] text-slate-500">
-                                {ev.meta?.actorEmail ? `${ev.meta.actorEmail} · ` : ''}
-                                {new Date(ev.created_at).toLocaleString()}
-                              </span>
+                          <>
+                            <div className="space-y-2">
+                              <p className="font-semibold text-slate-700">Recipient WhatsApp Controls</p>
+                              {(detail.recipients || []).map((rec) => {
+                                const edit = recipientWaEdits[rec.id] || {
+                                  phone_e164: rec.phone_e164 || '',
+                                  whatsapp_opt_in: Boolean(rec.whatsapp_opt_in),
+                                };
+                                return (
+                                  <div
+                                    key={rec.id}
+                                    className="flex items-center justify-between gap-2 flex-wrap rounded-md bg-white border border-slate-200 p-2"
+                                  >
+                                    <div className="min-w-0">
+                                      <p className="font-medium text-slate-800 truncate">
+                                        {rec.name || rec.email}
+                                      </p>
+                                      <p className="text-[11px] text-slate-500">{rec.email}</p>
+                                    </div>
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                      <input
+                                        type="tel"
+                                        value={edit.phone_e164}
+                                        onChange={(e) =>
+                                          setRecipientWaEdits((prev) => ({
+                                            ...prev,
+                                            [rec.id]: { ...edit, phone_e164: e.target.value },
+                                          }))
+                                        }
+                                        placeholder="+27821234567"
+                                        className="w-36 px-2 py-1 border border-slate-300 rounded text-xs"
+                                      />
+                                      <label className="inline-flex items-center gap-1 text-[11px] text-slate-700">
+                                        <input
+                                          type="checkbox"
+                                          checked={Boolean(edit.whatsapp_opt_in)}
+                                          onChange={(e) =>
+                                            setRecipientWaEdits((prev) => ({
+                                              ...prev,
+                                              [rec.id]: { ...edit, whatsapp_opt_in: e.target.checked },
+                                            }))
+                                          }
+                                        />
+                                        Opt-in
+                                      </label>
+                                      <button
+                                        type="button"
+                                        disabled={waBusyKey === `save:${rec.id}`}
+                                        onClick={() => handleSaveRecipientWhatsApp(env.id, rec.id)}
+                                        className="px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 font-medium disabled:opacity-50"
+                                      >
+                                        Save
+                                      </button>
+                                      <button
+                                        type="button"
+                                        disabled={waBusyKey === `resend:${rec.id}`}
+                                        onClick={() => handleResendWhatsApp(env.id, rec.id)}
+                                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 font-medium disabled:opacity-50"
+                                      >
+                                        <MessageSquare className="w-3 h-3" />
+                                        Resend WhatsApp
+                                      </button>
+                                    </div>
+                                    {waFeedback[rec.id] && (
+                                      <p className="w-full text-[11px] text-indigo-700">
+                                        {waFeedback[rec.id]}
+                                      </p>
+                                    )}
+                                  </div>
+                                );
+                              })}
                             </div>
-                          ))
+
+                            <div className="space-y-1">
+                              <p className="font-semibold text-slate-700">Audit Events</p>
+                              {(detail.auditEvents || []).length === 0 ? (
+                                <p className="text-slate-400">No audit events recorded yet.</p>
+                              ) : (
+                                detail.auditEvents.map((ev) => (
+                                  <div key={ev.id} className="flex items-center justify-between gap-2">
+                                    <span className="font-mono text-[11px] text-slate-700">{ev.event_type}</span>
+                                    <span className="text-[11px] text-slate-500">
+                                      {ev.meta?.actorEmail ? `${ev.meta.actorEmail} · ` : ''}
+                                      {new Date(ev.created_at).toLocaleString()}
+                                    </span>
+                                  </div>
+                                ))
+                              )}
+                            </div>
+                          </>
                         )}
                       </div>
                     )}
@@ -1381,6 +1689,150 @@ export default function PdfSigner({
         </div>
       )}
 
+      {/* Multi-Sign Envelope Builder */}
+      {!isEnvelopeMode && builderOpen && pdfBytes && (
+        <div className="w-full mb-6 bg-white p-4 rounded-xl border border-indigo-200 shadow-sm space-y-4">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-700">
+              Create Multi-Signer Envelope
+            </h3>
+            <button
+              type="button"
+              onClick={addRecipient}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition"
+            >
+              <Plus className="w-3.5 h-3.5" /> Add Recipient
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
+            <label className="flex flex-col gap-1 text-slate-600 font-medium">
+              Envelope Title
+              <input
+                type="text"
+                value={envelopeTitle}
+                onChange={(e) => setEnvelopeTitle(e.target.value)}
+                placeholder="e.g. Service Agreement"
+                className="px-3 py-2 border border-slate-300 rounded-lg text-slate-800 bg-white"
+              />
+            </label>
+            <label className="flex flex-col gap-1 text-slate-600 font-medium">
+              Routing Mode
+              <select
+                value={routingMode}
+                onChange={(e) => setRoutingMode(e.target.value)}
+                className="px-3 py-2 border border-slate-300 rounded-lg text-slate-800 bg-white"
+              >
+                <option value="sequential">Sequential (ordered turns)</option>
+                <option value="parallel">Parallel (all at once)</option>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-slate-600 font-medium">
+              Expires At (optional)
+              <input
+                type="datetime-local"
+                value={expiresAt}
+                onChange={(e) => setExpiresAt(e.target.value)}
+                className="px-3 py-2 border border-slate-300 rounded-lg text-slate-800 bg-white"
+              />
+            </label>
+          </div>
+
+          <div className="space-y-2">
+            {recipients.map((rec, idx) => (
+              <div
+                key={idx}
+                className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs"
+              >
+                <input
+                  type="text"
+                  value={rec.name}
+                  onChange={(e) => updateRecipient(idx, { name: e.target.value })}
+                  placeholder="Recipient name"
+                  className="sm:col-span-2 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
+                />
+                <input
+                  type="email"
+                  value={rec.email}
+                  onChange={(e) => updateRecipient(idx, { email: e.target.value })}
+                  placeholder="email@example.com"
+                  className="sm:col-span-3 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
+                />
+                <input
+                  type="tel"
+                  value={rec.phone_e164}
+                  onChange={(e) => updateRecipient(idx, { phone_e164: e.target.value })}
+                  placeholder="+27821234567"
+                  className="sm:col-span-2 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
+                />
+                <label className="sm:col-span-2 inline-flex items-center gap-1.5 px-2 py-1 text-[11px] text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(rec.whatsapp_opt_in)}
+                    onChange={(e) => updateRecipient(idx, { whatsapp_opt_in: e.target.checked })}
+                  />
+                  WhatsApp opt-in
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={rec.routing_order}
+                  onChange={(e) =>
+                    updateRecipient(idx, { routing_order: Math.max(1, Number(e.target.value) || 1) })
+                  }
+                  title="Routing order"
+                  className="sm:col-span-2 px-2 py-1.5 bg-white border border-slate-300 rounded-md"
+                />
+                <button
+                  type="button"
+                  onClick={() => removeRecipient(idx)}
+                  disabled={recipients.length <= 1}
+                  aria-label="Remove recipient"
+                  className="sm:col-span-1 flex items-center justify-center p-1.5 text-slate-500 hover:text-rose-600 disabled:opacity-40"
+                >
+                  <Trash2 className="w-4 h-4" />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="flex items-center justify-between gap-3 flex-wrap pt-2 border-t border-slate-100">
+            <span className="text-xs text-slate-500">
+              Uploads source.pdf, WhatsApp opt-ins, and per-recipient coordinates via /api/envelopes.
+            </span>
+            <button
+              type="button"
+              disabled={creatingEnvelope}
+              onClick={handleCreateEnvelope}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold transition"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{creatingEnvelope ? 'Dispatching...' : 'Create & Send Envelope'}</span>
+            </button>
+          </div>
+
+          {createdEnvelope && (
+            <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold">
+                  Envelope created: {createdEnvelope.id || createdEnvelope.envelope_id || 'OK'}
+                </span>
+                {createdEnvelope.id && (
+                  <button
+                    type="button"
+                    onClick={() => navigator.clipboard?.writeText(String(createdEnvelope.id))}
+                    className="inline-flex items-center gap-1 text-emerald-800 hover:underline"
+                  >
+                    <Copy className="w-3 h-3" /> Copy ID
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Workspace Body */}
       {envelopeLoading ? (
         <div className="w-full p-8 text-center text-sm text-slate-600 bg-white rounded-xl border border-slate-200">
           Verifying signing link…
@@ -1420,7 +1872,7 @@ export default function PdfSigner({
             <p className="text-sm text-slate-600">
               {envelopeLinkState.can_download
                 ? 'All required parties have completed this envelope. You can download the finalized copy below.'
-                : 'Check your email for the finalized copy once all remaining signatories finish.'}
+                : 'Check your email or WhatsApp for the finalized copy once all remaining signatories finish.'}
             </p>
             {linkDownloadError && (
               <p className="text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-md px-3 py-2">
@@ -1511,141 +1963,6 @@ export default function PdfSigner({
             <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700 flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>{activeError}</span>
-            </div>
-          )}
-
-          {/* Multi-Sign Envelope Builder */}
-          {!isEnvelopeMode && builderOpen && (
-            <div className="bg-white p-4 rounded-xl border border-indigo-200 shadow-sm space-y-4">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-indigo-700">
-                  Create Multi-Signer Envelope
-                </h3>
-                <button
-                  type="button"
-                  onClick={addRecipient}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 rounded-lg hover:bg-indigo-100 transition"
-                >
-                  <Plus className="w-3.5 h-3.5" /> Add Recipient
-                </button>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                <label className="flex flex-col gap-1 text-slate-600 font-medium">
-                  Envelope Title
-                  <input
-                    type="text"
-                    value={envelopeTitle}
-                    onChange={(e) => setEnvelopeTitle(e.target.value)}
-                    placeholder="e.g. Service Agreement"
-                    className="px-3 py-2 border border-slate-300 rounded-lg text-slate-800 bg-white"
-                  />
-                </label>
-                <label className="flex flex-col gap-1 text-slate-600 font-medium">
-                  Routing Mode
-                  <select
-                    value={routingMode}
-                    onChange={(e) => setRoutingMode(e.target.value)}
-                    className="px-3 py-2 border border-slate-300 rounded-lg text-slate-800 bg-white"
-                  >
-                    <option value="sequential">Sequential (ordered turns)</option>
-                    <option value="parallel">Parallel (all at once)</option>
-                  </select>
-                </label>
-                <label className="flex flex-col gap-1 text-slate-600 font-medium">
-                  Expires At (optional)
-                  <input
-                    type="datetime-local"
-                    value={expiresAt}
-                    onChange={(e) => setExpiresAt(e.target.value)}
-                    className="px-3 py-2 border border-slate-300 rounded-lg text-slate-800 bg-white"
-                  />
-                </label>
-              </div>
-
-              <div className="space-y-2">
-                {recipients.map((rec, idx) => (
-                  <div
-                    key={idx}
-                    className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center p-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs"
-                  >
-                    <input
-                      type="text"
-                      value={rec.name}
-                      onChange={(e) => updateRecipient(idx, { name: e.target.value })}
-                      placeholder="Recipient name"
-                      className="sm:col-span-3 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
-                    />
-                    <input
-                      type="email"
-                      value={rec.email}
-                      onChange={(e) => updateRecipient(idx, { email: e.target.value })}
-                      placeholder="email@example.com"
-                      className="sm:col-span-4 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
-                    />
-                    <input
-                      type="text"
-                      value={rec.role_name}
-                      onChange={(e) => updateRecipient(idx, { role_name: e.target.value })}
-                      placeholder="Role (signer)"
-                      className="sm:col-span-2 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
-                    />
-                    <input
-                      type="number"
-                      min={1}
-                      value={rec.routing_order}
-                      onChange={(e) =>
-                        updateRecipient(idx, { routing_order: Math.max(1, Number(e.target.value) || 1) })
-                      }
-                      title="Routing order"
-                      className="sm:col-span-2 px-2.5 py-1.5 bg-white border border-slate-300 rounded-md"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => removeRecipient(idx)}
-                      disabled={recipients.length <= 1}
-                      aria-label="Remove recipient"
-                      className="sm:col-span-1 flex items-center justify-center p-1.5 text-slate-500 hover:text-rose-600 disabled:opacity-40"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              <div className="flex items-center justify-between gap-3 flex-wrap pt-2 border-t border-slate-100">
-                <span className="text-xs text-slate-500">
-                  Uploads `source.pdf` + per-recipient pinned coordinates via `/api/envelopes`.
-                </span>
-                <button
-                  type="button"
-                  disabled={creatingEnvelope}
-                  onClick={handleCreateEnvelope}
-                  className="inline-flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white rounded-lg text-xs font-semibold transition"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>{creatingEnvelope ? 'Dispatching...' : 'Create & Send Envelope'}</span>
-                </button>
-              </div>
-
-              {createdEnvelope && (
-                <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 space-y-1">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-semibold">
-                      Envelope created: {createdEnvelope.id || createdEnvelope.envelope_id || 'OK'}
-                    </span>
-                    {createdEnvelope.id && (
-                      <button
-                        type="button"
-                        onClick={() => navigator.clipboard?.writeText(String(createdEnvelope.id))}
-                        className="inline-flex items-center gap-1 text-emerald-800 hover:underline"
-                      >
-                        <Copy className="w-3 h-3" /> Copy ID
-                      </button>
-                    )}
-                  </div>
-                </div>
-              )}
             </div>
           )}
 
@@ -1974,7 +2291,7 @@ export default function PdfSigner({
               <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
                 {isEnvelopeMode ? 'Assigned Envelope Fields' : 'Fill Form & Text Fields'}
               </h3>
-              {!isEnvelopeMode && tier === 'free' && (
+              {!isEnvelopeMode && !isPro && (
                 <span className="inline-flex items-center gap-1 text-[11px] text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-full font-medium">
                   <Lock className="w-3 h-3" /> Pro unlocks multi-field &amp; audit trail
                 </span>
@@ -2106,6 +2423,20 @@ export default function PdfSigner({
           </div>
         </div>
       )}
+
+      <ItemisedDownloadModal
+        isOpen={itemisedModal.open}
+        onClose={() => setItemisedModal((prev) => ({ ...prev, open: false }))}
+        operation={itemisedModal.operation}
+        artifactId={itemisedModal.artifactId}
+        fileName={itemisedModal.fileName}
+        apiBaseUrl={API_BASE}
+        authToken={authToken}
+        onUpgradeToPro={() => {
+          setItemisedModal((prev) => ({ ...prev, open: false }));
+          onOpenProCheckout?.();
+        }}
+      />
     </div>
   );
 }

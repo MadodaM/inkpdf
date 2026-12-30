@@ -7,20 +7,56 @@ import {
   CheckCircle2,
   ArrowUp,
   ArrowDown,
+  AlertCircle,
 } from 'lucide-react';
 import { mergePDFs } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
+import ItemisedDownloadModal from './ItemisedDownloadModal.jsx';
+
+const RAW_API_BASE = (import.meta.env?.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const API_BASE =
+  RAW_API_BASE ||
+  (typeof window !== 'undefined' && window.location.hostname === 'inkpdf.co'
+    ? 'https://api.inkpdf.co'
+    : '');
+
+const PENDING_ITEMISED_KEY = 'inkpdf_pending_itemised_job';
+
+function resolveAuthToken(explicitToken) {
+  if (explicitToken) return String(explicitToken);
+  if (typeof window === 'undefined') return '';
+  for (const key of ['inkpdf_token', 'auth_token', 'token', 'access_token']) {
+    const val = window.localStorage?.getItem(key);
+    if (val) return val;
+  }
+  return '';
+}
 
 export default function PdfMerger({
   initialFile = null,
+  authToken: propAuthToken = '',
+  tier = 'free',
   onOperationComplete,
   onQuotaExceeded,
   onRequireAuth,
+  onOpenProCheckout,
 }) {
+  const authToken = resolveAuthToken(propAuthToken);
+  const isPro = tier === 'pro';
+
   const [files, setFiles] = useState([]);
   const [merging, setMerging] = useState(false);
   const [success, setSuccess] = useState(false);
+  const [actionError, setActionError] = useState('');
+  const [itemisedModal, setItemisedModal] = useState({
+    open: false,
+    operation: 'merge',
+    artifactId: null,
+    fileName: 'InkPDF-Merged.pdf',
+  });
+
   const lastInjectedRef = useRef(null);
+  const retryGuardRef = useRef(false);
 
   useEffect(() => {
     if (!initialFile || initialFile.type !== 'application/pdf') return;
@@ -34,7 +70,84 @@ export default function PdfMerger({
       return alreadyPresent ? prev : [initialFile, ...prev];
     });
     setSuccess(false);
+    setActionError('');
   }, [initialFile]);
+
+  // Post-checkout return for R19.99 itemised merge download
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const checkoutState = url.searchParams.get('checkout');
+    if (checkoutState !== 'itemised_success' && checkoutState !== 'itemised_cancelled') {
+      return;
+    }
+
+    const opFromQuery = url.searchParams.get('op');
+    if (opFromQuery && opFromQuery !== 'merge') return;
+
+    url.searchParams.delete('checkout');
+    url.searchParams.delete('op');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+
+    if (checkoutState === 'itemised_cancelled') {
+      setActionError('Itemised R19.99 download checkout was cancelled.');
+      return;
+    }
+
+    if (retryGuardRef.current) return;
+    retryGuardRef.current = true;
+
+    let pending = null;
+    try {
+      pending = JSON.parse(window.sessionStorage?.getItem(PENDING_ITEMISED_KEY) || 'null');
+    } catch {
+      pending = null;
+    }
+
+    const operation = pending?.operation || opFromQuery || 'merge';
+    if (operation !== 'merge') return;
+
+    const artifactId = pending?.artifactId || null;
+    const targetName = pending?.fileName || 'InkPDF-Merged.pdf';
+
+    fetch(`${API_BASE}/api/downloads/redeem`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
+      body: JSON.stringify({ operation, artifactId }),
+    })
+      .then(async (res) => {
+        if (res.status === 402) {
+          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
+          return;
+        }
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          throw new Error(data.error || 'Could not redeem download entitlement.');
+        }
+        const blob = await res.blob();
+        const objectUrl = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = objectUrl;
+        link.download = targetName;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+        try {
+          window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+        } catch {
+          // ignore
+        }
+        setSuccess(true);
+        onOperationComplete?.();
+      })
+      .catch((err) => {
+        setActionError(err.message || 'Unable to complete itemised download.');
+      });
+  }, [authToken, onOperationComplete]);
 
   const handleFilesSelected = (e) => {
     const selectedFiles = Array.from(e.target.files || []).filter(
@@ -43,6 +156,7 @@ export default function PdfMerger({
     if (selectedFiles.length > 0) {
       setFiles((prev) => [...prev, ...selectedFiles]);
       setSuccess(false);
+      setActionError('');
     }
     e.target.value = '';
   };
@@ -64,14 +178,36 @@ export default function PdfMerger({
     setSuccess(false);
   };
 
+  const openItemisedCheckout = (err = {}) => {
+    const job = {
+      operation: err.operation || 'merge',
+      artifactId: err.artifactId ?? null,
+      fileName: 'InkPDF-Merged.pdf',
+    };
+    try {
+      window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
+    } catch {
+      // ignore
+    }
+    setItemisedModal({ open: true, ...job });
+  };
+
   const handleMergeAction = async () => {
     if (files.length < 2 || merging) return;
 
     setMerging(true);
     setSuccess(false);
+    setActionError('');
 
     try {
-      await trackPdfOperation('merge');
+      const usageRes = await trackPdfOperation('merge', { token: authToken }).catch((e) => e);
+      if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
+        openItemisedCheckout(usageRes);
+        return;
+      }
+      if (usageRes instanceof Error) {
+        throw usageRes;
+      }
 
       const mergedBytes = await mergePDFs(files);
 
@@ -85,16 +221,24 @@ export default function PdfMerger({
       link.remove();
       URL.revokeObjectURL(url);
 
+      try {
+        window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+      } catch {
+        // ignore
+      }
+
       setSuccess(true);
       onOperationComplete?.();
     } catch (err) {
       console.error('Merge error:', err);
       if (err?.isAuthRequired || err?.status === 401) {
         onRequireAuth?.();
+      } else if (err?.status === 402 || err?.code === 'ITEMISED_PAYMENT_REQUIRED') {
+        openItemisedCheckout(err);
       } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
       } else {
-        alert(err.message || 'Failed to merge PDF files.');
+        setActionError(err.message || 'Failed to merge PDF files.');
       }
     } finally {
       setMerging(false);
@@ -105,7 +249,18 @@ export default function PdfMerger({
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
       <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200 gap-4 flex-wrap">
         <div>
-          <h2 className="text-xl font-bold text-indigo-600">Merge PDF Documents</h2>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-xl font-bold text-indigo-600">Merge PDF Documents</h2>
+            {!isPro && (
+              <button
+                type="button"
+                onClick={() => openItemisedCheckout()}
+                className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold hover:bg-amber-100"
+              >
+                R19.99 / download
+              </button>
+            )}
+          </div>
           <p className="text-sm text-slate-600">
             Combine multiple PDF files securely in your browser.
           </p>
@@ -122,6 +277,13 @@ export default function PdfMerger({
           />
         </label>
       </div>
+
+      {actionError && (
+        <div className="w-full mb-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700 flex items-center gap-2">
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{actionError}</span>
+        </div>
+      )}
 
       {files.length === 0 ? (
         <div className="flex flex-col items-center justify-center w-full h-48 border-2 border-dashed border-slate-300 rounded-xl bg-slate-50 text-slate-400 p-6 text-center">
@@ -208,6 +370,20 @@ export default function PdfMerger({
           </button>
         </div>
       )}
+
+      <ItemisedDownloadModal
+        isOpen={itemisedModal.open}
+        onClose={() => setItemisedModal((prev) => ({ ...prev, open: false }))}
+        operation={itemisedModal.operation}
+        artifactId={itemisedModal.artifactId}
+        fileName={itemisedModal.fileName}
+        apiBaseUrl={API_BASE}
+        authToken={authToken}
+        onUpgradeToPro={() => {
+          setItemisedModal((prev) => ({ ...prev, open: false }));
+          onOpenProCheckout?.();
+        }}
+      />
     </div>
   );
 }
