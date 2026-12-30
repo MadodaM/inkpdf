@@ -58,6 +58,7 @@ export default function PdfOcr({
   user,
   authToken: propAuthToken = '',
   isPro = false,
+  hasValidSubscription = false,
   initialFile = null,
   onRequireAuth,
   onOperationComplete,
@@ -93,8 +94,11 @@ export default function PdfOcr({
   const resultBlobRef = useRef(null);
   const retryGuardRef = useRef(false);
 
+  const hasSubscription = Boolean(isPro || hasValidSubscription);
   const hasRedemptionToken = Boolean(redemptionToken);
-  const bypassPageLimit = isPro || hasRedemptionToken;
+  const isOverFreeLimit = typeof pageCount === 'number' && pageCount > FREE_OCR_MAX_PAGES;
+  const requiresPaidOrSubForFile = isOverFreeLimit && !hasSubscription;
+  const canRunWithCurrentEntitlement = !requiresPaidOrSubForFile || hasRedemptionToken;
 
   const clearRedemptionToken = useCallback(() => {
     setRedemptionToken('');
@@ -228,13 +232,7 @@ export default function PdfOcr({
         doc = await pdfjsLib.getDocument({ data: inspectBytes }).promise;
         if (!cancelled) {
           setPageCount(doc.numPages);
-          if (!bypassPageLimit && doc.numPages > FREE_OCR_MAX_PAGES) {
-            setError(
-              `Free-tier browser OCR is limited to ${FREE_OCR_MAX_PAGES} pages per run (this file has ${doc.numPages} pages). Redeem an R19.99 itemised download, upgrade to Pro (R150/mo) for unlimited pages, or split up to ${FREE_OCR_MAX_PAGES} pages first.`
-            );
-          } else {
-            setError('');
-          }
+          setError('');
         }
       } catch {
         if (!cancelled) {
@@ -251,7 +249,7 @@ export default function PdfOcr({
     return () => {
       cancelled = true;
     };
-  }, [file, bypassPageLimit]);
+  }, [file]);
 
   useEffect(() => {
     activeUrlRef.current = resultUrl;
@@ -266,8 +264,10 @@ export default function PdfOcr({
     };
   }, []);
 
-  const authorizeFreeOcr = async () => {
-    if (isPro) {
+  const authorizeOcrRun = async (totalPages) => {
+    const needsPaidOrSub = totalPages > FREE_OCR_MAX_PAGES && !hasSubscription;
+
+    if (hasSubscription) {
       return { allowed: true };
     }
 
@@ -276,9 +276,15 @@ export default function PdfOcr({
       return { allowed: false };
     }
 
+    // Over 10 pages without an active subscription requires an R19.99 itemised redemption token
+    if (needsPaidOrSub && !redemptionToken) {
+      openItemisedCheckout();
+      return { allowed: false };
+    }
+
     const usageRes = await trackPdfOperation(OPERATION, {
       token: authToken,
-      redemptionToken: redemptionToken || undefined,
+      redemptionToken: needsPaidOrSub ? redemptionToken : redemptionToken || undefined,
     }).catch((e) => e);
 
     if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
@@ -336,14 +342,7 @@ export default function PdfOcr({
       const totalPages = pdfJsDoc.numPages;
       setPageCount(totalPages);
 
-      if (!bypassPageLimit && totalPages > FREE_OCR_MAX_PAGES) {
-        setError(
-          `Free-tier browser OCR supports up to ${FREE_OCR_MAX_PAGES} pages per run. This PDF has ${totalPages} pages—redeem an R19.99 itemised download, upgrade to Pro (R150/mo) for unlimited pages, or select a document with ${FREE_OCR_MAX_PAGES} pages or fewer.`
-        );
-        return;
-      }
-
-      const { allowed } = await authorizeFreeOcr();
+      const { allowed } = await authorizeOcrRun(totalPages);
       if (!allowed) return;
 
       setRunning(true);
@@ -487,9 +486,6 @@ export default function PdfOcr({
     ? `${file.name.replace(/\.pdf$/i, '')}-searchable.pdf`
     : 'searchable-document.pdf';
 
-  const exceedsPageLimit =
-    !bypassPageLimit && typeof pageCount === 'number' && pageCount > FREE_OCR_MAX_PAGES;
-
   return (
     <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -500,15 +496,15 @@ export default function PdfOcr({
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-lg font-bold text-slate-900">
-                OCR Searchable PDF {isPro ? '(Pro Unlimited)' : '(Free Tier)'}
+                OCR Searchable PDF {hasSubscription ? '(Subscription Active)' : '(Free ≤10 Pages)'}
               </h2>
-              {!isPro && (
+              {!hasSubscription && (
                 <button
                   type="button"
                   onClick={() => openItemisedCheckout()}
                   className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold hover:bg-amber-100"
                 >
-                  R19.99 / download
+                  R19.99 (&gt;10 pages)
                 </button>
               )}
             </div>
@@ -517,36 +513,38 @@ export default function PdfOcr({
             </p>
           </div>
         </div>
-        {isPro ? (
+        {hasSubscription ? (
           <span className="inline-flex items-center gap-1 text-xs px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
             <Sparkles className="w-3.5 h-3.5" />
-            <span>Pro • Unlimited pages & ops</span>
+            <span>Active Subscription • Unlimited pages</span>
           </span>
         ) : (
           <span className="text-xs px-2.5 py-1 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 font-semibold">
-            Free • Max {FREE_OCR_MAX_PAGES} pages • 3 ops / 24h
+            Free ≤ {FREE_OCR_MAX_PAGES} pages • R19.99 &gt; {FREE_OCR_MAX_PAGES} pages
           </span>
         )}
       </div>
 
-      {/* Free-Tier Browser OCR Warning (Shown to Free Users Without Redemption Token) */}
-      {!bypassPageLimit && (
+      {/* Pricing rule notice for users without an active subscription */}
+      {!hasSubscription && (
         <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50/80 border border-amber-200 text-xs text-amber-900">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
           <div className="space-y-0.5">
-            <p className="font-semibold">Free-Tier Browser OCR Limit: Up to {FREE_OCR_MAX_PAGES} pages per run</p>
+            <p className="font-semibold">
+              {requiresPaidOrSubForFile
+                ? `This PDF has ${pageCount} pages (> ${FREE_OCR_MAX_PAGES}) — R19.99 or a valid subscription is required`
+                : `Free up to ${FREE_OCR_MAX_PAGES} pages • R19.99 or valid subscription above ${FREE_OCR_MAX_PAGES} pages`}
+            </p>
             <p className="text-amber-800 leading-relaxed">
-              OCR runs locally in your browser using WebAssembly and canvas rendering. Keep scans to{' '}
-              <strong>{FREE_OCR_MAX_PAGES} pages or fewer</strong> on Free to avoid high browser memory usage, redeem an R19.99 itemised download, or upgrade to Pro (R150/mo) for unlimited pages and operations.
+              PDFs of {FREE_OCR_MAX_PAGES} pages or fewer are free (subject to quota). Over {FREE_OCR_MAX_PAGES} pages requires a valid subscription or a one-time R19.99 itemised unlock.
             </p>
           </div>
         </div>
       )}
 
-      {hasRedemptionToken && !isPro && (
+      {hasRedemptionToken && !hasSubscription && (
         <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
-          Payment confirmed! The {FREE_OCR_MAX_PAGES}-page cap is unlocked for this run. Select your PDF (if cleared after checkout) and click{' '}
-          <strong>Run OCR &amp; Make Searchable</strong>.
+          R19.99 entitlement confirmed! Click <strong>Run OCR &amp; Make Searchable</strong> to process this document.
         </div>
       )}
 
@@ -587,15 +585,25 @@ export default function PdfOcr({
         <button
           type="button"
           onClick={handleRunOcr}
-          disabled={running || !file || exceedsPageLimit}
+          disabled={running || !file}
           className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-semibold transition"
         >
           {running
             ? `Processing (${progress.percent}%)...`
-            : exceedsPageLimit
-              ? `Exceeds ${FREE_OCR_MAX_PAGES}-Page Limit`
+            : !canRunWithCurrentEntitlement
+              ? 'Pay R19.99 / Subscribe to OCR'
               : 'Run OCR & Make Searchable'}
         </button>
+
+        {requiresPaidOrSubForFile && !hasRedemptionToken && (
+          <button
+            type="button"
+            onClick={() => openItemisedCheckout()}
+            className="px-3.5 py-2.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-white text-xs font-semibold transition"
+          >
+            Unlock R19.99
+          </button>
+        )}
 
         {resultUrl && (
           <a
