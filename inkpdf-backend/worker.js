@@ -3580,92 +3580,110 @@ app.post('/api/webhooks/yoco', async (c) => {
       [eventId, eventType]
     );
 
-    let receiptPayload = null;
-    if (
-      userId &&
-      (eventType === 'payment.succeeded' || eventType === 'checkout.succeeded')
-    ) {
-      const payloadObj = event?.payload || {};
-      const transactionId = String(
-        payloadObj?.id || payloadObj?.paymentId || payloadObj?.checkoutId || eventId
-      );
-      const isItemised = metadata?.kind === 'itemised_download';
-      const defaultAmount = isItemised ? ITEMISED_PRICE_CENTS : PRO_SUBSCRIPTION_CENTS;
-      const invoiceReference = String(
-        metadata?.invoiceReference ||
-          payloadObj?.metadata?.invoiceReference ||
-          `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${eventId.slice(-6).toUpperCase()}`
-      );
-      const rawAmount = Number(payloadObj?.amount ?? defaultAmount);
-      const amountCents = Number.isFinite(rawAmount) ? Math.round(rawAmount) : defaultAmount;
-      const currency = String(payloadObj?.currency || metadata?.currency || 'ZAR').toUpperCase();
-      const planName = isItemised
-        ? `Itemised Download (${metadata?.operation || 'merge'})`
-        : 'InkPDF Pro (Monthly)';
-      const amountZar = `R${(amountCents / 100).toFixed(2)}`;
+const payloadObj = event?.payload || event?.data || {};
+    const metadata =
+      payloadObj?.metadata ||
+      payloadObj?.checkout?.metadata ||
+      event?.metadata ||
+      {};
+    const userId = metadata.userId || metadata.user_id || payloadObj?.userId || null;
 
-      if (isItemised) {
-        const operation = String(metadata?.operation || 'merge').trim();
-        const artifactId = metadata?.artifactId ? String(metadata.artifactId).trim() : null;
+    const isSuccessEvent = [
+      'payment.succeeded',
+      'checkout.succeeded',
+      'checkout.completed',
+      'payment.completed',
+    ].includes(eventType);
 
-        await client.query(
-          `INSERT INTO download_entitlements (
-             user_id, operation, artifact_id, provider_ref, amount_cents, currency, expires_at
-           )
-           VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '24 hours')`,
-          [userId, operation, artifactId, transactionId, amountCents, currency]
-        );
-      } else {
-        // Append 30 days to current_period_end if still active; if expired/null, start 30 days from NOW()
-        await client.query(
-          `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
-           VALUES ($1, 'pro', 'active', NOW() + INTERVAL '30 days', NOW())
-           ON CONFLICT (user_id)
-           DO UPDATE SET
-             plan_type = 'pro',
-             status = 'active',
-             current_period_end = GREATEST(
-               COALESCE(subscriptions.current_period_end, NOW()),
-               NOW()
-             ) + INTERVAL '30 days'`,
-          [userId]
-        );
-      }
-
-      const userRes = await client.query(
-        'SELECT email FROM users WHERE id = $1 LIMIT 1',
-        [userId]
-      );
-      const recipientEmail = String(metadata?.email || userRes.rows[0]?.email || '').trim();
-
-      await client.query(
-        `INSERT INTO billing_invoices (
-           user_id, invoice_reference, transaction_id, amount_cents, currency, plan_name, status, issued_at
-         )
-         VALUES ($1, $2, $3, $4, $5, $6, 'paid', NOW())
-         ON CONFLICT (transaction_id)
-         DO UPDATE SET
-           user_id = EXCLUDED.user_id,
-           invoice_reference = COALESCE(billing_invoices.invoice_reference, EXCLUDED.invoice_reference),
-           amount_cents = EXCLUDED.amount_cents,
-           currency = EXCLUDED.currency,
-           plan_name = EXCLUDED.plan_name,
-           status = 'paid',
-           issued_at = COALESCE(billing_invoices.issued_at, NOW())`,
-        [userId, invoiceReference, transactionId, amountCents, currency, planName]
-      );
-
-      if (recipientEmail) {
-        receiptPayload = {
-          toEmail: recipientEmail,
-          transactionId,
-          reference: invoiceReference,
-          amountZar,
-          planName,
-        };
-      }
+    if (!isSuccessEvent || !userId) {
+      console.warn('Yoco webhook ignored (event/userId mismatch):', {
+        eventId,
+        eventType,
+        hasUserId: Boolean(userId),
+        metadataKeys: Object.keys(metadata || {}),
+      });
+      await client.query('COMMIT');
+      return c.json({ received: true, ignored: true });
     }
 
+    let receiptPayload = null;
+    const transactionId = String(
+      payloadObj?.id || payloadObj?.paymentId || payloadObj?.checkoutId || eventId
+    );
+    const isItemised = metadata?.kind === 'itemised_download';
+    const defaultAmount = isItemised ? ITEMISED_PRICE_CENTS : PRO_SUBSCRIPTION_CENTS;
+    const invoiceReference = String(
+      metadata?.invoiceReference ||
+        metadata?.invoice_reference ||
+        `INV-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${eventId.slice(-6).toUpperCase()}`
+    );
+    const rawAmount = Number(payloadObj?.amount ?? defaultAmount);
+    const amountCents = Number.isFinite(rawAmount) ? Math.round(rawAmount) : defaultAmount;
+    const currency = String(payloadObj?.currency || metadata?.currency || 'ZAR').toUpperCase();
+    const planName = isItemised
+      ? `Itemised Download (${metadata?.operation || 'merge'})`
+      : 'InkPDF Pro (Monthly)';
+    const amountZar = `R${(amountCents / 100).toFixed(2)}`;
+
+    if (isItemised) {
+      const operation = String(metadata?.operation || 'merge').trim();
+      const artifactId = metadata?.artifactId ? String(metadata.artifactId).trim() : null;
+
+      await client.query(
+        `INSERT INTO download_entitlements (
+           user_id, operation, artifact_id, provider_ref, amount_cents, currency, expires_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '24 hours')`,
+        [userId, operation, artifactId, transactionId, amountCents, currency]
+      );
+    } else {
+      await client.query(
+        `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
+         VALUES ($1, 'pro', 'active', NOW() + INTERVAL '30 days', NOW())
+         ON CONFLICT (user_id)
+         DO UPDATE SET
+           plan_type = 'pro',
+           status = 'active',
+           current_period_end = GREATEST(
+             COALESCE(subscriptions.current_period_end, NOW()),
+             NOW()
+           ) + INTERVAL '30 days'`,
+        [userId]
+      );
+    }
+
+    const userRes = await client.query(
+      'SELECT email FROM users WHERE id = $1 LIMIT 1',
+      [userId]
+    );
+    const recipientEmail = String(metadata?.email || userRes.rows[0]?.email || '').trim();
+
+    await client.query(
+      `INSERT INTO billing_invoices (
+         user_id, invoice_reference, transaction_id, amount_cents, currency, plan_name, status, issued_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, 'paid', NOW())
+       ON CONFLICT (transaction_id)
+       DO UPDATE SET
+         user_id = EXCLUDED.user_id,
+         invoice_reference = COALESCE(billing_invoices.invoice_reference, EXCLUDED.invoice_reference),
+         amount_cents = EXCLUDED.amount_cents,
+         currency = EXCLUDED.currency,
+         plan_name = EXCLUDED.plan_name,
+         status = 'paid',
+         issued_at = COALESCE(billing_invoices.issued_at, NOW())`,
+      [userId, invoiceReference, transactionId, amountCents, currency, planName]
+    );
+
+    if (recipientEmail) {
+      receiptPayload = {
+        toEmail: recipientEmail,
+        transactionId,
+        reference: invoiceReference,
+        amountZar,
+        planName,
+      };
+    }
     await client.query('COMMIT');
 
     if (receiptPayload) {
