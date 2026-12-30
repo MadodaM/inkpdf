@@ -4,6 +4,8 @@ import { PDFDocument } from "pdf-lib";
 import JSZip from "jszip";
 import mammoth from "mammoth";
 import * as XLSX from "xlsx";
+import { trackPdfOperation } from "../utils/usageTracker";
+import ItemisedDownloadModal from "./ItemisedDownloadModal.jsx";
 
 if (
   pdfjsLib.GlobalWorkerOptions &&
@@ -15,11 +17,20 @@ if (
   ).toString();
 }
 
-const API_BASE = import.meta.env.VITE_API_URL || "https://inkpdf-api.madoda.workers.dev";
+const RAW_API_BASE = (import.meta.env?.VITE_API_URL || "").trim().replace(/\/+$/, "");
+const API_BASE =
+  RAW_API_BASE ||
+  (typeof window !== "undefined" && window.location.hostname === "inkpdf.co"
+    ? "https://api.inkpdf.co"
+    : "https://inkpdf-api.madoda.workers.dev");
+
+const PENDING_ITEMISED_PREFIX = "inkpdf_pending_itemised_job_";
+const REDEMPTION_TOKEN_PREFIX = "inkpdf_itemised_redemption_token_";
 
 const CONVERSION_MODES = [
   {
     id: "img-to-pdf",
+    operation: "convert_img_to_pdf",
     label: "Images → PDF",
     badge: "Client-Side",
     accept: "image/jpeg,image/png,image/webp,.jpg,.jpeg,.png,.webp",
@@ -29,6 +40,7 @@ const CONVERSION_MODES = [
   },
   {
     id: "pdf-to-img",
+    operation: "convert_pdf_to_img",
     label: "PDF → Images (JPG/PNG)",
     badge: "Client-Side",
     accept: "application/pdf,.pdf",
@@ -38,6 +50,7 @@ const CONVERSION_MODES = [
   },
   {
     id: "office-to-pdf",
+    operation: "convert_office_to_pdf",
     label: "Word / Excel → PDF",
     badge: "Client-Side",
     accept: ".docx,.xlsx,.xls,.csv,.txt,.md",
@@ -47,6 +60,7 @@ const CONVERSION_MODES = [
   },
   {
     id: "url-to-pdf",
+    operation: "url_to_pdf",
     label: "Web Page → PDF",
     badge: "Cloud Render",
     accept: "",
@@ -56,6 +70,7 @@ const CONVERSION_MODES = [
   },
   {
     id: "pdf-to-office",
+    operation: "pdf_to_office",
     label: "PDF → Word / Excel / PPTX",
     badge: "Pro Engine",
     accept: "application/pdf,.pdf",
@@ -65,15 +80,28 @@ const CONVERSION_MODES = [
   },
 ];
 
-function triggerBrowserDownload(blob, filename) {
-  const url = URL.createObjectURL(blob);
+function resolveAuthToken(explicitToken) {
+  if (explicitToken) return String(explicitToken);
+  if (typeof window === "undefined") return "";
+  for (const key of ["inkpdf_token", "auth_token", "token", "access_token"]) {
+    const val = window.localStorage?.getItem(key);
+    if (val) return val;
+  }
+  return "";
+}
+
+function triggerBrowserDownload(blobOrUrl, filename) {
+  const isUrl = typeof blobOrUrl === "string";
+  const url = isUrl ? blobOrUrl : URL.createObjectURL(blobOrUrl);
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 2000);
+  if (!isUrl) {
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+  }
 }
 
 async function imageFileToJpegOrPngBytes(file) {
@@ -83,7 +111,6 @@ async function imageFileToJpegOrPngBytes(file) {
       type: file.type,
     };
   }
-  // Convert WebP or other browser-decodable formats to PNG via canvas
   const bitmap = await createImageBitmap(file);
   const canvas = document.createElement("canvas");
   canvas.width = bitmap.width;
@@ -101,28 +128,118 @@ export default function PdfConverter({
   initialFile = null,
   initialMode = "img-to-pdf",
   user = null,
+  authToken: propAuthToken = "",
   isPro = false,
   maxSizeBytes = 25 * 1024 * 1024,
   onRequireAuth,
   onQuotaExceeded,
+  onOpenProCheckout,
   onOperationComplete,
 }) {
+  const authToken = resolveAuthToken(propAuthToken);
+
   const fileInputRef = useRef(null);
   const lastInitialFileRef = useRef(null);
+  const retryGuardRef = useRef(false);
+  const downloadCopyRef = useRef(null);
 
   const [mode, setMode] = useState(initialMode);
   const [files, setFiles] = useState([]);
   const [pageUrl, setPageUrl] = useState("");
-  const [pageSizePreset, setPageSizePreset] = useState("a4"); // "a4" | "fit"
-  const [imageFormat, setImageFormat] = useState("image/jpeg"); // "image/jpeg" | "image/png"
-  const [targetOfficeFormat, setTargetOfficeFormat] = useState("docx"); // "docx" | "xlsx" | "pptx"
+  const [pageSizePreset, setPageSizePreset] = useState("a4");
+  const [imageFormat, setImageFormat] = useState("image/jpeg");
+  const [targetOfficeFormat, setTargetOfficeFormat] = useState("docx");
   const [isProcessing, setIsProcessing] = useState(false);
   const [progressText, setProgressText] = useState("");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const [downloadCopy, setDownloadCopy] = useState(null);
+  const [redemptionTokens, setRedemptionTokens] = useState(() => {
+    if (typeof window === "undefined") return {};
+    const map = {};
+    for (const cfg of CONVERSION_MODES) {
+      const saved = window.sessionStorage?.getItem(`${REDEMPTION_TOKEN_PREFIX}${cfg.operation}`);
+      if (saved) map[cfg.operation] = saved;
+    }
+    return map;
+  });
+  const [itemisedModal, setItemisedModal] = useState({
+    open: false,
+    operation: "convert_img_to_pdf",
+    artifactId: null,
+    fileName: "converted-inkpdf.pdf",
+  });
 
   const activeConfig =
     CONVERSION_MODES.find((m) => m.id === mode) || CONVERSION_MODES[0];
+  const activeOperation =
+    mode === "pdf-to-office"
+      ? `convert_pdf_to_${targetOfficeFormat}`
+      : activeConfig.operation;
+  const activeRedemptionToken = redemptionTokens[activeOperation] || "";
+
+  useEffect(() => {
+    downloadCopyRef.current = downloadCopy;
+  }, [downloadCopy]);
+
+  useEffect(() => {
+    return () => {
+      if (downloadCopyRef.current?.url) {
+        URL.revokeObjectURL(downloadCopyRef.current.url);
+      }
+    };
+  }, []);
+
+  const replaceDownloadCopy = useCallback((blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    setDownloadCopy((prev) => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return { name: filename, url };
+    });
+    return url;
+  }, []);
+
+  const setOperationRedemptionToken = useCallback((operation, tokenValue) => {
+    setRedemptionTokens((prev) => {
+      const next = { ...prev };
+      if (tokenValue) {
+        next[operation] = tokenValue;
+        try {
+          window.sessionStorage?.setItem(`${REDEMPTION_TOKEN_PREFIX}${operation}`, tokenValue);
+        } catch {
+          // ignore
+        }
+      } else {
+        delete next[operation];
+        try {
+          window.sessionStorage?.removeItem(`${REDEMPTION_TOKEN_PREFIX}${operation}`);
+        } catch {
+          // ignore
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const openItemisedCheckout = useCallback(
+    (operation, err = {}, fallbackName = "converted-inkpdf.pdf") => {
+      const job = {
+        operation: err.operation || operation,
+        artifactId: err.artifactId ?? null,
+        fileName: fallbackName,
+      };
+      try {
+        window.sessionStorage?.setItem(
+          `${PENDING_ITEMISED_PREFIX}${job.operation}`,
+          JSON.stringify(job)
+        );
+      } catch {
+        // ignore
+      }
+      setItemisedModal({ open: true, ...job });
+    },
+    []
+  );
 
   useEffect(() => {
     if (initialMode && CONVERSION_MODES.some((m) => m.id === initialMode)) {
@@ -144,6 +261,89 @@ export default function PdfConverter({
     }
     setFiles([initialFile]);
   }, [initialFile]);
+
+  // Post-checkout return for R19.99 itemised conversion downloads (JSON redemptionToken)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const checkoutState = url.searchParams.get("checkout");
+    if (checkoutState !== "itemised_success" && checkoutState !== "itemised_cancelled") {
+      return;
+    }
+
+    const opFromQuery = url.searchParams.get("op");
+    const matchedCfg = CONVERSION_MODES.find(
+      (cfg) =>
+        cfg.operation === opFromQuery ||
+        (opFromQuery && opFromQuery.startsWith("convert_pdf_to_") && cfg.id === "pdf-to-office")
+    );
+    if (opFromQuery && !matchedCfg) return;
+
+    url.searchParams.delete("checkout");
+    url.searchParams.delete("op");
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+
+    if (checkoutState === "itemised_cancelled") {
+      setError("Itemised R19.99 download checkout was cancelled.");
+      return;
+    }
+
+    if (retryGuardRef.current) return;
+    retryGuardRef.current = true;
+
+    const operation = opFromQuery || activeConfig.operation;
+    let pending = null;
+    try {
+      pending = JSON.parse(
+        window.sessionStorage?.getItem(`${PENDING_ITEMISED_PREFIX}${operation}`) || "null"
+      );
+    } catch {
+      pending = null;
+    }
+
+    const artifactId = pending?.artifactId || null;
+    const targetName = pending?.fileName || "converted-inkpdf.pdf";
+
+    if (matchedCfg) {
+      setMode(matchedCfg.id);
+    }
+
+    fetch(`${API_BASE}/api/downloads/redeem`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
+      body: JSON.stringify({ operation, artifactId }),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 402) {
+          setOperationRedemptionToken(operation, "");
+          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || "Could not redeem download entitlement.");
+        }
+
+        if (data.redemptionToken) {
+          setOperationRedemptionToken(operation, data.redemptionToken);
+        }
+        try {
+          window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${operation}`);
+        } catch {
+          // ignore
+        }
+
+        setSuccess("Payment confirmed! Select your file(s) and click Convert Now to download.");
+        setError("");
+        onOperationComplete?.();
+      })
+      .catch((err) => {
+        setError(err.message || "Unable to complete itemised download.");
+      });
+  }, [activeConfig.operation, authToken, onOperationComplete, setOperationRedemptionToken]);
 
   const handleModeSwitch = (nextMode) => {
     setMode(nextMode);
@@ -176,36 +376,49 @@ export default function PdfConverter({
     [activeConfig.multiple, maxSizeBytes]
   );
 
-  const authorizeAndLogQuota = async (operationName) => {
-    const token = localStorage.getItem("inkpdf_token");
-    if (!token || !user) {
+  const authorizeAndLogQuota = async (operationName, fallbackName) => {
+    if (!authToken && !user) {
       onRequireAuth?.();
       throw new Error("Please sign in to run conversions.");
     }
 
-    const res = await fetch(`${API_BASE}/api/usage/log`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${token}`,
-      },
-      body: JSON.stringify({ operation: operationName }),
-    });
+    const savedRedemption = redemptionTokens[operationName] || "";
+    const usageRes = await trackPdfOperation(operationName, {
+      token: authToken,
+      redemptionToken: savedRedemption || undefined,
+    }).catch((e) => e);
 
-    const data = await res.json().catch(() => ({}));
-    if (res.status === 429 || data.code === "QUOTA_EXCEEDED") {
-      onQuotaExceeded?.(data);
-      throw new Error(data.error || "Daily free quota reached. Upgrade to Pro.");
+    if (usageRes?.status === 402 || usageRes?.code === "ITEMISED_PAYMENT_REQUIRED") {
+      setOperationRedemptionToken(operationName, "");
+      openItemisedCheckout(operationName, usageRes, fallbackName);
+      return { token: authToken, blockedByPaywall: true };
     }
-    if (!res.ok) {
-      throw new Error(data.error || "Unable to verify usage quota.");
+
+    if (usageRes instanceof Error) {
+      if (usageRes.isAuthRequired || usageRes.status === 401) {
+        onRequireAuth?.();
+      } else if (usageRes.isQuotaExceeded || usageRes.status === 429) {
+        onQuotaExceeded?.(usageRes);
+      }
+      throw usageRes;
     }
-    return token;
+
+    setOperationRedemptionToken(operationName, "");
+    try {
+      window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${operationName}`);
+    } catch {
+      // ignore
+    }
+
+    return { token: authToken, blockedByPaywall: false };
   };
 
   const convertImagesToPdf = async () => {
     if (files.length === 0) throw new Error("Select at least one image.");
-    await authorizeAndLogQuota("convert_img_to_pdf");
+    const baseName = files[0].name.replace(/\.[^.]+$/, "");
+    const outName = `${baseName}-inkpdf.pdf`;
+    const { blockedByPaywall } = await authorizeAndLogQuota("convert_img_to_pdf", outName);
+    if (blockedByPaywall) return;
 
     const pdfDoc = await PDFDocument.create();
     const A4_W = 595.28;
@@ -245,24 +458,24 @@ export default function PdfConverter({
     }
 
     const outBytes = await pdfDoc.save();
-    const baseName = files[0].name.replace(/\.[^.]+$/, "");
-    triggerBrowserDownload(
-      new Blob([outBytes], { type: "application/pdf" }),
-      `${baseName}-inkpdf.pdf`
-    );
-    setSuccess(`Converted ${files.length} image(s) into ${baseName}-inkpdf.pdf.`);
+    const outBlob = new Blob([outBytes], { type: "application/pdf" });
+    const url = replaceDownloadCopy(outBlob, outName);
+    triggerBrowserDownload(url, outName);
+    setSuccess(`Converted ${files.length} image(s) into ${outName}.`);
   };
 
   const convertPdfToImages = async () => {
     const file = files[0];
     if (!file) throw new Error("Select a PDF file.");
-    await authorizeAndLogQuota("convert_pdf_to_img");
+    const ext = imageFormat === "image/png" ? "png" : "jpg";
+    const baseName = file.name.replace(/\.pdf$/i, "");
+    const fallbackName = `${baseName}-images.zip`;
+    const { blockedByPaywall } = await authorizeAndLogQuota("convert_pdf_to_img", fallbackName);
+    if (blockedByPaywall) return;
 
     const buf = await file.arrayBuffer();
     const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
-    const renderScale = isPro ? 2.5 : 1.5; // Pro gets high-DPI output
-    const ext = imageFormat === "image/png" ? "png" : "jpg";
-    const baseName = file.name.replace(/\.pdf$/i, "");
+    const renderScale = isPro ? 2.5 : 1.5;
 
     if (pdf.numPages === 1) {
       setProgressText("Rendering page 1 of 1...");
@@ -276,8 +489,10 @@ export default function PdfConverter({
       const blob = await new Promise((resolve) =>
         canvas.toBlob(resolve, imageFormat, 0.92)
       );
-      triggerBrowserDownload(blob, `${baseName}-page-1.${ext}`);
-      setSuccess(`Exported page 1 as ${baseName}-page-1.${ext}.`);
+      const outName = `${baseName}-page-1.${ext}`;
+      const url = replaceDownloadCopy(blob, outName);
+      triggerBrowserDownload(url, outName);
+      setSuccess(`Exported page 1 as ${outName}.`);
       return;
     }
 
@@ -299,14 +514,19 @@ export default function PdfConverter({
 
     setProgressText("Packaging ZIP archive...");
     const zipBlob = await zip.generateAsync({ type: "blob" });
-    triggerBrowserDownload(zipBlob, `${baseName}-images.zip`);
-    setSuccess(`Exported ${pdf.numPages} pages into ${baseName}-images.zip.`);
+    const outName = `${baseName}-images.zip`;
+    const url = replaceDownloadCopy(zipBlob, outName);
+    triggerBrowserDownload(url, outName);
+    setSuccess(`Exported ${pdf.numPages} pages into ${outName}.`);
   };
 
   const convertOfficeToPdfClient = async () => {
     const file = files[0];
     if (!file) throw new Error("Select a Word, Excel, CSV, or text file.");
-    await authorizeAndLogQuota("convert_office_to_pdf");
+    const baseName = file.name.replace(/\.[^.]+$/, "");
+    const outName = `${baseName}-inkpdf.pdf`;
+    const { blockedByPaywall } = await authorizeAndLogQuota("convert_office_to_pdf", outName);
+    if (blockedByPaywall) return;
 
     const lower = file.name.toLowerCase();
     let htmlBody = "";
@@ -338,7 +558,6 @@ export default function PdfConverter({
       htmlBody = `<pre style="white-space: pre-wrap; font-family: sans-serif;">${escaped}</pre>`;
     }
 
-    // Open clean print-to-PDF frame so browser native vector PDF engine renders crisp text/tables
     const printWin = window.open("", "_blank", "width=900,height=700");
     if (!printWin) {
       throw new Error("Pop-up blocked. Allow pop-ups for InkPDF to generate PDF output.");
@@ -347,7 +566,7 @@ export default function PdfConverter({
     printWin.document.write(`<!doctype html>
 <html>
 <head>
-  <title>${file.name.replace(/\.[^.]+$/, "")} - InkPDF</title>
+  <title>${baseName} - InkPDF</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; padding: 32px; line-height: 1.5; }
     table { border-collapse: collapse; width: 100%; margin: 12px 0; font-size: 12px; }
@@ -381,7 +600,11 @@ export default function PdfConverter({
       throw new Error("Only HTTP and HTTPS URLs are supported.");
     }
 
-    const token = await authorizeAndLogQuota("convert_url_to_pdf");
+    const safeSlug = parsed.hostname.replace(/[^a-z0-9.-]/gi, "_");
+    const outName = `${safeSlug}-inkpdf.pdf`;
+    const { token, blockedByPaywall } = await authorizeAndLogQuota("url_to_pdf", outName);
+    if (blockedByPaywall) return;
+
     setProgressText("Rendering web page to PDF via InkPDF Cloud...");
 
     const res = await fetch(`${API_BASE}/api/convert/url-to-pdf`, {
@@ -399,24 +622,26 @@ export default function PdfConverter({
     }
 
     const pdfBlob = await res.blob();
-    const safeSlug = parsed.hostname.replace(/[^a-z0-9.-]/gi, "_");
-    triggerBrowserDownload(pdfBlob, `${safeSlug}-inkpdf.pdf`);
+    const url = replaceDownloadCopy(pdfBlob, outName);
+    triggerBrowserDownload(url, outName);
     setSuccess(`Downloaded PDF snapshot of ${parsed.hostname}.`);
   };
 
   const convertPdfToOffice = async () => {
-    if (!isPro) {
-      onQuotaExceeded?.({
-        action: "convert_pdf_to_office",
-        message: "PDF to Word, Excel, and PowerPoint requires InkPDF Pro.",
-      });
-      throw new Error("PDF → Word/Excel/PPTX is an InkPDF Pro feature.");
-    }
-
     const file = files[0];
     if (!file) throw new Error("Select a PDF file to convert.");
+    const baseName = file.name.replace(/\.pdf$/i, "");
+    const outName = `${baseName}.${targetOfficeFormat}`;
+    const opName = `convert_pdf_to_${targetOfficeFormat}`;
 
-    const token = await authorizeAndLogQuota(`convert_pdf_to_${targetOfficeFormat}`);
+    if (!isPro && !redemptionTokens[opName]) {
+      openItemisedCheckout(opName, {}, outName);
+      return;
+    }
+
+    const { token, blockedByPaywall } = await authorizeAndLogQuota(opName, outName);
+    if (blockedByPaywall) return;
+
     setProgressText(`Converting PDF to .${targetOfficeFormat.toUpperCase()}...`);
 
     const formData = new FormData();
@@ -437,9 +662,9 @@ export default function PdfConverter({
     }
 
     const outBlob = await res.blob();
-    const baseName = file.name.replace(/\.pdf$/i, "");
-    triggerBrowserDownload(outBlob, `${baseName}.${targetOfficeFormat}`);
-    setSuccess(`Converted ${file.name} to ${baseName}.${targetOfficeFormat}.`);
+    const url = replaceDownloadCopy(outBlob, outName);
+    triggerBrowserDownload(url, outName);
+    setSuccess(`Converted ${file.name} to ${outName}.`);
   };
 
   const handleConvert = async () => {
@@ -465,11 +690,24 @@ export default function PdfConverter({
 
   return (
     <div className="rounded-xl border border-slate-200 bg-white p-5 shadow-2xs space-y-5">
-      <div>
-        <h2 className="text-lg font-bold text-slate-900">Format Converter</h2>
-        <p className="text-xs text-slate-500">
-          Convert between PDF, images, Office documents, and web pages with zero file storage.
-        </p>
+      <div className="flex items-start justify-between gap-3 flex-wrap">
+        <div>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h2 className="text-lg font-bold text-slate-900">Format Converter</h2>
+            {!isPro && (
+              <button
+                type="button"
+                onClick={() => openItemisedCheckout(activeOperation)}
+                className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold hover:bg-amber-100"
+              >
+                R19.99 / download
+              </button>
+            )}
+          </div>
+          <p className="text-xs text-slate-500">
+            Convert between PDF, images, Office documents, and web pages with zero file storage.
+          </p>
+        </div>
       </div>
 
       {/* Mode Selector Tabs */}
@@ -507,6 +745,27 @@ export default function PdfConverter({
       </div>
 
       <p className="text-xs text-slate-600">{activeConfig.description}</p>
+
+      {activeRedemptionToken && !isPro && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+          Payment confirmed! Select your file(s) and click <strong>Convert Now</strong> to generate your download.
+        </div>
+      )}
+
+      {downloadCopy && (
+        <div className="flex items-center justify-between gap-3 flex-wrap rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900">
+          <span>
+            Converted copy <strong>{downloadCopy.name}</strong> is ready.
+          </span>
+          <button
+            type="button"
+            onClick={() => triggerBrowserDownload(downloadCopy.url, downloadCopy.name)}
+            className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700"
+          >
+            Download Copy
+          </button>
+        </div>
+      )}
 
       {/* Mode-Specific Controls */}
       {mode === "img-to-pdf" && (
@@ -700,11 +959,25 @@ export default function PdfConverter({
         >
           {isProcessing
             ? "Converting..."
-            : mode === "pdf-to-office" && !isPro
-            ? "Upgrade to Convert (Pro)"
+            : mode === "pdf-to-office" && !isPro && !activeRedemptionToken
+            ? "Pay R19.99 / Upgrade to Convert"
             : "Convert Now"}
         </button>
       </div>
+
+      <ItemisedDownloadModal
+        isOpen={itemisedModal.open}
+        onClose={() => setItemisedModal((prev) => ({ ...prev, open: false }))}
+        operation={itemisedModal.operation}
+        artifactId={itemisedModal.artifactId}
+        fileName={itemisedModal.fileName}
+        apiBaseUrl={API_BASE}
+        authToken={authToken}
+        onUpgradeToPro={() => {
+          setItemisedModal((prev) => ({ ...prev, open: false }));
+          onOpenProCheckout?.();
+        }}
+      />
     </div>
   );
 }
