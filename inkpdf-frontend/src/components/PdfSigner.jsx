@@ -34,7 +34,9 @@ const API_BASE =
     ? 'https://api.inkpdf.co'
     : '');
 
-const PENDING_ITEMISED_KEY = 'inkpdf_pending_itemised_job';
+const OPERATION = 'sign';
+const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
+const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
 const ENVELOPE_OPS = new Set(['envelope', 'envelope_send']);
 
 const TYPED_FONTS = [
@@ -232,14 +234,59 @@ export default function PdfSigner({
   const [pdfBytes, setPdfBytes] = useState(null);
   const [fileName, setFileName] = useState('');
 
+  // Reusable downloadable copy for signed PDFs
+  const [downloadCopy, setDownloadCopy] = useState(null);
+  const [redemptionToken, setRedemptionToken] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return window.sessionStorage?.getItem(REDEMPTION_TOKEN_KEY) || '';
+  });
+
   // Itemised R19.99 per-download modal state
   const [itemisedModal, setItemisedModal] = useState({
     open: false,
-    operation: 'burn_in_redact',
+    operation: OPERATION,
     artifactId: null,
     fileName: 'document.pdf',
   });
   const retryGuardRef = useRef(false);
+  const downloadCopyRef = useRef(null);
+
+  useEffect(() => {
+    downloadCopyRef.current = downloadCopy;
+  }, [downloadCopy]);
+
+  useEffect(() => {
+    return () => {
+      if (downloadCopyRef.current?.url) {
+        URL.revokeObjectURL(downloadCopyRef.current.url);
+      }
+    };
+  }, []);
+
+  const replaceDownloadCopy = useCallback((nextCopy) => {
+    setDownloadCopy((prev) => {
+      if (prev?.url) URL.revokeObjectURL(prev.url);
+      return nextCopy;
+    });
+  }, []);
+
+  const clearRedemptionToken = useCallback(() => {
+    setRedemptionToken('');
+    try {
+      window.sessionStorage?.removeItem(REDEMPTION_TOKEN_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const triggerDownload = (url, name) => {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = name;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  };
 
   // Multi-sign envelope builder state (owner dispatch)
   const [builderOpen, setBuilderOpen] = useState(false);
@@ -450,12 +497,7 @@ export default function PdfSigner({
       const filename = match?.[1] || `Signed-${safeTitle}.pdf`;
 
       const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = filename;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      triggerDownload(url, filename);
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (err) {
       setEnvelopeDownloadErrors((prev) => ({
@@ -547,7 +589,7 @@ export default function PdfSigner({
     };
   }, []);
 
-  // Post-checkout return for R19.99 itemised downloads (never touches envelope quotas)
+  // Post-checkout return for R19.99 itemised sign download (parses JSON redemptionToken)
   useEffect(() => {
     if (typeof window === 'undefined' || isEnvelopeMode) return;
     const url = new URL(window.location.href);
@@ -557,6 +599,8 @@ export default function PdfSigner({
     }
 
     const opFromQuery = url.searchParams.get('op');
+    if (opFromQuery && opFromQuery !== OPERATION) return;
+
     url.searchParams.delete('checkout');
     url.searchParams.delete('op');
     window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
@@ -576,11 +620,11 @@ export default function PdfSigner({
       pending = null;
     }
 
-    const operation = pending?.operation || opFromQuery;
-    if (!operation || ENVELOPE_OPS.has(operation)) return;
+    const operation = pending?.operation || opFromQuery || OPERATION;
+    if (!operation || ENVELOPE_OPS.has(operation) || operation !== OPERATION) return;
 
     const artifactId = pending?.artifactId || null;
-    const targetName = pending?.fileName || 'document.pdf';
+    const targetName = pending?.fileName || (fileName ? `Signed-${fileName}` : 'Signed.pdf');
 
     fetch(`${API_BASE}/api/downloads/redeem`, {
       method: 'POST',
@@ -591,34 +635,39 @@ export default function PdfSigner({
       body: JSON.stringify({ operation, artifactId }),
     })
       .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
         if (res.status === 402) {
+          clearRedemptionToken();
           setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
           return;
         }
         if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
           throw new Error(data.error || 'Could not redeem download entitlement.');
         }
-        const blob = await res.blob();
-        const objectUrl = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = objectUrl;
-        link.download = targetName;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+
+        if (data.redemptionToken) {
+          setRedemptionToken(data.redemptionToken);
+          try {
+            window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, data.redemptionToken);
+          } catch {
+            // ignore
+          }
+        }
+
         try {
           window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
         } catch {
           // ignore
         }
+
         setSuccess(true);
+        setActionError('');
+        onOperationComplete?.();
       })
       .catch((err) => {
         setActionError(err.message || 'Unable to complete itemised download.');
       });
-  }, [authToken, isEnvelopeMode]);
+  }, [authToken, clearRedemptionToken, fileName, isEnvelopeMode, onOperationComplete]);
 
   // Render active PDF page on the pin-drop preview canvas when pdfjsLib is available
   useEffect(() => {
@@ -860,6 +909,7 @@ export default function PdfSigner({
   const handleFileUpload = async (e) => {
     const file = e.target.files?.[0];
     await loadPdfFile(file);
+    e.target.value = '';
   };
 
   const handleSignatureImageUpload = (e) => {
@@ -1136,12 +1186,7 @@ export default function PdfSigner({
           .replace(/[^a-zA-Z0-9._-]+/g, '_')
           .replace(/^_+|_+$/g, '') || 'envelope';
       const objectUrl = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = objectUrl;
-      link.download = `Signed-${safeTitle}.pdf`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
+      triggerDownload(objectUrl, `Signed-${safeTitle}.pdf`);
       window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
     } catch (err) {
       setLinkDownloadError(err.message || 'Unable to download finalized PDF.');
@@ -1252,6 +1297,20 @@ export default function PdfSigner({
     }
   };
 
+  const openItemisedCheckout = (err = {}, artifactId = null, downloadName = 'Signed.pdf') => {
+    const job = {
+      operation: err.operation || OPERATION,
+      artifactId: err.artifactId ?? artifactId,
+      fileName: downloadName,
+    };
+    try {
+      window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
+    } catch {
+      // ignore
+    }
+    setItemisedModal({ open: true, ...job });
+  };
+
   const handleApplySignature = async () => {
     if (isEnvelopeMode) {
       await handleSubmitEnvelope();
@@ -1287,19 +1346,15 @@ export default function PdfSigner({
     const downloadName = `Signed-${fileName}`;
 
     try {
-      const usageRes = await trackPdfOperation('sign', { artifactId }).catch((e) => e);
+      const usageRes = await trackPdfOperation(OPERATION, {
+        token: authToken,
+        artifactId,
+        redemptionToken: redemptionToken || undefined,
+      }).catch((e) => e);
+
       if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
-        const job = {
-          operation: usageRes.operation || 'sign',
-          artifactId: usageRes.artifactId ?? artifactId,
-          fileName: downloadName,
-        };
-        try {
-          window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
-        } catch {
-          // ignore
-        }
-        setItemisedModal({ open: true, ...job });
+        clearRedemptionToken();
+        openItemisedCheckout(usageRes, artifactId, downloadName);
         return;
       }
       if (usageRes instanceof Error) {
@@ -1329,20 +1384,15 @@ export default function PdfSigner({
 
       const resultBlob = new Blob([signedPdfBytes], { type: 'application/pdf' });
       const url = URL.createObjectURL(resultBlob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = downloadName;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      URL.revokeObjectURL(url);
+      replaceDownloadCopy({ name: downloadName, url });
+      triggerDownload(url, downloadName);
 
       try {
         window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
       } catch {
         // ignore
       }
-
+      clearRedemptionToken();
       setSuccess(true);
       onOperationComplete?.();
     } catch (err) {
@@ -1350,17 +1400,8 @@ export default function PdfSigner({
       if (err?.isAuthRequired || err?.status === 401) {
         onRequireAuth?.();
       } else if (err?.status === 402 || err?.code === 'ITEMISED_PAYMENT_REQUIRED') {
-        const job = {
-          operation: err.operation || 'sign',
-          artifactId: err.artifactId ?? artifactId,
-          fileName: downloadName,
-        };
-        try {
-          window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
-        } catch {
-          // ignore
-        }
-        setItemisedModal({ open: true, ...job });
+        clearRedemptionToken();
+        openItemisedCheckout(err, artifactId, downloadName);
       } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
       } else {
@@ -1397,12 +1438,11 @@ export default function PdfSigner({
               <button
                 type="button"
                 onClick={() =>
-                  setItemisedModal({
-                    open: true,
-                    operation: 'burn_in_redact',
-                    artifactId: createdEnvelope?.id || null,
-                    fileName: fileName || 'document.pdf',
-                  })
+                  openItemisedCheckout(
+                    { operation: OPERATION },
+                    createdEnvelope?.id || null,
+                    fileName ? `Signed-${fileName}` : 'Signed.pdf'
+                  )
                 }
                 className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold hover:bg-amber-100"
               >
@@ -1453,6 +1493,35 @@ export default function PdfSigner({
           </div>
         )}
       </div>
+
+      {!isEnvelopeMode && redemptionToken && !isPro && (
+        <div className="w-full mb-4 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-800 flex items-center gap-2">
+          <CheckCircle2 className="w-4 h-4 shrink-0" />
+          <span>
+            Payment confirmed! Load your PDF (if cleared after checkout) and click{' '}
+            <strong>Sign &amp; Download PDF</strong> to generate your signed file.
+          </span>
+        </div>
+      )}
+
+      {!isEnvelopeMode && downloadCopy && (
+        <div className="w-full mb-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-sm text-indigo-900 flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2 font-medium">
+            <CheckCircle2 className="w-4 h-4 text-indigo-600 shrink-0" />
+            <span>
+              Your signed copy <strong>{downloadCopy.name}</strong> is ready.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => triggerDownload(downloadCopy.url, downloadCopy.name)}
+            className="flex items-center gap-1.5 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span>Download Copy</span>
+          </button>
+        </div>
+      )}
 
       {!isEnvelopeMode && showInbox && (
         <div className="w-full mb-6 bg-white p-4 rounded-xl border border-slate-200 shadow-sm space-y-4">
@@ -2391,7 +2460,7 @@ export default function PdfSigner({
             {success && !isEnvelopeMode ? (
               <div className="flex items-center gap-2 text-emerald-600 text-sm font-medium">
                 <CheckCircle2 className="w-4 h-4" />
-                <span>Signed &amp; filled PDF downloaded successfully!</span>
+                <span>Signed &amp; filled PDF ready for download!</span>
               </div>
             ) : (
               <span className="text-xs text-slate-500">
