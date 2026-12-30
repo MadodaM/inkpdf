@@ -3233,6 +3233,48 @@ app.get('/api/usage/status', async (c) => {
   }
 });
 
+// Helper: claim one unredeemed entitlement inside an open transaction
+async function claimDownloadEntitlement(client, { userId, operation, artifactId = null }) {
+  const res = artifactId
+    ? await client.query(
+        `SELECT id, operation, artifact_id, provider_ref
+         FROM download_entitlements
+         WHERE user_id = $1
+           AND operation = $2
+           AND artifact_id = $3
+           AND redeemed_at IS NULL
+           AND (expires_at IS NULL OR expires_at > NOW())
+         ORDER BY created_at ASC
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED`,
+        [userId, operation, artifactId]
+      )
+    : await client.query(
+        `SELECT id, operation, artifact_id, provider_ref
+         FROM download_entitlements
+         WHERE user_id = $1
+           AND operation = $2
+           AND redeemed_at IS NULL
+           AND (expires_at IS NULL OR expires_at > NOW())
+         ORDER BY created_at ASC
+         LIMIT 1
+         FOR UPDATE SKIP LOCKED`,
+        [userId, operation]
+      );
+
+  const row = res.rows[0];
+  if (!row) return null;
+
+  await client.query(
+    `UPDATE download_entitlements
+     SET redeemed_at = NOW()
+     WHERE id = $1`,
+    [row.id]
+  );
+
+  return row;
+}
+
 // Enforce R19.99 Itemised Billing (402) for Non-Envelope Tools + Pro-Only Operations
 app.post('/api/usage/log', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
@@ -3252,6 +3294,10 @@ app.post('/api/usage/log', async (c) => {
   const artifactId =
     typeof body.artifactId === 'string' && body.artifactId.trim()
       ? body.artifactId.trim()
+      : null;
+  const redemptionToken =
+    typeof body.redemptionToken === 'string' && body.redemptionToken.trim()
+      ? body.redemptionToken.trim()
       : null;
 
   const isEnvelopeOp = ENVELOPE_OPERATIONS.has(operation);
@@ -3284,57 +3330,54 @@ app.post('/api/usage/log', async (c) => {
       );
     }
 
-    if (!isPro && !isEnvelopeOp && ITEMISED_OPERATIONS.has(operation)) {
-      const entitlementRes = artifactId
-        ? await client.query(
-            `SELECT id
-             FROM download_entitlements
-             WHERE user_id = $1
-               AND operation = $2
-               AND artifact_id = $3
-               AND redeemed_at IS NULL
-               AND (expires_at IS NULL OR expires_at > NOW())
-             ORDER BY created_at ASC
-             LIMIT 1
-             FOR UPDATE`,
-            [payload.userId, operation, artifactId]
-          )
-        : await client.query(
-            `SELECT id
-             FROM download_entitlements
-             WHERE user_id = $1
-               AND operation = $2
-               AND redeemed_at IS NULL
-               AND (expires_at IS NULL OR expires_at > NOW())
-             ORDER BY created_at ASC
-             LIMIT 1
-             FOR UPDATE`,
-            [payload.userId, operation]
-          );
+    let billingMode = isEnvelopeOp
+      ? 'subscription_quota'
+      : isPro
+      ? 'pro_unlimited'
+      : 'itemised_entitlement';
 
-      if (entitlementRes.rows.length === 0) {
-        await client.query('ROLLBACK');
-        return c.json(
-          {
-            error: 'Itemised payment of R19.99 is required to download this PDF operation.',
-            code: 'ITEMISED_PAYMENT_REQUIRED',
-            operation,
-            artifactId,
-            amountCents: ITEMISED_PRICE_CENTS,
-            currency: 'ZAR',
-            checkoutMode: 'itemised_download',
-            gateway: 'yoco',
-          },
-          402
-        );
+    if (!isPro && !isEnvelopeOp && ITEMISED_OPERATIONS.has(operation)) {
+      let verifiedRedemption = false;
+
+      if (redemptionToken) {
+        try {
+          const claim = await verify(redemptionToken, c.env.JWT_SECRET, 'HS256');
+          verifiedRedemption =
+            claim?.purpose === 'itemised_redemption' &&
+            String(claim?.userId) === String(payload.userId) &&
+            claim?.operation === operation &&
+            Boolean(claim?.entitlementId);
+        } catch {
+          verifiedRedemption = false;
+        }
       }
 
-      await client.query(
-        `UPDATE download_entitlements
-         SET redeemed_at = NOW()
-         WHERE id = $1`,
-        [entitlementRes.rows[0].id]
-      );
+      if (!verifiedRedemption) {
+        const claimed = await claimDownloadEntitlement(client, {
+          userId: payload.userId,
+          operation,
+          artifactId,
+        });
+
+        if (!claimed) {
+          await client.query('ROLLBACK');
+          return c.json(
+            {
+              error: 'Itemised payment of R19.99 is required to download this PDF operation.',
+              code: 'ITEMISED_PAYMENT_REQUIRED',
+              operation,
+              artifactId,
+              amountCents: ITEMISED_PRICE_CENTS,
+              currency: 'ZAR',
+              checkoutMode: 'itemised_download',
+              gateway: 'yoco',
+            },
+            402
+          );
+        }
+      } else {
+        billingMode = 'itemised_redeemed';
+      }
     }
 
     await client.query(
@@ -3346,11 +3389,7 @@ app.post('/api/usage/log', async (c) => {
     return c.json({
       allowed: true,
       isPro,
-      billingMode: isEnvelopeOp
-        ? 'subscription_quota'
-        : isPro
-        ? 'pro_unlimited'
-        : 'itemised_entitlement',
+      billingMode,
     });
   } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});
@@ -3361,7 +3400,7 @@ app.post('/api/usage/log', async (c) => {
   }
 });
 
-// Redeem Yoco itemised download entitlement
+// Redeem Yoco itemised download entitlement (idempotent per entitlement via short-lived token)
 app.post('/api/downloads/redeem', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
@@ -3378,34 +3417,13 @@ app.post('/api/downloads/redeem', async (c) => {
     client = await getDb(c.env);
     await client.query('BEGIN');
 
-    const res = artifactId
-      ? await client.query(
-          `SELECT id
-           FROM download_entitlements
-           WHERE user_id = $1
-             AND operation = $2
-             AND artifact_id = $3
-             AND redeemed_at IS NULL
-             AND (expires_at IS NULL OR expires_at > NOW())
-           ORDER BY created_at ASC
-           LIMIT 1
-           FOR UPDATE`,
-          [payload.userId, operation, artifactId]
-        )
-      : await client.query(
-          `SELECT id
-           FROM download_entitlements
-           WHERE user_id = $1
-             AND operation = $2
-             AND redeemed_at IS NULL
-             AND (expires_at IS NULL OR expires_at > NOW())
-           ORDER BY created_at ASC
-           LIMIT 1
-           FOR UPDATE`,
-          [payload.userId, operation]
-        );
+    const claimed = await claimDownloadEntitlement(client, {
+      userId: payload.userId,
+      operation,
+      artifactId,
+    });
 
-    if (res.rows.length === 0) {
+    if (!claimed) {
       await client.query('ROLLBACK');
       return c.json(
         {
@@ -3416,12 +3434,26 @@ app.post('/api/downloads/redeem', async (c) => {
       );
     }
 
-    await client.query(
-      `UPDATE download_entitlements SET redeemed_at = NOW() WHERE id = $1`,
-      [res.rows[0].id]
-    );
     await client.query('COMMIT');
-    return c.json({ ok: true, redeemed: true, entitlementId: res.rows[0].id });
+
+    const redemptionToken = await sign(
+      {
+        purpose: 'itemised_redemption',
+        userId: payload.userId,
+        operation,
+        entitlementId: claimed.id,
+        exp: Math.floor(Date.now() / 1000) + 300, // 5 minutes to complete download log
+      },
+      c.env.JWT_SECRET,
+      'HS256'
+    );
+
+    return c.json({
+      ok: true,
+      redeemed: true,
+      entitlementId: claimed.id,
+      redemptionToken,
+    });
   } catch (err) {
     if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('Redeem download error:', err);
