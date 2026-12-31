@@ -80,7 +80,10 @@ app.use('*', async (c, next) => {
       }
     }
     headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
-    headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+    headers.set(
+      'Access-Control-Allow-Headers',
+      'Content-Type, Authorization, X-Redemption-Token'
+    );
     headers.set('Access-Control-Max-Age', '86400');
     return new Response(null, { status: 204, headers });
   }
@@ -104,7 +107,6 @@ app.use('*', async (c, next) => {
     });
   }
 });
-
 
 app.use('/api/account/*', async (c, next) => {
   if (c.req.method === 'OPTIONS') return next();
@@ -130,8 +132,6 @@ app.use('/api/account/*', async (c, next) => {
     await client.end().catch(() => {});
   }
 });
-
-
 
 app.route('/', accountRoutes);
 
@@ -292,8 +292,8 @@ async function dispatchEnvelopeWhatsApp(env, db, {
   }
 
   if (!env.TWILIO_ACCOUNT_SID || !env.TWILIO_AUTH_TOKEN || (!env.TWILIO_WHATSAPP_FROM && !env.TWILIO_MESSAGING_SERVICE_SID)) {
-  return { skipped: 'not_configured' };
-}
+    return { skipped: 'not_configured' };
+  }
 
   try {
     const { wamid } = await sendEnvelopeWhatsAppTemplate(env, {
@@ -507,6 +507,19 @@ async function isActiveProUser(env, userId) {
     return evaluateProSubscription(subRes.rows[0]);
   } finally {
     if (client) await client.end().catch(() => {});
+  }
+}
+
+async function verifyItemisedRedemptionToken(env, userId, rawToken, allowedOperations) {
+  if (!rawToken || typeof rawToken !== 'string') return false;
+  try {
+    const claim = await verify(rawToken.trim(), env.JWT_SECRET, 'HS256');
+    if (claim?.purpose !== 'itemised_redemption') return false;
+    if (String(claim?.userId) !== String(userId)) return false;
+    if (!claim?.entitlementId) return false;
+    return allowedOperations.has(String(claim?.operation || ''));
+  } catch {
+    return false;
   }
 }
 
@@ -867,8 +880,6 @@ async function buildFinalizedEnvelopePdf({
   return { finalBytes, finalHash };
 }
 
-
-
 // Meta WhatsApp Cloud API Webhook (verification challenge + signature-verified statuses/opt-outs)
 app.on(['GET', 'POST'], '/api/webhooks/whatsapp', async (c) => {
   let client;
@@ -1123,13 +1134,9 @@ app.post('/api/convert/url-to-pdf', async (c) => {
   }
 });
 
-// Tier 2 Format Conversion: PDF -> Word / Excel / PowerPoint
+// Tier 2 Format Conversion: PDF -> Word / Excel / PowerPoint (Pro OR valid R19.99 redemptionToken)
 app.post('/api/convert/pdf-to-office', async (c) => {
-  const { errorResponse } = await enforceProRoute(
-    c,
-    'pdf_to_office',
-    'InkPDF Pro subscription is required for PDF to Word, Excel, or PowerPoint conversion.'
-  );
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
 
   if (!c.env.CONVERTER_SERVICE_URL) {
@@ -1148,6 +1155,11 @@ app.post('/api/convert/pdf-to-office', async (c) => {
 
   const file = formData.get('file');
   const targetFormat = String(formData.get('targetFormat') || 'docx').toLowerCase().trim();
+  const headerRedemptionToken = c.req.header('X-Redemption-Token') || '';
+  const formRedemptionToken = formData.get('redemptionToken');
+  const redemptionToken = String(
+    headerRedemptionToken || (typeof formRedemptionToken === 'string' ? formRedemptionToken : '')
+  ).trim();
 
   if (!file || typeof file.arrayBuffer !== 'function') {
     return c.json({ error: 'Missing PDF file in form data' }, 400);
@@ -1155,6 +1167,27 @@ app.post('/api/convert/pdf-to-office', async (c) => {
 
   if (!ALLOWED_OFFICE_FORMATS.has(targetFormat)) {
     return c.json({ error: 'Unsupported target format. Use docx, xlsx, or pptx.' }, 400);
+  }
+
+  const isPro = await isActiveProUser(c.env, payload.userId).catch(() => false);
+  const allowedOps = new Set(['pdf_to_office', `convert_pdf_to_${targetFormat}`]);
+  const hasValidRedemption = isPro
+    ? true
+    : await verifyItemisedRedemptionToken(c.env, payload.userId, redemptionToken, allowedOps);
+
+  if (!hasValidRedemption) {
+    return c.json(
+      {
+        error:
+          'InkPDF Pro subscription or valid R19.99 redemption token is required for PDF to Word, Excel, or PowerPoint conversion.',
+        code: 'PRO_OR_ENTITLEMENT_REQUIRED',
+        feature: 'pdf_to_office',
+        plan: 'InkPDF Pro (ZAR)',
+        amountZar: 150,
+        checkoutEndpoint: '/api/create-checkout-session',
+      },
+      403
+    );
   }
 
   if (typeof file.size === 'number' && file.size > MAX_CONVERT_FILE_BYTES) {
@@ -3250,7 +3283,7 @@ async function claimDownloadEntitlement(client, { userId, operation, artifactId 
         [userId, operation, artifactId]
       )
     : await client.query(
-        `SELECT id, operation, artifact_id 
+        `SELECT id, operation, artifact_id
          FROM download_entitlements
          WHERE user_id = $1
            AND operation = $2
@@ -3658,17 +3691,17 @@ app.post('/api/webhooks/yoco', async (c) => {
     const amountZar = `R${(amountCents / 100).toFixed(2)}`;
 
     if (isItemised) {
-		  const operation = String(metadata?.operation || 'merge').trim();
-		  const artifactId = metadata?.artifactId ? String(metadata.artifactId).trim() : null;
+      const operation = String(metadata?.operation || 'merge').trim();
+      const artifactId = metadata?.artifactId ? String(metadata.artifactId).trim() : null;
 
-		  await client.query(
-			`INSERT INTO download_entitlements (
-			   user_id, operation, artifact_id, transaction_id, amount_cents, currency, expires_at
-			 )
-			 VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '24 hours')`,
-			[userId, operation, artifactId, transactionId, amountCents, currency]
-		  );
-	} else {
+      await client.query(
+        `INSERT INTO download_entitlements (
+           user_id, operation, artifact_id, transaction_id, amount_cents, currency, expires_at
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, NOW() + INTERVAL '24 hours')`,
+        [userId, operation, artifactId, transactionId, amountCents, currency]
+      );
+    } else {
       await client.query(
         `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
          VALUES ($1, 'pro', 'active', NOW() + INTERVAL '30 days', NOW())
