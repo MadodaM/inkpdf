@@ -107,7 +107,8 @@ export default function PdfMerger({
   });
 
   const lastInjectedRef = useRef(null);
-  const redeemStartedRef = useRef(false);
+  const redeemCompletedRef = useRef(false);
+  const redeemInFlightRef = useRef(false);
   const downloadUrlRef = useRef('');
 
   useEffect(() => {
@@ -158,17 +159,15 @@ export default function PdfMerger({
     const opFromQuery = url.searchParams.get('op');
     if (opFromQuery && opFromQuery !== 'merge') return;
 
-    url.searchParams.delete('checkout');
-    url.searchParams.delete('op');
-    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
-
     if (checkoutState === 'itemised_cancelled') {
+      url.searchParams.delete('checkout');
+      url.searchParams.delete('op');
+      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
       setActionError('Itemised R19.99 download checkout was cancelled.');
       return;
     }
 
-    if (redeemStartedRef.current) return;
-    redeemStartedRef.current = true;
+    if (redeemCompletedRef.current || redeemInFlightRef.current) return;
 
     let pending = null;
     try {
@@ -184,6 +183,7 @@ export default function PdfMerger({
     const targetName = pending?.fileName || 'InkPDF-Merged.pdf';
     setDownloadName(targetName);
 
+    redeemInFlightRef.current = true;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), REDEEM_TIMEOUT_MS);
 
@@ -216,6 +216,11 @@ export default function PdfMerger({
           writeSessionItem(REDEMPTION_TOKEN_KEY, check.token);
         }
 
+        redeemCompletedRef.current = true;
+        url.searchParams.delete('checkout');
+        url.searchParams.delete('op');
+        window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+
         writeSessionItem(PENDING_ITEMISED_KEY, '');
         setSuccess(true);
         setActionError('');
@@ -230,12 +235,8 @@ export default function PdfMerger({
       })
       .finally(() => {
         clearTimeout(timeoutId);
+        redeemInFlightRef.current = false;
       });
-
-    return () => {
-      clearTimeout(timeoutId);
-      controller.abort();
-    };
   }, [authToken, onOperationComplete, onRequireAuth]);
 
   const handleFilesSelected = (e) => {
@@ -280,6 +281,21 @@ export default function PdfMerger({
     setItemisedModal({ open: true, ...job });
   };
 
+  const handleModalRedeemed = useCallback(
+    (payload = {}) => {
+      const check = validateRedemptionTokenClient(payload.redemptionToken);
+      if (check.valid) {
+        setRedemptionToken(check.token);
+        writeSessionItem(REDEMPTION_TOKEN_KEY, check.token);
+      }
+      writeSessionItem(PENDING_ITEMISED_KEY, '');
+      setActionError('');
+      setItemisedModal((prev) => ({ ...prev, open: false }));
+      onOperationComplete?.();
+    },
+    [onOperationComplete]
+  );
+
   const triggerDownload = (url, fileName) => {
     if (!url) return;
     const link = document.createElement('a');
@@ -313,6 +329,11 @@ export default function PdfMerger({
       }
       if (usageRes instanceof Error) {
         throw usageRes;
+      }
+
+      if (!isPro && usageRes?.paymentRequired) {
+        openItemisedCheckout(usageRes);
+        return;
       }
 
       const mergedBytes = await mergePDFs(files);
@@ -512,6 +533,7 @@ export default function PdfMerger({
         fileName={itemisedModal.fileName}
         apiBaseUrl={API_BASE}
         authToken={authToken}
+        onRedeemed={handleModalRedeemed}
         onUpgradeToPro={() => {
           setItemisedModal((prev) => ({ ...prev, open: false }));
           onOpenProCheckout?.();
