@@ -63,6 +63,7 @@ const REDACTION_PRESETS = [
       opacity: 0.14,
       fontSize: 38,
       color: "#0f172a",
+      pages: "all",
     },
     stripMetadata: false,
   },
@@ -78,6 +79,7 @@ const REDACTION_PRESETS = [
       opacity: 0.55,
       fontSize: 12,
       color: "#334155",
+      pages: "all",
     },
     stripMetadata: true,
   },
@@ -133,6 +135,7 @@ function mergeHorizontalBoxes(boxes, stageRect) {
 function buildEditApplyFormData({
   sourceBytes,
   fileName,
+  rotation = 0,
   textEditsByPage,
   imageReplacementsByPage,
 }) {
@@ -141,6 +144,7 @@ function buildEditApplyFormData({
     type: "application/pdf",
   });
   formData.append("file", pdfBlob, fileName || "document.pdf");
+  formData.append("viewerRotation", String(rotation || 0));
   formData.append("textEdits", JSON.stringify(textEditsByPage || {}));
 
   const serializedImagesByPage = {};
@@ -293,6 +297,11 @@ function postEditApplyWithProgress({
         return;
       }
 
+      if (!buf || buf.byteLength === 0) {
+        fail(new Error("Server edit returned an empty PDF response."));
+        return;
+      }
+
       onProgress?.({ phase: "done", pct: 100 });
       resolve({ status, data: null, buffer: buf });
     };
@@ -334,6 +343,7 @@ async function verifyNoForbiddenTermsInBytes(pdfBytes, forbiddenTerms = [], sign
 
 async function flattenRedactedDocToPdf({
   pdfDoc,
+  currentPage = 1,
   redactionsByPage,
   watermarkConfig,
   stripMetadata,
@@ -391,7 +401,12 @@ async function flattenRedactedDocToPdf({
       ctx.restore();
     }
 
-    if (watermarkConfig?.enabled && watermarkConfig?.text) {
+    const shouldWatermarkPage =
+      watermarkConfig?.enabled &&
+      watermarkConfig?.text &&
+      (watermarkConfig.pages !== "current" || p === currentPage);
+
+    if (shouldWatermarkPage) {
       ctx.save();
       ctx.globalAlpha = watermarkConfig.opacity ?? 0.16;
       ctx.fillStyle = watermarkConfig.color || "#0f172a";
@@ -685,8 +700,9 @@ export default function PdfViewer({
   const noteQuotaExceeded =
     !isPro && !isEditingExistingNote && totalNotesCount >= maxNotes;
   const exportQuotaExceeded = !isPro && usedPdfExportsCount >= maxPdfExports;
-  const canUseRedactionPro = isPro || !requireProForRedaction;
   const hasValidItemisedToken = Boolean(String(redemptionToken || "").trim());
+  const canUseRedactionPro =
+    isPro || !requireProForRedaction || hasValidItemisedToken;
   const activeRotation = (((rotation % 360) + 360) % 360);
 
   const ocrMatches = React.useMemo(() => {
@@ -754,32 +770,16 @@ export default function PdfViewer({
 
   const triggerRedactionPaywall = useCallback(
     (feature = "burn_in_redaction") => {
-      onQuotaExceeded?.({
-        action: "redact_watermark",
-        feature,
-        tier: isPro ? "pro" : "free",
-        currentCount: totalRedactionsCount,
-        limit: 0,
-        fileName,
-        pageNum,
-      });
+      triggerItemisedCheckout("redact_watermark", feature);
     },
-    [onQuotaExceeded, isPro, totalRedactionsCount, fileName, pageNum]
+    [triggerItemisedCheckout]
   );
 
   const triggerInDocEditPaywall = useCallback(
     (feature = "in_doc_edit") => {
-      onQuotaExceeded?.({
-        action: "in_doc_edit",
-        feature,
-        tier: isPro ? "pro" : "free",
-        currentCount: totalInDocEditsCount,
-        limit: 0,
-        fileName,
-        pageNum,
-      });
+      triggerItemisedCheckout("pdf_to_office", feature);
     },
-    [onQuotaExceeded, isPro, totalInDocEditsCount, fileName, pageNum]
+    [triggerItemisedCheckout]
   );
 
   useEffect(() => {
@@ -872,6 +872,7 @@ export default function PdfViewer({
 
   useEffect(() => {
     if (!fileUrl) return;
+    lastInitialFileRef.current = null;
     openDocument(fileUrl, fileUrl.split("/").pop() || "document.pdf");
   }, [fileUrl, openDocument]);
 
@@ -932,6 +933,11 @@ export default function PdfViewer({
         if (!canvas) return;
 
         const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          page.cleanup();
+          throw new Error("Could not initialize 2D canvas context.");
+        }
+
         const outputScale = window.devicePixelRatio || 1;
         const displayWidth = Math.floor(viewport.width);
         const displayHeight = Math.floor(viewport.height);
@@ -1022,7 +1028,7 @@ export default function PdfViewer({
     setWatermarkConfig((prev) => ({
       ...prev,
       ...preset.watermark,
-      pages: "all",
+      pages: preset.watermark.pages || "all",
     }));
 
     if (preset.id === "blind_cv") {
@@ -1081,6 +1087,39 @@ export default function PdfViewer({
       return;
     }
     applyRolePreset(presetId);
+  };
+
+  const removeRedactionBox = (boxId) => {
+    setRedactionsByPage((prev) => {
+      const list = prev[pageNum] || [];
+      const filtered = list.filter((b) => b.id !== boxId);
+      const next = { ...prev };
+      if (filtered.length === 0) delete next[pageNum];
+      else next[pageNum] = filtered;
+      return next;
+    });
+  };
+
+  const removeTextEdit = (editId) => {
+    setTextEditsByPage((prev) => {
+      const list = prev[pageNum] || [];
+      const filtered = list.filter((item) => item.id !== editId);
+      const next = { ...prev };
+      if (filtered.length === 0) delete next[pageNum];
+      else next[pageNum] = filtered;
+      return next;
+    });
+  };
+
+  const removeImageReplacement = (imgId) => {
+    setImageReplacementsByPage((prev) => {
+      const list = prev[pageNum] || [];
+      const filtered = list.filter((item) => item.id !== imgId);
+      const next = { ...prev };
+      if (filtered.length === 0) delete next[pageNum];
+      else next[pageNum] = filtered;
+      return next;
+    });
   };
 
   const addHighlightsToCurrentPage = useCallback(
@@ -1627,6 +1666,7 @@ export default function PdfViewer({
         const formData = buildEditApplyFormData({
           sourceBytes,
           fileName,
+          rotation: activeRotation,
           textEditsByPage,
           imageReplacementsByPage,
         });
@@ -1772,6 +1812,7 @@ export default function PdfViewer({
       if (totalRedactionsCount > 0 && pdfDocRef.current) {
         const result = await flattenRedactedDocToPdf({
           pdfDoc: pdfDocRef.current,
+          currentPage: pageNum,
           redactionsByPage,
           watermarkConfig,
           stripMetadata: stripMetadataOnRedact,
@@ -2296,9 +2337,21 @@ export default function PdfViewer({
                     height: `${box.h * 100}%`,
                     backgroundColor: box.fill || "#000000",
                   }}
-                  className="pointer-events-none absolute flex items-center justify-center border border-slate-700/60 text-[10px] font-bold tracking-wider text-slate-400"
+                  className="group absolute flex items-center justify-center border border-slate-700/60 text-[10px] font-bold tracking-wider text-slate-400"
                 >
-                  {box.label || "REDACTED"}
+                  <span className="pointer-events-none">{box.label || "REDACTED"}</span>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeRedactionBox(box.id);
+                    }}
+                    aria-label="Remove redaction"
+                    className="ml-1.5 rounded bg-black/75 px-1 py-0.5 text-[9px] text-white opacity-80 hover:bg-red-700 group-hover:opacity-100"
+                  >
+                    ×
+                  </button>
                 </div>
               ))}
 
@@ -2315,9 +2368,21 @@ export default function PdfViewer({
                     backgroundColor: edit.bgFill || "#ffffff",
                     fontSize: `${Math.max(10, (edit.fontSize || 12) * scale * 0.75)}px`,
                   }}
-                  className="pointer-events-none absolute overflow-hidden border border-blue-500/70 px-1 leading-tight"
+                  className="group absolute overflow-hidden border border-blue-500/70 px-1 leading-tight"
                 >
-                  {edit.text}
+                  <span className="pointer-events-none">{edit.text}</span>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeTextEdit(edit.id);
+                    }}
+                    aria-label="Remove text edit"
+                    className="absolute top-0.5 right-0.5 rounded bg-blue-900/80 px-1 text-[9px] text-white hover:bg-red-700"
+                  >
+                    ×
+                  </button>
                 </div>
               ))}
 
@@ -2331,9 +2396,21 @@ export default function PdfViewer({
                     width: `${img.w * 100}%`,
                     height: `${img.h * 100}%`,
                   }}
-                  className="pointer-events-none absolute flex items-center justify-center border border-emerald-600/80 bg-emerald-500/15 text-[10px] font-semibold text-emerald-950"
+                  className="group absolute flex items-center justify-center border border-emerald-600/80 bg-emerald-500/15 text-[10px] font-semibold text-emerald-950"
                 >
-                  IMG REPLACED
+                  <span className="pointer-events-none">IMG REPLACED</span>
+                  <button
+                    type="button"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      removeImageReplacement(img.id);
+                    }}
+                    aria-label="Remove image replacement"
+                    className="absolute top-0.5 right-0.5 rounded bg-emerald-900/80 px-1 text-[9px] text-white hover:bg-red-700"
+                  >
+                    ×
+                  </button>
                 </div>
               ))}
 
@@ -2379,7 +2456,7 @@ export default function PdfViewer({
         <aside
           id="inkpdf-notes-panel"
           aria-label="OCR Search and Notes"
-          inert={!notesPanelOpen}
+          inert={!notesPanelOpen ? "" : undefined}
           className={`${
             notesPanelOpen ? "flex" : "hidden"
           } w-80 shrink-0 flex-col border-l border-slate-200 bg-white text-xs`}
