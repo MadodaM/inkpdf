@@ -470,10 +470,11 @@ export default function PdfConverter({
   const authorizeAndLogQuota = async (
     operationName,
     fallbackName,
-    overrideRedemptionToken = ""
+    overrideRedemptionToken = "",
+    { keepTokenUntilComplete = false } = {}
   ) => {
     if (hasSubscription) {
-      return { token: authToken, blockedByPaywall: false };
+      return { token: authToken, redemptionToken: "", blockedByPaywall: false };
     }
 
     if (!authToken && !user) {
@@ -491,7 +492,7 @@ export default function PdfConverter({
     if (usageRes?.status === 402 || usageRes?.code === "ITEMISED_PAYMENT_REQUIRED") {
       setOperationRedemptionToken(operationName, "");
       openItemisedCheckout(operationName, usageRes, fallbackName);
-      return { token: authToken, blockedByPaywall: true };
+      return { token: authToken, redemptionToken: "", blockedByPaywall: true };
     }
 
     if (usageRes instanceof Error) {
@@ -503,14 +504,20 @@ export default function PdfConverter({
       throw usageRes;
     }
 
-    setOperationRedemptionToken(operationName, "");
-    try {
-      window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${operationName}`);
-    } catch {
-      // ignore
+    if (!keepTokenUntilComplete) {
+      setOperationRedemptionToken(operationName, "");
+      try {
+        window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${operationName}`);
+      } catch {
+        // ignore
+      }
     }
 
-    return { token: authToken, blockedByPaywall: false };
+    return {
+      token: authToken,
+      redemptionToken: savedRedemption,
+      blockedByPaywall: false,
+    };
   };
 
   const convertImagesToPdf = async (overrideRedemptionToken = "") => {
@@ -755,11 +762,10 @@ export default function PdfConverter({
       return;
     }
 
-    const { token, blockedByPaywall } = await authorizeAndLogQuota(
-      opName,
-      outName,
-      overrideRedemptionToken
-    );
+    const { token, redemptionToken: tokenToSend, blockedByPaywall } =
+      await authorizeAndLogQuota(opName, outName, overrideRedemptionToken, {
+        keepTokenUntilComplete: true,
+      });
     if (blockedByPaywall) return;
 
     setProgressText(`Converting PDF to .${targetOfficeFormat.toUpperCase()}...`);
@@ -767,18 +773,34 @@ export default function PdfConverter({
     const formData = new FormData();
     formData.append("file", file);
     formData.append("targetFormat", targetOfficeFormat);
+    if (tokenToSend) {
+      formData.append("redemptionToken", tokenToSend);
+    }
 
     const res = await fetch(`${API_BASE}/api/convert/pdf-to-office`, {
       method: "POST",
       headers: {
         Authorization: `Bearer ${token}`,
+        ...(tokenToSend ? { "X-Redemption-Token": tokenToSend } : {}),
       },
       body: formData,
     });
 
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
+      if (res.status === 402 || res.status === 403) {
+        setOperationRedemptionToken(opName, "");
+        openItemisedCheckout(opName, errData, outName);
+        return;
+      }
       throw new Error(errData.error || `Conversion failed (${res.status}).`);
+    }
+
+    setOperationRedemptionToken(opName, "");
+    try {
+      window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${opName}`);
+    } catch {
+      // ignore
     }
 
     const outBlob = await res.blob();
