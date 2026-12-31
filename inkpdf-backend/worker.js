@@ -5,6 +5,7 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import bcrypt from 'bcryptjs';
 import { Client } from 'pg';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { Container, getContainer } from "@cloudflare/containers";
 import {
   sendSigningInviteEmail,
   sendEnvelopeCompletedEmail,
@@ -16,6 +17,10 @@ import {
   sendEnvelopeWhatsAppTemplate,
 } from './services/whatsappTwilio.js';
 import accountRoutes from './Routes/account.js';
+export class PdfOfficeContainer extends Container {
+	defaultPort = 3001;
+	sleepAfter = "10m";
+}
 
 const app = new Hono();
 const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
@@ -153,6 +158,35 @@ function timingSafeHexEqual(a, b) {
   return diff === 0;
 }
 
+async function forwardToPdfOffice(request, env) {
+  if (!env.PDF_OFFICE_CONTAINER) {
+    return Response.json(
+      { error: 'PDF_OFFICE_CONTAINER binding missing' },
+      { status: 501 }
+    );
+  }
+
+  const stub = getContainer(env.PDF_OFFICE_CONTAINER, 'pdf-office-singleton');
+  const headers = new Headers(request.headers);
+  const sidecarKey = String(env.PDF_TO_OFFICE_API_KEY || '').trim();
+  if (sidecarKey) {
+    headers.set('Authorization', `Bearer ${sidecarKey}`);
+  } else {
+    headers.delete('Authorization');
+  }
+
+  const targetUrl = new URL(request.url);
+  targetUrl.pathname = '/convert/pdf-to-office';
+
+  return stub.fetch(
+    new Request(targetUrl.toString(), {
+      method: request.method,
+      headers,
+      body: request.body,
+    })
+  );
+}
+
 export async function verifyMetaSignature(rawBodyText, signatureHeader, appSecret) {
   if (!signatureHeader?.startsWith('sha256=') || !appSecret) return false;
   const expectedHex = signatureHeader.slice('sha256='.length).trim().toLowerCase();
@@ -193,7 +227,6 @@ export async function handleWhatsAppWebhook(request, env, db) {
     return new Response('Invalid signature', { status: 401 });
   }
 
-  // Status callback (queued | sent | delivered | read | failed | undelivered)
   const messageSid = params.MessageSid || params.SmsSid;
   const messageStatus = params.MessageStatus || params.SmsStatus;
   const errDetail = params.ErrorMessage || params.ErrorCode || null;
@@ -209,7 +242,6 @@ export async function handleWhatsAppWebhook(request, env, db) {
     );
   }
 
-  // Inbound opt-out handling (STOP / UNSUBSCRIBE / OPT OUT / OPTOUT)
   const text = String(params.Body || '').trim().toUpperCase();
   const fromE164 = normalizeE164(params.From);
   if (fromE164 && ['STOP', 'UNSUBSCRIBE', 'OPT OUT', 'OPTOUT'].includes(text)) {
@@ -510,17 +542,61 @@ async function isActiveProUser(env, userId) {
   }
 }
 
-async function verifyItemisedRedemptionToken(env, userId, rawToken, allowedOperations) {
-  if (!rawToken || typeof rawToken !== 'string') return false;
+async function ensureConsumedRedemptionTokensTable(client) {
+  await client.query(`
+    CREATE TABLE IF NOT EXISTS consumed_redemption_tokens (
+      jti TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      entitlement_id TEXT NOT NULL,
+      operation TEXT NOT NULL,
+      consumed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+}
+
+async function verifyAndConsumeRedemptionToken(
+  client,
+  env,
+  userId,
+  rawToken,
+  allowedOperations
+) {
+  if (!rawToken || typeof rawToken !== 'string') return null;
+  let claim;
   try {
-    const claim = await verify(rawToken.trim(), env.JWT_SECRET, 'HS256');
-    if (claim?.purpose !== 'itemised_redemption') return false;
-    if (String(claim?.userId) !== String(userId)) return false;
-    if (!claim?.entitlementId) return false;
-    return allowedOperations.has(String(claim?.operation || ''));
+    claim = await verify(rawToken.trim(), env.JWT_SECRET, 'HS256');
   } catch {
-    return false;
+    return null;
   }
+
+  if (claim?.purpose !== 'itemised_redemption') return null;
+  if (String(claim?.userId) !== String(userId)) return null;
+  if (!claim?.entitlementId || !claim?.jti) return null;
+  if (!allowedOperations.has(normalizeOperation(claim?.operation))) return null;
+
+  await ensureConsumedRedemptionTokensTable(client);
+  const inserted = await client.query(
+    `INSERT INTO consumed_redemption_tokens (jti, user_id, entitlement_id, operation)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (jti) DO NOTHING
+     RETURNING jti`,
+    [
+      String(claim.jti),
+      String(userId),
+      String(claim.entitlementId),
+      normalizeOperation(claim.operation),
+    ]
+  );
+
+  if (inserted.rows.length === 0) return null;
+  return claim;
+}
+
+async function releaseConsumedRedemptionToken(client, jti) {
+  if (!jti) return;
+  await client
+    .query(`DELETE FROM consumed_redemption_tokens WHERE jti = $1`, [String(jti)])
+    .catch(() => {});
 }
 
 async function enforceProRoute(c, featureCode, errorMessage) {
@@ -1134,128 +1210,181 @@ app.post('/api/convert/url-to-pdf', async (c) => {
   }
 });
 
-// Tier 2 Format Conversion: PDF -> Word / Excel / PowerPoint (Pro OR valid R19.99 redemptionToken)
+// Tier 2 Format Conversion: PDF -> Word / Excel / PowerPoint (Pro OR valid single-use R19.99 redemptionToken)
+const OFFICE_MIME = {
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+};
+
+function hasZipMagic(bytes) {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    bytes[2] === 0x03 &&
+    bytes[3] === 0x04
+  );
+}
+
+function hasPdfMagic(bytes) {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x25 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46
+  );
+}
+
 app.post('/api/convert/pdf-to-office', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
 
-  if (!c.env.CONVERTER_SERVICE_URL) {
-    return c.json(
-      { error: 'Office conversion engine is not configured (missing CONVERTER_SERVICE_URL).' },
-      501
-    );
+  const isPro = await isActiveProUser(c.env, payload.userId);
+  const headerToken = c.req.header('X-Redemption-Token') || '';
+
+  const incoming = await c.req.parseBody();
+  const file = incoming.file;
+  const targetFormat = String(incoming.targetFormat || 'docx').toLowerCase();
+  const bodyToken = typeof incoming.redemptionToken === 'string' ? incoming.redemptionToken : '';
+  const redemptionToken = (headerToken || bodyToken).trim();
+
+  let consumedClaim = null;
+  if (!isPro) {
+    let client;
+    try {
+      client = await getDb(c.env);
+      await client.query('BEGIN');
+      consumedClaim = await verifyAndConsumeRedemptionToken(
+        client,
+        c.env,
+        payload.userId,
+        redemptionToken,
+        new Set(['pdf_to_office'])
+      );
+      await client.query('COMMIT');
+    } catch (err) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      console.error('Redemption token check error:', err);
+      return c.json({ error: 'Unable to verify download entitlement.' }, 500);
+    } finally {
+      if (client) await client.end().catch(() => {});
+    }
+
+    if (!consumedClaim) {
+      return c.json(
+        {
+          error: 'InkPDF Pro subscription or a valid single-use R19.99 download token is required.',
+          code: 'ITEMISED_PAYMENT_REQUIRED',
+          operation: 'pdf_to_office',
+          amountCents: ITEMISED_PRICE_CENTS,
+          currency: 'ZAR',
+        },
+        402
+      );
+    }
   }
 
-  let formData;
-  try {
-    formData = await c.req.formData();
-  } catch {
-    return c.json({ error: 'Expected multipart/form-data payload' }, 400);
-  }
-
-  const file = formData.get('file');
-  const targetFormat = String(formData.get('targetFormat') || 'docx').toLowerCase().trim();
-  const headerRedemptionToken = c.req.header('X-Redemption-Token') || '';
-  const formRedemptionToken = formData.get('redemptionToken');
-  const redemptionToken = String(
-    headerRedemptionToken || (typeof formRedemptionToken === 'string' ? formRedemptionToken : '')
-  ).trim();
+  const refundConsumedToken = async () => {
+    if (!consumedClaim?.jti) return;
+    let client;
+    try {
+      client = await getDb(c.env);
+      await releaseConsumedRedemptionToken(client, consumedClaim.jti);
+    } finally {
+      if (client) await client.end().catch(() => {});
+    }
+  };
 
   if (!file || typeof file.arrayBuffer !== 'function') {
-    return c.json({ error: 'Missing PDF file in form data' }, 400);
+    await refundConsumedToken();
+    return c.json({ error: 'Missing PDF file upload' }, 400);
   }
-
-  if (!ALLOWED_OFFICE_FORMATS.has(targetFormat)) {
-    return c.json({ error: 'Unsupported target format. Use docx, xlsx, or pptx.' }, 400);
+  if (!OFFICE_MIME[targetFormat]) {
+    await refundConsumedToken();
+    return c.json({ error: 'Unsupported targetFormat' }, 400);
   }
-
-  const isPro = await isActiveProUser(c.env, payload.userId).catch(() => false);
-  const allowedOps = new Set(['pdf_to_office', `convert_pdf_to_${targetFormat}`]);
-  const hasValidRedemption = isPro
-    ? true
-    : await verifyItemisedRedemptionToken(c.env, payload.userId, redemptionToken, allowedOps);
-
-  if (!hasValidRedemption) {
-    return c.json(
-      {
-        error:
-          'InkPDF Pro subscription or valid R19.99 redemption token is required for PDF to Word, Excel, or PowerPoint conversion.',
-        code: 'PRO_OR_ENTITLEMENT_REQUIRED',
-        feature: 'pdf_to_office',
-        plan: 'InkPDF Pro (ZAR)',
-        amountZar: 150,
-        checkoutEndpoint: '/api/create-checkout-session',
-      },
-      403
-    );
-  }
-
   if (typeof file.size === 'number' && file.size > MAX_CONVERT_FILE_BYTES) {
+    await refundConsumedToken();
     return c.json({ error: 'PDF exceeds 25 MB limit' }, 413);
   }
 
   const rawBytes = new Uint8Array(await file.arrayBuffer());
   if (rawBytes.byteLength > MAX_CONVERT_FILE_BYTES) {
+    await refundConsumedToken();
     return c.json({ error: 'PDF exceeds 25 MB limit' }, 413);
   }
   if (!startsWithPdfHeader(rawBytes)) {
+    await refundConsumedToken();
     return c.json({ error: 'Uploaded file is not a valid PDF' }, 415);
   }
 
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), CONVERT_TIMEOUT_MS);
+  const forwardForm = new FormData();
+  forwardForm.append(
+    'file',
+    new Blob([rawBytes], { type: 'application/pdf' }),
+    file.name || 'document.pdf'
+  );
+  forwardForm.append('targetFormat', targetFormat);
 
+  const forwardReq = new Request(c.req.url, {
+    method: 'POST',
+    body: forwardForm,
+  });
+
+  let upstream;
   try {
-    const forwardForm = new FormData();
-    forwardForm.append(
-      'files',
-      new Blob([rawBytes], { type: 'application/pdf' }),
-      file.name || 'document.pdf'
-    );
-    forwardForm.append('targetFormat', targetFormat);
-
-    const headers = {};
-    if (c.env.CONVERTER_API_KEY) {
-      headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
-    }
-
-    const upstream = await fetch(
-      buildServiceUrl(c.env.CONVERTER_SERVICE_URL, '/forms/libreoffice/convert'),
-      {
-        method: 'POST',
-        headers,
-        body: forwardForm,
-        signal: controller.signal,
-      }
-    );
-
-    clearTimeout(timeoutId);
-
-    if (!upstream.ok) {
-      return c.json(
-        { error: await parseUpstreamError(upstream, 'Office conversion service failed') },
-        502
-      );
-    }
-
-    const convertedBytes = new Uint8Array(await upstream.arrayBuffer());
-    return new Response(convertedBytes, {
-      status: 200,
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': String(convertedBytes.byteLength),
-        'Cache-Control': 'no-store, private',
-        'X-Content-Type-Options': 'nosniff',
-      },
-    });
+    upstream = await forwardToPdfOffice(forwardReq, c.env);
   } catch (err) {
-    clearTimeout(timeoutId);
-    const isTimeout = err?.name === 'AbortError';
+    await refundConsumedToken();
     return c.json(
-      { error: isTimeout ? 'Office conversion timed out' : 'Failed to convert PDF to Office format' },
-      isTimeout ? 504 : 502
+      {
+        error: 'Failed to reach PDF-to-Office container',
+        detail: String(err?.message || err).slice(0, 300),
+      },
+      502
     );
   }
+
+  if (!upstream.ok) {
+    await refundConsumedToken();
+    const detail = await upstream.text().catch(() => '');
+    return c.json(
+      {
+        error: 'Container conversion failed',
+        status: upstream.status,
+        detail: detail.slice(0, 500),
+      },
+      502
+    );
+  }
+
+  const buf = new Uint8Array(await upstream.arrayBuffer());
+  if (hasPdfMagic(buf)) {
+    await refundConsumedToken();
+    return c.json(
+      { error: 'Upstream returned PDF bytes instead of an Office archive' },
+      502
+    );
+  }
+  if (!hasZipMagic(buf)) {
+    await refundConsumedToken();
+    return c.json(
+      { error: 'Upstream returned invalid/corrupted OOXML bytes' },
+      502
+    );
+  }
+
+  const baseName = String(file.name || 'converted').replace(/\.pdf$/i, '');
+  return new Response(buf, {
+    status: 200,
+    headers: {
+      'Content-Type': OFFICE_MIME[targetFormat],
+      'Content-Disposition': `attachment; filename="${baseName}.${targetFormat}"`,
+      'X-Content-Type-Options': 'nosniff',
+    },
+  });
 });
 
 // Tier 3 In-Document Text & Image Editing
@@ -3267,43 +3396,77 @@ app.get('/api/usage/status', async (c) => {
 });
 
 // Helper: claim one unredeemed entitlement inside an open transaction
-async function claimDownloadEntitlement(client, { userId, operation, artifactId = null }) {
-  const res = artifactId
+function normalizeOperation(op) {
+  const raw = String(op || 'merge').trim().toLowerCase().replace(/-/g, '_');
+  if (
+    raw === 'pdf_to_docx' ||
+    raw === 'pdf_to_xlsx' ||
+    raw === 'pdf_to_pptx' ||
+    raw === 'convert_pdf_to_docx' ||
+    raw === 'convert_pdf_to_xlsx' ||
+    raw === 'convert_pdf_to_pptx' ||
+    raw === 'convert_pdf_to_office'
+  ) {
+    return 'pdf_to_office';
+  }
+  return raw || 'merge';
+}
+
+function operationsMatch(storedOp, requestedOp) {
+  const a = normalizeOperation(storedOp);
+  const b = normalizeOperation(requestedOp);
+  return a === b;
+}
+
+async function findOrClaimDownloadEntitlement(
+  client,
+  { userId, operation, artifactId = null, markRedeemed = false }
+) {
+  const normOp = normalizeOperation(operation);
+  const candidates =
+    normOp === 'pdf_to_office'
+      ? ['pdf_to_office', 'pdf-to-office', 'merge']
+      : [operation, normOp];
+
+  const rowRes = artifactId
     ? await client.query(
-        `SELECT id, operation, artifact_id
+        `SELECT id, operation, artifact_id, redeemed_at
          FROM download_entitlements
          WHERE user_id = $1
-           AND operation = $2
-           AND artifact_id = $3
-           AND redeemed_at IS NULL
+           AND LOWER(REPLACE(operation, '-', '_')) = ANY($2::text[])
+           AND (artifact_id = $3 OR artifact_id IS NULL)
            AND (expires_at IS NULL OR expires_at > NOW())
-         ORDER BY created_at ASC
+         ORDER BY (redeemed_at IS NULL) DESC,
+                  (artifact_id = $3) DESC,
+                  created_at DESC
          LIMIT 1
          FOR UPDATE SKIP LOCKED`,
-        [userId, operation, artifactId]
+        [userId, candidates.map(normalizeOperation), artifactId]
       )
     : await client.query(
-        `SELECT id, operation, artifact_id
+        `SELECT id, operation, artifact_id, redeemed_at
          FROM download_entitlements
          WHERE user_id = $1
-           AND operation = $2
-           AND redeemed_at IS NULL
+           AND LOWER(REPLACE(operation, '-', '_')) = ANY($2::text[])
            AND (expires_at IS NULL OR expires_at > NOW())
-         ORDER BY created_at ASC
+         ORDER BY (redeemed_at IS NULL) DESC,
+                  created_at DESC
          LIMIT 1
          FOR UPDATE SKIP LOCKED`,
-        [userId, operation]
+        [userId, candidates.map(normalizeOperation)]
       );
 
-  const row = res.rows[0];
+  const row = rowRes.rows[0];
   if (!row) return null;
 
-  await client.query(
-    `UPDATE download_entitlements
-     SET redeemed_at = NOW()
-     WHERE id = $1`,
-    [row.id]
-  );
+  if (markRedeemed && !row.redeemed_at) {
+    await client.query(
+      `UPDATE download_entitlements
+       SET redeemed_at = NOW()
+       WHERE id = $1`,
+      [row.id]
+    );
+  }
 
   return row;
 }
@@ -3328,10 +3491,12 @@ app.post('/api/usage/log', async (c) => {
     typeof body.artifactId === 'string' && body.artifactId.trim()
       ? body.artifactId.trim()
       : null;
-  const redemptionToken =
+  const headerToken = c.req.header('X-Redemption-Token') || '';
+  const bodyToken =
     typeof body.redemptionToken === 'string' && body.redemptionToken.trim()
       ? body.redemptionToken.trim()
-      : null;
+      : '';
+  const redemptionToken = (headerToken || bodyToken).trim() || null;
 
   const isEnvelopeOp = ENVELOPE_OPERATIONS.has(operation);
   const requiresPro = PRO_ONLY_OPERATIONS.has(operation);
@@ -3370,26 +3535,27 @@ app.post('/api/usage/log', async (c) => {
       : 'itemised_entitlement';
 
     if (!isPro && !isEnvelopeOp && ITEMISED_OPERATIONS.has(operation)) {
-      let verifiedRedemption = false;
+      const allowedOps =
+        normalizeOperation(operation) === 'pdf_to_office'
+          ? new Set(['pdf_to_office', 'merge'])
+          : new Set([normalizeOperation(operation)]);
 
-      if (redemptionToken) {
-        try {
-          const claim = await verify(redemptionToken, c.env.JWT_SECRET, 'HS256');
-          verifiedRedemption =
-            claim?.purpose === 'itemised_redemption' &&
-            String(claim?.userId) === String(payload.userId) &&
-            claim?.operation === operation &&
-            Boolean(claim?.entitlementId);
-        } catch {
-          verifiedRedemption = false;
-        }
-      }
+      const consumedClaim = redemptionToken
+        ? await verifyAndConsumeRedemptionToken(
+            client,
+            c.env,
+            payload.userId,
+            redemptionToken,
+            allowedOps
+          )
+        : null;
 
-      if (!verifiedRedemption) {
-        const claimed = await claimDownloadEntitlement(client, {
+      if (!consumedClaim) {
+        const claimed = await findOrClaimDownloadEntitlement(client, {
           userId: payload.userId,
           operation,
           artifactId,
+          markRedeemed: true,
         });
 
         if (!claimed) {
@@ -3433,13 +3599,13 @@ app.post('/api/usage/log', async (c) => {
   }
 });
 
-// Redeem Yoco itemised download entitlement (idempotent per entitlement via short-lived token)
+// Redeem Yoco itemised download entitlement (single-use jti via short-lived token)
 app.post('/api/downloads/redeem', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
 
   const body = await c.req.json().catch(() => ({}));
-  const operation = String(body?.operation || 'merge').trim();
+  const operation = normalizeOperation(body?.operation || 'merge');
   const artifactId =
     typeof body?.artifactId === 'string' && body.artifactId.trim()
       ? body.artifactId.trim()
@@ -3450,17 +3616,36 @@ app.post('/api/downloads/redeem', async (c) => {
     client = await getDb(c.env);
     await client.query('BEGIN');
 
-    const claimed = await claimDownloadEntitlement(client, {
+    let entitlement = await findOrClaimDownloadEntitlement(client, {
       userId: payload.userId,
       operation,
       artifactId,
+      markRedeemed: true,
     });
 
-    if (!claimed) {
+    if (!entitlement) {
+      const recent = await client.query(
+        `SELECT id, operation, artifact_id
+         FROM download_entitlements
+         WHERE user_id = $1
+           AND LOWER(REPLACE(operation, '-', '_')) = ANY($2::text[])
+           AND redeemed_at IS NOT NULL
+           AND redeemed_at >= NOW() - INTERVAL '10 minutes'
+         ORDER BY redeemed_at DESC
+         LIMIT 1`,
+        [
+          payload.userId,
+          operation === 'pdf_to_office' ? ['pdf_to_office', 'merge'] : [operation],
+        ]
+      );
+      entitlement = recent.rows[0] || null;
+    }
+
+    if (!entitlement) {
       await client.query('ROLLBACK');
       return c.json(
         {
-          error: 'Payment confirmation pending. Please retry in a moment.',
+          error: 'No valid entitlement found. Payment confirmation may still be pending.',
           code: 'ITEMISED_PAYMENT_REQUIRED',
         },
         402
@@ -3469,13 +3654,15 @@ app.post('/api/downloads/redeem', async (c) => {
 
     await client.query('COMMIT');
 
+    const jti = crypto.randomUUID();
     const redemptionToken = await sign(
       {
+        jti,
         purpose: 'itemised_redemption',
         userId: payload.userId,
-        operation,
-        entitlementId: claimed.id,
-        exp: Math.floor(Date.now() / 1000) + 300, // 5 minutes to complete download log
+        operation: normalizeOperation(entitlement.operation || operation),
+        entitlementId: entitlement.id,
+        exp: Math.floor(Date.now() / 1000) + 300,
       },
       c.env.JWT_SECRET,
       'HS256'
@@ -3484,7 +3671,7 @@ app.post('/api/downloads/redeem', async (c) => {
     return c.json({
       ok: true,
       redeemed: true,
-      entitlementId: claimed.id,
+      entitlementId: entitlement.id,
       redemptionToken,
     });
   } catch (err) {
@@ -3702,19 +3889,31 @@ app.post('/api/webhooks/yoco', async (c) => {
         [userId, operation, artifactId, transactionId, amountCents, currency]
       );
     } else {
-      await client.query(
-        `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
-         VALUES ($1, 'pro', 'active', NOW() + INTERVAL '30 days', NOW())
-         ON CONFLICT (user_id)
-         DO UPDATE SET
-           plan_type = 'pro',
-           status = 'active',
-           current_period_end = GREATEST(
-             COALESCE(subscriptions.current_period_end, NOW()),
-             NOW()
-           ) + INTERVAL '30 days'`,
+      const updatedSub = await client.query(
+        `UPDATE subscriptions
+         SET plan_type = 'pro',
+             status = 'active',
+             current_period_end = GREATEST(
+               COALESCE(current_period_end, NOW()),
+               NOW()
+             ) + INTERVAL '30 days'
+         WHERE id = (
+           SELECT id FROM subscriptions
+           WHERE user_id = $1
+           ORDER BY created_at DESC
+           LIMIT 1
+         )
+         RETURNING id`,
         [userId]
       );
+
+      if (updatedSub.rowCount === 0) {
+        await client.query(
+          `INSERT INTO subscriptions (user_id, plan_type, status, current_period_end, created_at)
+           VALUES ($1, 'pro', 'active', NOW() + INTERVAL '30 days', NOW())`,
+          [userId]
+        );
+      }
     }
 
     const userRes = await client.query(

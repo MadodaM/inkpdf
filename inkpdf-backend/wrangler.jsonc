@@ -20,5 +20,28 @@
 			"bucket_name": "inkpdf-envelopes",
 			"remote": true
 		}
+	],
+	"containers": [
+		{
+			"class_name": "PdfOfficeContainer",
+			"image": "../pdf-office-sidecar/Dockerfile",
+			"max_instances": 1
+		}
+	],
+	"durable_objects": {
+		"bindings": [
+			{
+				"class_name": "PdfOfficeContainer",
+				"name": "PDF_OFFICE_CONTAINER"
+			}
+		]
+	},
+	"migrations": [
+		{
+			"new_sqlite_classes": [
+				"PdfOfficeContainer"
+			],
+			"tag": "v2-pdf-office-container"
+		}
 	]
 }
