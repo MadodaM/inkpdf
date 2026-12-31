@@ -3535,47 +3535,56 @@ app.post('/api/usage/log', async (c) => {
       : 'itemised_entitlement';
 
     if (!isPro && !isEnvelopeOp && ITEMISED_OPERATIONS.has(operation)) {
+      const normalizedOp = normalizeOperation(operation);
       const allowedOps =
-        normalizeOperation(operation) === 'pdf_to_office'
+        normalizedOp === 'pdf_to_office'
           ? new Set(['pdf_to_office', 'merge'])
-          : new Set([normalizeOperation(operation)]);
+          : new Set([normalizedOp]);
 
-      const consumedClaim = redemptionToken
-        ? await verifyAndConsumeRedemptionToken(
-            client,
-            c.env,
-            payload.userId,
-            redemptionToken,
-            allowedOps
-          )
-        : null;
+      let entitled = false;
 
-      if (!consumedClaim) {
+      if (redemptionToken) {
+        const consumedClaim = await verifyAndConsumeRedemptionToken(
+          client,
+          c.env,
+          payload.userId,
+          redemptionToken,
+          allowedOps
+        );
+        if (consumedClaim) {
+          entitled = true;
+          billingMode = 'itemised_redeemed';
+        }
+      }
+
+      if (!entitled) {
         const claimed = await findOrClaimDownloadEntitlement(client, {
           userId: payload.userId,
-          operation,
+          operation: normalizedOp,
           artifactId,
           markRedeemed: true,
         });
-
-        if (!claimed) {
-          await client.query('ROLLBACK');
-          return c.json(
-            {
-              error: 'Itemised payment of R19.99 is required to download this PDF operation.',
-              code: 'ITEMISED_PAYMENT_REQUIRED',
-              operation,
-              artifactId,
-              amountCents: ITEMISED_PRICE_CENTS,
-              currency: 'ZAR',
-              checkoutMode: 'itemised_download',
-              gateway: 'yoco',
-            },
-            402
-          );
+        if (claimed) {
+          entitled = true;
+          billingMode = 'itemised_entitlement';
         }
-      } else {
-        billingMode = 'itemised_redeemed';
+      }
+
+      if (!entitled) {
+        await client.query('ROLLBACK');
+        return c.json(
+          {
+            error: 'Itemised payment of R19.99 is required to download this PDF operation.',
+            code: 'ITEMISED_PAYMENT_REQUIRED',
+            operation,
+            artifactId,
+            amountCents: ITEMISED_PRICE_CENTS,
+            currency: 'ZAR',
+            checkoutMode: 'itemised_download',
+            gateway: 'yoco',
+          },
+          402
+        );
       }
     }
 
