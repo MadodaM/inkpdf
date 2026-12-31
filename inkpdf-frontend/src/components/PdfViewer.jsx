@@ -270,7 +270,7 @@ function postEditApplyWithProgress({
       const status = xhr.status;
       const buf = xhr.response;
 
-      if (status === 403) {
+      if (status === 402 || status === 403) {
         let parsed = {};
         try {
           parsed = JSON.parse(new TextDecoder().decode(buf || new ArrayBuffer(0)));
@@ -511,6 +511,12 @@ export default function PdfViewer({
   onOperationComplete,
   apiBaseUrl = "",
   authToken = "",
+  redemptionToken = "",
+  itemisedAmountCents = 1999,
+  itemisedCurrency = "ZAR",
+  onRequestItemizedCheckout,
+  onConsumeRedemptionToken,
+  defaultUseServerEditExport = true,
 }) {
   const fileInputRef = useRef(null);
   const replacementImageInputRef = useRef(null);
@@ -576,7 +582,9 @@ export default function PdfViewer({
   const [editFontSize, setEditFontSize] = useState(12);
   const [editTextColor, setEditTextColor] = useState("#0f172a");
   const [editModeType, setEditModeType] = useState("overlay"); // "overlay" | "reflow"
-  const [useServerEditExport, setUseServerEditExport] = useState(true);
+  const [useServerEditExport, setUseServerEditExport] = useState(
+    Boolean(defaultUseServerEditExport)
+  );
 
   // Tier 1 Note-Taking & Comments state
   const [notesPanelOpen, setNotesPanelOpen] = useState(true);
@@ -595,6 +603,10 @@ export default function PdfViewer({
       );
       if (progressClearTimeoutRef.current) {
         clearTimeout(progressClearTimeoutRef.current);
+      }
+      if (pdfDocRef.current && typeof pdfDocRef.current.destroy === "function") {
+        pdfDocRef.current.destroy().catch(() => {});
+        pdfDocRef.current = null;
       }
     };
   }, []);
@@ -674,6 +686,7 @@ export default function PdfViewer({
     !isPro && !isEditingExistingNote && totalNotesCount >= maxNotes;
   const exportQuotaExceeded = !isPro && usedPdfExportsCount >= maxPdfExports;
   const canUseRedactionPro = isPro || !requireProForRedaction;
+  const hasValidItemisedToken = Boolean(String(redemptionToken || "").trim());
   const activeRotation = (((rotation % 360) + 360) % 360);
 
   const ocrMatches = React.useMemo(() => {
@@ -708,6 +721,35 @@ export default function PdfViewer({
       });
     },
     [onQuotaExceeded, isPro, fileName, pageNum]
+  );
+
+  const triggerItemisedCheckout = useCallback(
+    (operation, feature, serverPayload = null) => {
+      const detail = {
+        action: operation,
+        feature,
+        tier: isPro ? "pro" : "free",
+        amountCents: serverPayload?.amountCents ?? itemisedAmountCents,
+        currency: serverPayload?.currency ?? itemisedCurrency,
+        operation: serverPayload?.operation ?? operation,
+        fileName,
+        pageNum,
+      };
+      if (typeof onRequestItemizedCheckout === "function") {
+        onRequestItemizedCheckout(detail);
+      } else {
+        onQuotaExceeded?.(detail);
+      }
+    },
+    [
+      fileName,
+      isPro,
+      itemisedAmountCents,
+      itemisedCurrency,
+      onQuotaExceeded,
+      onRequestItemizedCheckout,
+      pageNum,
+    ]
   );
 
   const triggerRedactionPaywall = useCallback(
@@ -1020,7 +1062,7 @@ export default function PdfViewer({
   };
 
   const handleSelectEditTool = (tool) => {
-    if (!isPro) {
+    if (!isPro && !hasValidItemisedToken) {
       triggerInDocEditPaywall(tool === "image" ? "replace_image" : "edit_text");
       return;
     }
@@ -1044,17 +1086,23 @@ export default function PdfViewer({
   const addHighlightsToCurrentPage = useCallback(
     (rects, color = highlightColor) => {
       if (!rects || rects.length === 0) return;
-      const entries = rects.map((r, idx) => ({
-        id: `${Date.now()}-${pageNum}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
-        color,
-        ...r,
-      }));
+      const entries = rects.map((r, idx) => {
+        const normalized = normalizeBoxForPageRotation(r, activeRotation);
+        return {
+          id: `${Date.now()}-${pageNum}-${idx}-${Math.random().toString(36).slice(2, 7)}`,
+          color,
+          x: normalized.x,
+          y: normalized.y,
+          w: normalized.w,
+          h: normalized.h,
+        };
+      });
       setHighlightsByPage((prev) => ({
         ...prev,
         [pageNum]: [...(prev[pageNum] || []), ...entries],
       }));
     },
-    [highlightColor, pageNum]
+    [activeRotation, highlightColor, pageNum]
   );
 
   const removeNotesForHighlightIds = (targetPage, removedIds) => {
@@ -1447,8 +1495,9 @@ export default function PdfViewer({
   const handleDownloadHighlightedPdf = async (timeoutMs = 30000) => {
     setError("");
 
-    if (exportQuotaExceeded) {
-      triggerQuotaExceeded("export_pdf", usedPdfExportsCount, maxPdfExports);
+    const canBypassFreeExportQuota = isPro || hasValidItemisedToken;
+    if (!canBypassFreeExportQuota && exportQuotaExceeded) {
+      triggerItemisedCheckout("export_pdf", "export_annotated_pdf");
       return;
     }
 
@@ -1504,6 +1553,13 @@ export default function PdfViewer({
       if (!job.isCurrent()) return;
       setExportProgress({ phase: "done", pct: 100 });
 
+      if (redemptionToken && !isPro) {
+        onConsumeRedemptionToken?.(redemptionToken, {
+          status: 200,
+          operation: "export_annotated_pdf",
+        });
+      }
+
       onPdfExported?.({
         fileName: outName,
         mode: "annotated_pdf",
@@ -1540,8 +1596,9 @@ export default function PdfViewer({
   const handleExportEditedPdf = async (timeoutMs = 35000) => {
     setError("");
 
-    if (!isPro) {
-      triggerInDocEditPaywall("export_edited_pdf");
+    const canExportEdited = isPro || hasValidItemisedToken;
+    if (!canExportEdited) {
+      triggerItemisedCheckout("pdf_to_office", "export_edited_pdf");
       return;
     }
 
@@ -1575,9 +1632,14 @@ export default function PdfViewer({
         });
 
         const endpoint = `${apiBaseUrl.replace(/\/$/, "")}/api/edit/apply`;
+        const headers = {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(redemptionToken ? { "X-Redemption-Token": redemptionToken } : {}),
+        };
+
         const result = await postEditApplyWithProgress({
           endpoint,
-          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          headers,
           formData,
           signal: job.signal,
           timeoutMs,
@@ -1588,9 +1650,28 @@ export default function PdfViewer({
 
         if (!job.isCurrent()) return;
 
+        if (
+          result.status === 402 &&
+          result.data?.code === "ITEMISED_PAYMENT_REQUIRED"
+        ) {
+          onConsumeRedemptionToken?.(redemptionToken, {
+            status: 402,
+            operation: "pdf_to_office",
+          });
+          triggerItemisedCheckout("pdf_to_office", "export_edited_pdf", result.data);
+          return;
+        }
+
         if (result.status === 403 && result.data?.code === "PRO_REQUIRED") {
           triggerInDocEditPaywall("export_edited_pdf");
           return;
+        }
+
+        if (redemptionToken && !isPro) {
+          onConsumeRedemptionToken?.(redemptionToken, {
+            status: result.status,
+            operation: "pdf_to_office",
+          });
         }
 
         bytes = new Uint8Array(result.buffer);
@@ -1604,6 +1685,12 @@ export default function PdfViewer({
         throwIfAborted(job.signal);
         bytes = result.bytes;
         setExportProgress({ phase: "done", pct: 100 });
+        if (redemptionToken && !isPro) {
+          onConsumeRedemptionToken?.(redemptionToken, {
+            status: 200,
+            operation: "pdf_to_office",
+          });
+        }
         exportMeta = {
           ...exportMeta,
           target: "client",
@@ -1661,8 +1748,9 @@ export default function PdfViewer({
       return;
     }
 
-    if (exportQuotaExceeded) {
-      triggerQuotaExceeded("export_pdf", usedPdfExportsCount, maxPdfExports);
+    const canBypassFreeExportQuota = isPro || hasValidItemisedToken;
+    if (!canBypassFreeExportQuota && exportQuotaExceeded) {
+      triggerItemisedCheckout("redact_watermark", "export_redacted_pdf");
       return;
     }
 
@@ -1748,6 +1836,13 @@ export default function PdfViewer({
 
       if (!job.isCurrent()) return;
       setExportProgress({ phase: "done", pct: 100 });
+
+      if (redemptionToken && !isPro) {
+        onConsumeRedemptionToken?.(redemptionToken, {
+          status: 200,
+          operation: "redact_watermark",
+        });
+      }
 
       onPdfExported?.({
         fileName: outName,
@@ -1997,7 +2092,9 @@ export default function PdfViewer({
             onClick={() => handleExportEditedPdf()}
             className="rounded border border-blue-700 bg-blue-600 px-2.5 py-1 font-medium text-white disabled:opacity-40"
           >
-            Export Edited
+            {isPro || hasValidItemisedToken
+              ? "Export Edited"
+              : "Unlock Edited (R19.99)"}
           </button>
           <button
             type="button"
@@ -2282,7 +2379,7 @@ export default function PdfViewer({
         <aside
           id="inkpdf-notes-panel"
           aria-label="OCR Search and Notes"
-          aria-hidden={!notesPanelOpen}
+          inert={!notesPanelOpen}
           className={`${
             notesPanelOpen ? "flex" : "hidden"
           } w-80 shrink-0 flex-col border-l border-slate-200 bg-white text-xs`}
