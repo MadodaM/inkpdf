@@ -294,7 +294,7 @@ export default function PdfConverter({
           setOperationRedemptionToken(operation, "");
           setRedeemStatus("");
           setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
-          return false;
+          return "";
         }
         if (!res.ok) {
           throw new Error(data.error || `Could not redeem download entitlement (${res.status}).`);
@@ -316,13 +316,13 @@ export default function PdfConverter({
         }
 
         setRedeemStatus("");
-        setSuccess("Payment confirmed! Select your file(s) and click Convert Now to download.");
+        setSuccess("Payment confirmed! Starting your conversion or click Convert Now.");
         onOperationComplete?.();
-        return true;
+        return tokenFromResponse;
       } catch (err) {
         setRedeemStatus("");
         setError(err?.message || "Unable to complete itemised download redemption.");
-        return false;
+        return "";
       } finally {
         setRedeeming(false);
       }
@@ -373,7 +373,6 @@ export default function PdfConverter({
       checkoutState === "itemised_cancelled" || checkoutState === "cancelled";
 
     if (!isSuccessReturn && !isCancelledReturn) {
-      // Fallback: if a pending itemised conversion job exists and no token is stored yet, attempt redeem once
       if (retryGuardRef.current) return;
       const pendingOp = ALL_OPERATIONS.find(
         (op) => !redemptionTokens[op] && readPendingItemisedJob(op)
@@ -468,7 +467,11 @@ export default function PdfConverter({
     [activeConfig.multiple, maxSizeBytes]
   );
 
-  const authorizeAndLogQuota = async (operationName, fallbackName) => {
+  const authorizeAndLogQuota = async (
+    operationName,
+    fallbackName,
+    overrideRedemptionToken = ""
+  ) => {
     if (hasSubscription) {
       return { token: authToken, blockedByPaywall: false };
     }
@@ -478,7 +481,8 @@ export default function PdfConverter({
       throw new Error("Please sign in to run conversions.");
     }
 
-    const savedRedemption = redemptionTokens[operationName] || "";
+    const savedRedemption =
+      overrideRedemptionToken || redemptionTokens[operationName] || "";
     const usageRes = await trackPdfOperation(operationName, {
       token: authToken,
       redemptionToken: savedRedemption || undefined,
@@ -509,11 +513,15 @@ export default function PdfConverter({
     return { token: authToken, blockedByPaywall: false };
   };
 
-  const convertImagesToPdf = async () => {
+  const convertImagesToPdf = async (overrideRedemptionToken = "") => {
     if (files.length === 0) throw new Error("Select at least one image.");
     const baseName = files[0].name.replace(/\.[^.]+$/, "");
     const outName = `${baseName}-inkpdf.pdf`;
-    const { blockedByPaywall } = await authorizeAndLogQuota("convert_img_to_pdf", outName);
+    const { blockedByPaywall } = await authorizeAndLogQuota(
+      "convert_img_to_pdf",
+      outName,
+      overrideRedemptionToken
+    );
     if (blockedByPaywall) return;
 
     const pdfDoc = await PDFDocument.create();
@@ -560,13 +568,17 @@ export default function PdfConverter({
     setSuccess(`Converted ${files.length} image(s) into ${outName}.`);
   };
 
-  const convertPdfToImages = async () => {
+  const convertPdfToImages = async (overrideRedemptionToken = "") => {
     const file = files[0];
     if (!file) throw new Error("Select a PDF file.");
     const ext = imageFormat === "image/png" ? "png" : "jpg";
     const baseName = file.name.replace(/\.pdf$/i, "");
     const fallbackName = `${baseName}-images.zip`;
-    const { blockedByPaywall } = await authorizeAndLogQuota("convert_pdf_to_img", fallbackName);
+    const { blockedByPaywall } = await authorizeAndLogQuota(
+      "convert_pdf_to_img",
+      fallbackName,
+      overrideRedemptionToken
+    );
     if (blockedByPaywall) return;
 
     const buf = await file.arrayBuffer();
@@ -616,12 +628,16 @@ export default function PdfConverter({
     setSuccess(`Exported ${pdf.numPages} pages into ${outName}.`);
   };
 
-  const convertOfficeToPdfClient = async () => {
+  const convertOfficeToPdfClient = async (overrideRedemptionToken = "") => {
     const file = files[0];
     if (!file) throw new Error("Select a Word, Excel, CSV, or text file.");
     const baseName = file.name.replace(/\.[^.]+$/, "");
     const outName = `${baseName}-inkpdf.pdf`;
-    const { blockedByPaywall } = await authorizeAndLogQuota("convert_office_to_pdf", outName);
+    const { blockedByPaywall } = await authorizeAndLogQuota(
+      "convert_office_to_pdf",
+      outName,
+      overrideRedemptionToken
+    );
     if (blockedByPaywall) return;
 
     const lower = file.name.toLowerCase();
@@ -682,7 +698,7 @@ export default function PdfConverter({
     setSuccess(`Prepared "${file.name}" for PDF save/print.`);
   };
 
-  const convertUrlToPdf = async () => {
+  const convertUrlToPdf = async (overrideRedemptionToken = "") => {
     const trimmed = pageUrl.trim();
     if (!trimmed) throw new Error("Enter a valid http:// or https:// URL.");
 
@@ -698,7 +714,11 @@ export default function PdfConverter({
 
     const safeSlug = parsed.hostname.replace(/[^a-z0-9.-]/gi, "_");
     const outName = `${safeSlug}-inkpdf.pdf`;
-    const { token, blockedByPaywall } = await authorizeAndLogQuota("url_to_pdf", outName);
+    const { token, blockedByPaywall } = await authorizeAndLogQuota(
+      "url_to_pdf",
+      outName,
+      overrideRedemptionToken
+    );
     if (blockedByPaywall) return;
 
     setProgressText("Rendering web page to PDF via InkPDF Cloud...");
@@ -723,19 +743,23 @@ export default function PdfConverter({
     setSuccess(`Downloaded PDF snapshot of ${parsed.hostname}.`);
   };
 
-  const convertPdfToOffice = async () => {
+  const convertPdfToOffice = async (overrideRedemptionToken = "") => {
     const file = files[0];
     if (!file) throw new Error("Select a PDF file to convert.");
     const baseName = file.name.replace(/\.pdf$/i, "");
     const outName = `${baseName}.${targetOfficeFormat}`;
     const opName = `convert_pdf_to_${targetOfficeFormat}`;
 
-    if (!hasSubscription && !redemptionTokens[opName]) {
+    if (!hasSubscription && !overrideRedemptionToken && !redemptionTokens[opName]) {
       openItemisedCheckout(opName, {}, outName);
       return;
     }
 
-    const { token, blockedByPaywall } = await authorizeAndLogQuota(opName, outName);
+    const { token, blockedByPaywall } = await authorizeAndLogQuota(
+      opName,
+      outName,
+      overrideRedemptionToken
+    );
     if (blockedByPaywall) return;
 
     setProgressText(`Converting PDF to .${targetOfficeFormat.toUpperCase()}...`);
@@ -763,17 +787,17 @@ export default function PdfConverter({
     setSuccess(`Converted ${file.name} to ${outName}.`);
   };
 
-  const handleConvert = async () => {
+  const handleConvert = async (overrideRedemptionToken = "") => {
     setError("");
     setSuccess("");
     setIsProcessing(true);
 
     try {
-      if (mode === "img-to-pdf") await convertImagesToPdf();
-      else if (mode === "pdf-to-img") await convertPdfToImages();
-      else if (mode === "office-to-pdf") await convertOfficeToPdfClient();
-      else if (mode === "url-to-pdf") await convertUrlToPdf();
-      else if (mode === "pdf-to-office") await convertPdfToOffice();
+      if (mode === "img-to-pdf") await convertImagesToPdf(overrideRedemptionToken);
+      else if (mode === "pdf-to-img") await convertPdfToImages(overrideRedemptionToken);
+      else if (mode === "office-to-pdf") await convertOfficeToPdfClient(overrideRedemptionToken);
+      else if (mode === "url-to-pdf") await convertUrlToPdf(overrideRedemptionToken);
+      else if (mode === "pdf-to-office") await convertPdfToOffice(overrideRedemptionToken);
 
       onOperationComplete?.();
     } catch (err) {
@@ -1054,13 +1078,16 @@ export default function PdfConverter({
           <button
             type="button"
             disabled={redeeming}
-            onClick={() => {
+            onClick={async () => {
               const pending = readPendingItemisedJob(activeOperation);
-              redeemItemisedEntitlement({
+              const redeemedToken = await redeemItemisedEntitlement({
                 operation: pending?.operation || activeOperation,
                 artifactId: pending?.artifactId ?? null,
                 targetName: pending?.fileName || `converted-inkpdf.${targetOfficeFormat}`,
               });
+              if (redeemedToken && files.length > 0) {
+                await handleConvert(redeemedToken);
+              }
             }}
             className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
           >
@@ -1075,7 +1102,7 @@ export default function PdfConverter({
             redeeming ||
             (mode === "url-to-pdf" ? !pageUrl.trim() : files.length === 0)
           }
-          onClick={handleConvert}
+          onClick={() => handleConvert()}
           className="rounded-lg bg-indigo-600 px-5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-40"
         >
           {isProcessing
