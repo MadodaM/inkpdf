@@ -80,6 +80,17 @@ const CONVERSION_MODES = [
   },
 ];
 
+const ALL_OPERATIONS = [
+  "convert_img_to_pdf",
+  "convert_pdf_to_img",
+  "convert_office_to_pdf",
+  "url_to_pdf",
+  "pdf_to_office",
+  "convert_pdf_to_docx",
+  "convert_pdf_to_xlsx",
+  "convert_pdf_to_pptx",
+];
+
 function resolveAuthToken(explicitToken) {
   if (explicitToken) return String(explicitToken);
   if (typeof window === "undefined") return "";
@@ -88,6 +99,17 @@ function resolveAuthToken(explicitToken) {
     if (val) return val;
   }
   return "";
+}
+
+function readPendingItemisedJob(operation) {
+  if (typeof window === "undefined" || !operation) return null;
+  try {
+    return JSON.parse(
+      window.sessionStorage?.getItem(`${PENDING_ITEMISED_PREFIX}${operation}`) || "null"
+    );
+  } catch {
+    return null;
+  }
 }
 
 function triggerBrowserDownload(blobOrUrl, filename) {
@@ -130,6 +152,7 @@ export default function PdfConverter({
   user = null,
   authToken: propAuthToken = "",
   isPro = false,
+  hasValidSubscription = false,
   maxSizeBytes = 25 * 1024 * 1024,
   onRequireAuth,
   onQuotaExceeded,
@@ -137,11 +160,17 @@ export default function PdfConverter({
   onOperationComplete,
 }) {
   const authToken = resolveAuthToken(propAuthToken);
+  const hasSubscription = Boolean(isPro || hasValidSubscription);
 
   const fileInputRef = useRef(null);
   const lastInitialFileRef = useRef(null);
   const retryGuardRef = useRef(false);
   const downloadCopyRef = useRef(null);
+  const authTokenRef = useRef(authToken);
+
+  useEffect(() => {
+    authTokenRef.current = authToken;
+  }, [authToken]);
 
   const [mode, setMode] = useState(initialMode);
   const [files, setFiles] = useState([]);
@@ -153,13 +182,15 @@ export default function PdfConverter({
   const [progressText, setProgressText] = useState("");
   const [error, setError] = useState("");
   const [success, setSuccess] = useState("");
+  const [redeemStatus, setRedeemStatus] = useState("");
+  const [redeeming, setRedeeming] = useState(false);
   const [downloadCopy, setDownloadCopy] = useState(null);
   const [redemptionTokens, setRedemptionTokens] = useState(() => {
     if (typeof window === "undefined") return {};
     const map = {};
-    for (const cfg of CONVERSION_MODES) {
-      const saved = window.sessionStorage?.getItem(`${REDEMPTION_TOKEN_PREFIX}${cfg.operation}`);
-      if (saved) map[cfg.operation] = saved;
+    for (const op of ALL_OPERATIONS) {
+      const saved = window.sessionStorage?.getItem(`${REDEMPTION_TOKEN_PREFIX}${op}`);
+      if (saved) map[op] = saved;
     }
     return map;
   });
@@ -241,6 +272,64 @@ export default function PdfConverter({
     []
   );
 
+  const redeemItemisedEntitlement = useCallback(
+    async ({ operation, artifactId = null, targetName = "converted-inkpdf.pdf" }) => {
+      const token = resolveAuthToken(authTokenRef.current);
+      setRedeeming(true);
+      setRedeemStatus("Confirming R19.99 payment and unlocking download...");
+      setError("");
+
+      try {
+        const res = await fetch(`${API_BASE}/api/downloads/redeem`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ operation, artifactId }),
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 402) {
+          setOperationRedemptionToken(operation, "");
+          setRedeemStatus("");
+          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
+          return false;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || `Could not redeem download entitlement (${res.status}).`);
+        }
+
+        const tokenFromResponse =
+          data.redemptionToken || data.token || data.entitlementToken || "";
+        if (!tokenFromResponse) {
+          throw new Error(
+            "Redemption succeeded, but no valid redemption token was returned by the server."
+          );
+        }
+
+        setOperationRedemptionToken(operation, tokenFromResponse);
+        try {
+          window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${operation}`);
+        } catch {
+          // ignore
+        }
+
+        setRedeemStatus("");
+        setSuccess("Payment confirmed! Select your file(s) and click Convert Now to download.");
+        onOperationComplete?.();
+        return true;
+      } catch (err) {
+        setRedeemStatus("");
+        setError(err?.message || "Unable to complete itemised download redemption.");
+        return false;
+      } finally {
+        setRedeeming(false);
+      }
+    },
+    [onOperationComplete, setOperationRedemptionToken]
+  );
+
   useEffect(() => {
     if (initialMode && CONVERSION_MODES.some((m) => m.id === initialMode)) {
       setMode(initialMode);
@@ -266,12 +355,50 @@ export default function PdfConverter({
   useEffect(() => {
     if (typeof window === "undefined") return;
     const url = new URL(window.location.href);
-    const checkoutState = url.searchParams.get("checkout");
-    if (checkoutState !== "itemised_success" && checkoutState !== "itemised_cancelled") {
+    const hashParams = new URLSearchParams(
+      url.hash.startsWith("#") ? url.hash.slice(1).split("?")[1] || "" : ""
+    );
+
+    const checkoutState =
+      url.searchParams.get("checkout") ||
+      url.searchParams.get("status") ||
+      hashParams.get("checkout");
+    const opFromQuery = url.searchParams.get("op") || hashParams.get("op");
+
+    const isSuccessReturn =
+      checkoutState === "itemised_success" ||
+      checkoutState === "success" ||
+      checkoutState === "paid";
+    const isCancelledReturn =
+      checkoutState === "itemised_cancelled" || checkoutState === "cancelled";
+
+    if (!isSuccessReturn && !isCancelledReturn) {
+      // Fallback: if a pending itemised conversion job exists and no token is stored yet, attempt redeem once
+      if (retryGuardRef.current) return;
+      const pendingOp = ALL_OPERATIONS.find(
+        (op) => !redemptionTokens[op] && readPendingItemisedJob(op)
+      );
+      if (!pendingOp) return;
+
+      const pending = readPendingItemisedJob(pendingOp);
+      const officeMatch = pendingOp.match(/^convert_pdf_to_(docx|xlsx|pptx)$/);
+      if (officeMatch) {
+        setMode("pdf-to-office");
+        setTargetOfficeFormat(officeMatch[1]);
+      } else {
+        const cfg = CONVERSION_MODES.find((m) => m.operation === pendingOp);
+        if (cfg) setMode(cfg.id);
+      }
+
+      retryGuardRef.current = true;
+      redeemItemisedEntitlement({
+        operation: pendingOp,
+        artifactId: pending?.artifactId ?? null,
+        targetName: pending?.fileName || "converted-inkpdf.pdf",
+      });
       return;
     }
 
-    const opFromQuery = url.searchParams.get("op");
     const matchedCfg = CONVERSION_MODES.find(
       (cfg) =>
         cfg.operation === opFromQuery ||
@@ -280,10 +407,12 @@ export default function PdfConverter({
     if (opFromQuery && !matchedCfg) return;
 
     url.searchParams.delete("checkout");
+    url.searchParams.delete("status");
     url.searchParams.delete("op");
     window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
 
-    if (checkoutState === "itemised_cancelled") {
+    if (isCancelledReturn) {
+      setRedeemStatus("");
       setError("Itemised R19.99 download checkout was cancelled.");
       return;
     }
@@ -291,65 +420,28 @@ export default function PdfConverter({
     if (retryGuardRef.current) return;
     retryGuardRef.current = true;
 
-    const operation = opFromQuery || activeConfig.operation;
-    let pending = null;
-    try {
-      pending = JSON.parse(
-        window.sessionStorage?.getItem(`${PENDING_ITEMISED_PREFIX}${operation}`) || "null"
-      );
-    } catch {
-      pending = null;
-    }
-
-    const artifactId = pending?.artifactId || null;
+    const operation = opFromQuery || activeOperation;
+    const pending = readPendingItemisedJob(operation);
+    const artifactId = pending?.artifactId ?? null;
     const targetName = pending?.fileName || "converted-inkpdf.pdf";
 
-    if (matchedCfg) {
+    const officeMatch = operation.match(/^convert_pdf_to_(docx|xlsx|pptx)$/);
+    if (officeMatch) {
+      setMode("pdf-to-office");
+      setTargetOfficeFormat(officeMatch[1]);
+    } else if (matchedCfg) {
       setMode(matchedCfg.id);
     }
 
-    fetch(`${API_BASE}/api/downloads/redeem`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
-      },
-      body: JSON.stringify({ operation, artifactId }),
-    })
-      .then(async (res) => {
-        const data = await res.json().catch(() => ({}));
-        if (res.status === 402) {
-          setOperationRedemptionToken(operation, "");
-          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
-          return;
-        }
-        if (!res.ok) {
-          throw new Error(data.error || "Could not redeem download entitlement.");
-        }
-
-        if (data.redemptionToken) {
-          setOperationRedemptionToken(operation, data.redemptionToken);
-        }
-        try {
-          window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${operation}`);
-        } catch {
-          // ignore
-        }
-
-        setSuccess("Payment confirmed! Select your file(s) and click Convert Now to download.");
-        setError("");
-        onOperationComplete?.();
-      })
-      .catch((err) => {
-        setError(err.message || "Unable to complete itemised download.");
-      });
-  }, [activeConfig.operation, authToken, onOperationComplete, setOperationRedemptionToken]);
+    redeemItemisedEntitlement({ operation, artifactId, targetName });
+  }, [activeOperation, redeemItemisedEntitlement, redemptionTokens]);
 
   const handleModeSwitch = (nextMode) => {
     setMode(nextMode);
     setFiles([]);
     setError("");
     setSuccess("");
+    setRedeemStatus("");
     setProgressText("");
   };
 
@@ -377,6 +469,10 @@ export default function PdfConverter({
   );
 
   const authorizeAndLogQuota = async (operationName, fallbackName) => {
+    if (hasSubscription) {
+      return { token: authToken, blockedByPaywall: false };
+    }
+
     if (!authToken && !user) {
       onRequireAuth?.();
       throw new Error("Please sign in to run conversions.");
@@ -475,7 +571,7 @@ export default function PdfConverter({
 
     const buf = await file.arrayBuffer();
     const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
-    const renderScale = isPro ? 2.5 : 1.5;
+    const renderScale = hasSubscription ? 2.5 : 1.5;
 
     if (pdf.numPages === 1) {
       setProgressText("Rendering page 1 of 1...");
@@ -539,7 +635,7 @@ export default function PdfConverter({
     } else if (/\.(xlsx|xls|csv)$/.test(lower)) {
       const arrayBuffer = await file.arrayBuffer();
       const workbook = XLSX.read(arrayBuffer, { type: "array" });
-      const sheetsToRender = isPro
+      const sheetsToRender = hasSubscription
         ? workbook.SheetNames
         : workbook.SheetNames.slice(0, 1);
 
@@ -634,7 +730,7 @@ export default function PdfConverter({
     const outName = `${baseName}.${targetOfficeFormat}`;
     const opName = `convert_pdf_to_${targetOfficeFormat}`;
 
-    if (!isPro && !redemptionTokens[opName]) {
+    if (!hasSubscription && !redemptionTokens[opName]) {
       openItemisedCheckout(opName, {}, outName);
       return;
     }
@@ -694,7 +790,7 @@ export default function PdfConverter({
         <div>
           <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-lg font-bold text-slate-900">Format Converter</h2>
-            {!isPro && (
+            {!hasSubscription && (
               <button
                 type="button"
                 onClick={() => openItemisedCheckout(activeOperation)}
@@ -746,7 +842,13 @@ export default function PdfConverter({
 
       <p className="text-xs text-slate-600">{activeConfig.description}</p>
 
-      {activeRedemptionToken && !isPro && (
+      {redeemStatus && (
+        <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900 font-medium">
+          {redeemStatus}
+        </div>
+      )}
+
+      {activeRedemptionToken && !hasSubscription && !redeemStatus && (
         <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
           Payment confirmed! Select your file(s) and click <strong>Convert Now</strong> to generate your download.
         </div>
@@ -822,7 +924,7 @@ export default function PdfConverter({
             PNG (Lossless)
           </button>
           <span className="text-slate-500">
-            Resolution: {isPro ? "High DPI (Pro)" : "Standard 150 DPI (Free)"}
+            Resolution: {hasSubscription ? "High DPI (Pro)" : "Standard 150 DPI (Free)"}
           </span>
         </div>
       )}
@@ -947,11 +1049,30 @@ export default function PdfConverter({
         </div>
       )}
 
-      <div className="flex justify-end">
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        {mode === "pdf-to-office" && !hasSubscription && !activeRedemptionToken && (
+          <button
+            type="button"
+            disabled={redeeming}
+            onClick={() => {
+              const pending = readPendingItemisedJob(activeOperation);
+              redeemItemisedEntitlement({
+                operation: pending?.operation || activeOperation,
+                artifactId: pending?.artifactId ?? null,
+                targetName: pending?.fileName || `converted-inkpdf.${targetOfficeFormat}`,
+              });
+            }}
+            className="rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+          >
+            {redeeming ? "Checking..." : "Already Paid? Redeem"}
+          </button>
+        )}
+
         <button
           type="button"
           disabled={
             isProcessing ||
+            redeeming ||
             (mode === "url-to-pdf" ? !pageUrl.trim() : files.length === 0)
           }
           onClick={handleConvert}
@@ -959,7 +1080,9 @@ export default function PdfConverter({
         >
           {isProcessing
             ? "Converting..."
-            : mode === "pdf-to-office" && !isPro && !activeRedemptionToken
+            : redeeming
+            ? "Confirming Payment..."
+            : mode === "pdf-to-office" && !hasSubscription && !activeRedemptionToken
             ? "Pay R19.99 / Upgrade to Convert"
             : "Convert Now"}
         </button>
