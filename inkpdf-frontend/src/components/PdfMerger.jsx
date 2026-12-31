@@ -20,61 +20,18 @@ const API_BASE =
     ? 'https://api.inkpdf.co'
     : '');
 
-const PENDING_ITEMISED_KEY = 'inkpdf_pending_itemised_job';
-const REDEMPTION_TOKEN_KEY = 'inkpdf_itemised_redemption_token';
-const REDEEM_TIMEOUT_MS = 15000;
+const OPERATION = 'merge';
+const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
+const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
 
 function resolveAuthToken(explicitToken) {
-  if (explicitToken) return String(explicitToken).trim();
+  if (explicitToken) return String(explicitToken);
   if (typeof window === 'undefined') return '';
   for (const key of ['inkpdf_token', 'auth_token', 'token', 'access_token']) {
     const val = window.localStorage?.getItem(key);
-    if (val) return String(val).trim();
+    if (val) return val;
   }
   return '';
-}
-
-function validateRedemptionTokenClient(token) {
-  const normalized = String(token || '').trim();
-  if (!normalized) return { valid: false, reason: 'missing', token: '' };
-  if (/\s/.test(normalized) || normalized.length < 16 || normalized.length > 2048) {
-    return { valid: false, reason: 'malformed', token: normalized };
-  }
-  const parts = normalized.split('.');
-  if (parts.length === 3) {
-    try {
-      const base64 = parts[1]
-        .replace(/-/g, '+')
-        .replace(/_/g, '/')
-        .padEnd(Math.ceil(parts[1].length / 4) * 4, '=');
-      const payload = JSON.parse(atob(base64));
-      if (typeof payload?.exp === 'number' && payload.exp <= Math.floor(Date.now() / 1000)) {
-        return { valid: false, reason: 'expired', token: normalized };
-      }
-    } catch {
-      return { valid: false, reason: 'invalid_jwt', token: normalized };
-    }
-  }
-  return { valid: true, reason: 'ok', token: normalized };
-}
-
-function readSessionItem(key) {
-  if (typeof window === 'undefined') return '';
-  try {
-    return window.sessionStorage?.getItem(key) || '';
-  } catch {
-    return '';
-  }
-}
-
-function writeSessionItem(key, value) {
-  if (typeof window === 'undefined') return;
-  try {
-    if (value) window.sessionStorage?.setItem(key, value);
-    else window.sessionStorage?.removeItem(key);
-  } catch {
-    // ignore storage errors
-  }
 }
 
 export default function PdfMerger({
@@ -96,19 +53,18 @@ export default function PdfMerger({
   const [downloadUrl, setDownloadUrl] = useState('');
   const [downloadName, setDownloadName] = useState('InkPDF-Merged.pdf');
   const [redemptionToken, setRedemptionToken] = useState(() => {
-    const stored = readSessionItem(REDEMPTION_TOKEN_KEY);
-    return validateRedemptionTokenClient(stored).valid ? stored : '';
+    if (typeof window === 'undefined') return '';
+    return window.sessionStorage?.getItem(REDEMPTION_TOKEN_KEY) || '';
   });
   const [itemisedModal, setItemisedModal] = useState({
     open: false,
-    operation: 'merge',
+    operation: OPERATION,
     artifactId: null,
     fileName: 'InkPDF-Merged.pdf',
   });
 
   const lastInjectedRef = useRef(null);
-  const redeemCompletedRef = useRef(false);
-  const redeemInFlightRef = useRef(false);
+  const retryGuardRef = useRef(false);
   const downloadUrlRef = useRef('');
 
   useEffect(() => {
@@ -117,19 +73,17 @@ export default function PdfMerger({
 
   useEffect(() => {
     return () => {
-      if (downloadUrlRef.current) {
-        URL.revokeObjectURL(downloadUrlRef.current);
-        downloadUrlRef.current = '';
-      }
+      if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
     };
   }, []);
 
-  const clearDownloadUrl = useCallback(() => {
-    if (downloadUrlRef.current) {
-      URL.revokeObjectURL(downloadUrlRef.current);
-      downloadUrlRef.current = '';
+  const clearRedemptionToken = useCallback(() => {
+    setRedemptionToken('');
+    try {
+      window.sessionStorage?.removeItem(REDEMPTION_TOKEN_KEY);
+    } catch {
+      // ignore
     }
-    setDownloadUrl('');
   }, []);
 
   useEffect(() => {
@@ -157,35 +111,33 @@ export default function PdfMerger({
     }
 
     const opFromQuery = url.searchParams.get('op');
-    if (opFromQuery && opFromQuery !== 'merge') return;
+    if (opFromQuery && opFromQuery !== OPERATION) return;
+
+    url.searchParams.delete('checkout');
+    url.searchParams.delete('op');
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
 
     if (checkoutState === 'itemised_cancelled') {
-      url.searchParams.delete('checkout');
-      url.searchParams.delete('op');
-      window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
       setActionError('Itemised R19.99 download checkout was cancelled.');
       return;
     }
 
-    if (redeemCompletedRef.current || redeemInFlightRef.current) return;
+    if (retryGuardRef.current) return;
+    retryGuardRef.current = true;
 
     let pending = null;
     try {
-      pending = JSON.parse(readSessionItem(PENDING_ITEMISED_KEY) || 'null');
+      pending = JSON.parse(window.sessionStorage?.getItem(PENDING_ITEMISED_KEY) || 'null');
     } catch {
       pending = null;
     }
 
-    const operation = pending?.operation || opFromQuery || 'merge';
-    if (operation !== 'merge') return;
+    const operation = pending?.operation || opFromQuery || OPERATION;
+    if (operation !== OPERATION) return;
 
-    const artifactId = pending?.artifactId ?? null;
+    const artifactId = pending?.artifactId || null;
     const targetName = pending?.fileName || 'InkPDF-Merged.pdf';
     setDownloadName(targetName);
-
-    redeemInFlightRef.current = true;
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), REDEEM_TIMEOUT_MS);
 
     fetch(`${API_BASE}/api/downloads/redeem`, {
       method: 'POST',
@@ -194,15 +146,11 @@ export default function PdfMerger({
         ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       },
       body: JSON.stringify({ operation, artifactId }),
-      signal: controller.signal,
     })
       .then(async (res) => {
         const data = await res.json().catch(() => ({}));
-        if (res.status === 401) {
-          onRequireAuth?.();
-          return;
-        }
         if (res.status === 402) {
+          clearRedemptionToken();
           setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
           return;
         }
@@ -210,34 +158,29 @@ export default function PdfMerger({
           throw new Error(data.error || 'Could not redeem download entitlement.');
         }
 
-        const check = validateRedemptionTokenClient(data.redemptionToken);
-        if (check.valid) {
-          setRedemptionToken(check.token);
-          writeSessionItem(REDEMPTION_TOKEN_KEY, check.token);
+        if (data.redemptionToken) {
+          setRedemptionToken(data.redemptionToken);
+          try {
+            window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, data.redemptionToken);
+          } catch {
+            // ignore
+          }
         }
 
-        redeemCompletedRef.current = true;
-        url.searchParams.delete('checkout');
-        url.searchParams.delete('op');
-        window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+        try {
+          window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+        } catch {
+          // ignore
+        }
 
-        writeSessionItem(PENDING_ITEMISED_KEY, '');
         setSuccess(true);
         setActionError('');
         onOperationComplete?.();
       })
       .catch((err) => {
-        if (err?.name === 'AbortError') {
-          setActionError('Timed out while verifying your itemised download entitlement.');
-        } else {
-          setActionError(err.message || 'Unable to complete itemised download.');
-        }
-      })
-      .finally(() => {
-        clearTimeout(timeoutId);
-        redeemInFlightRef.current = false;
+        setActionError(err.message || 'Unable to complete itemised download.');
       });
-  }, [authToken, onOperationComplete, onRequireAuth]);
+  }, [authToken, clearRedemptionToken, onOperationComplete]);
 
   const handleFilesSelected = (e) => {
     const selectedFiles = Array.from(e.target.files || []).filter(
@@ -245,7 +188,6 @@ export default function PdfMerger({
     );
     if (selectedFiles.length > 0) {
       setFiles((prev) => [...prev, ...selectedFiles]);
-      clearDownloadUrl();
       setSuccess(false);
       setActionError('');
     }
@@ -254,7 +196,6 @@ export default function PdfMerger({
 
   const removeFile = (index) => {
     setFiles((prev) => prev.filter((_, i) => i !== index));
-    clearDownloadUrl();
     setSuccess(false);
   };
 
@@ -267,28 +208,38 @@ export default function PdfMerger({
       next.splice(targetIndex, 0, moved);
       return next;
     });
-    clearDownloadUrl();
     setSuccess(false);
   };
 
   const openItemisedCheckout = (err = {}) => {
     const job = {
-      operation: err.operation || 'merge',
+      operation: err.operation || OPERATION,
       artifactId: err.artifactId ?? null,
       fileName: 'InkPDF-Merged.pdf',
     };
-    writeSessionItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
+    try {
+      window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
+    } catch {
+      // ignore
+    }
     setItemisedModal({ open: true, ...job });
   };
 
   const handleModalRedeemed = useCallback(
     (payload = {}) => {
-      const check = validateRedemptionTokenClient(payload.redemptionToken);
-      if (check.valid) {
-        setRedemptionToken(check.token);
-        writeSessionItem(REDEMPTION_TOKEN_KEY, check.token);
+      if (payload?.redemptionToken) {
+        setRedemptionToken(payload.redemptionToken);
+        try {
+          window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, payload.redemptionToken);
+        } catch {
+          // ignore
+        }
       }
-      writeSessionItem(PENDING_ITEMISED_KEY, '');
+      try {
+        window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+      } catch {
+        // ignore
+      }
       setActionError('');
       setItemisedModal((prev) => ({ ...prev, open: false }));
       onOperationComplete?.();
@@ -297,7 +248,6 @@ export default function PdfMerger({
   );
 
   const triggerDownload = (url, fileName) => {
-    if (!url) return;
     const link = document.createElement('a');
     link.href = url;
     link.download = fileName;
@@ -314,16 +264,13 @@ export default function PdfMerger({
     setActionError('');
 
     try {
-      const tokenCheck = validateRedemptionTokenClient(redemptionToken);
-      const usageRes = await trackPdfOperation('merge', {
+      const usageRes = await trackPdfOperation(OPERATION, {
         token: authToken,
-        apiBaseUrl: API_BASE,
-        redemptionToken: tokenCheck.valid ? tokenCheck.token : undefined,
+        redemptionToken: redemptionToken || undefined,
       }).catch((e) => e);
 
       if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
-        writeSessionItem(REDEMPTION_TOKEN_KEY, '');
-        setRedemptionToken('');
+        clearRedemptionToken();
         openItemisedCheckout(usageRes);
         return;
       }
@@ -331,25 +278,23 @@ export default function PdfMerger({
         throw usageRes;
       }
 
-      if (!isPro && usageRes?.paymentRequired) {
-        openItemisedCheckout(usageRes);
-        return;
-      }
-
       const mergedBytes = await mergePDFs(files);
       const blob = new Blob([mergedBytes], { type: 'application/pdf' });
       const nextUrl = URL.createObjectURL(blob);
 
-      clearDownloadUrl();
+      if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
       downloadUrlRef.current = nextUrl;
       setDownloadUrl(nextUrl);
       setDownloadName('InkPDF-Merged.pdf');
 
       triggerDownload(nextUrl, 'InkPDF-Merged.pdf');
 
-      writeSessionItem(PENDING_ITEMISED_KEY, '');
-      writeSessionItem(REDEMPTION_TOKEN_KEY, '');
-      setRedemptionToken('');
+      try {
+        window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+      } catch {
+        // ignore
+      }
+      clearRedemptionToken();
       setSuccess(true);
       onOperationComplete?.();
     } catch (err) {
@@ -357,8 +302,7 @@ export default function PdfMerger({
       if (err?.isAuthRequired || err?.status === 401) {
         onRequireAuth?.();
       } else if (err?.status === 402 || err?.code === 'ITEMISED_PAYMENT_REQUIRED') {
-        writeSessionItem(REDEMPTION_TOKEN_KEY, '');
-        setRedemptionToken('');
+        clearRedemptionToken();
         openItemisedCheckout(err);
       } else if (err?.isQuotaExceeded || err?.status === 429) {
         onQuotaExceeded?.();
