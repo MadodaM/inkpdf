@@ -36,6 +36,15 @@ function resolveAuthToken(explicitToken) {
   return '';
 }
 
+function readPendingItemisedJob() {
+  if (typeof window === 'undefined') return null;
+  try {
+    return JSON.parse(window.sessionStorage?.getItem(PENDING_ITEMISED_KEY) || 'null');
+  } catch {
+    return null;
+  }
+}
+
 function searchOcrPages(pages, query) {
   const q = (query || '').trim().toLowerCase();
   if (!q) return [];
@@ -164,7 +173,11 @@ export default function PdfOcr({
         }
 
         const tokenFromResponse =
-          data.redemptionToken || data.token || data.entitlementToken || 'entitled';
+          data.redemptionToken || data.token || data.entitlementToken || '';
+
+        if (!tokenFromResponse) {
+          throw new Error('Redemption succeeded, but no valid redemption token was returned by the server.');
+        }
 
         setRedemptionToken(tokenFromResponse);
         try {
@@ -209,12 +222,7 @@ export default function PdfOcr({
       url.searchParams.get('status') ||
       hashParams.get('checkout');
 
-    let pending = null;
-    try {
-      pending = JSON.parse(window.sessionStorage?.getItem(PENDING_ITEMISED_KEY) || 'null');
-    } catch {
-      pending = null;
-    }
+    const pending = readPendingItemisedJob();
 
     const opFromQuery = url.searchParams.get('op') || hashParams.get('op');
     const isSuccessReturn =
@@ -546,7 +554,7 @@ export default function PdfOcr({
               <h2 className="text-lg font-bold text-slate-900">
                 OCR Searchable PDF {hasSubscription ? '(Subscription Active)' : '(Free ≤10 Pages)'}
               </h2>
-              {!hasSubscription && (
+              {!hasSubscription && !resultUrl && (
                 <button
                   type="button"
                   onClick={() => openItemisedCheckout()}
@@ -574,7 +582,7 @@ export default function PdfOcr({
       </div>
 
       {/* Pricing rule notice for users without an active subscription */}
-      {!hasSubscription && (
+      {!hasSubscription && !resultUrl && (
         <div className="flex items-start gap-2.5 p-3 rounded-xl bg-amber-50/80 border border-amber-200 text-xs text-amber-900">
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
           <div className="space-y-0.5">
@@ -596,7 +604,7 @@ export default function PdfOcr({
         </div>
       )}
 
-      {hasRedemptionToken && !hasSubscription && !redeemStatus && (
+      {hasRedemptionToken && !hasSubscription && !redeemStatus && !resultUrl && (
         <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-800 font-medium">
           R19.99 entitlement confirmed! Click <strong>Run OCR &amp; Make Searchable</strong> to process this document.
         </div>
@@ -646,12 +654,14 @@ export default function PdfOcr({
             ? `Processing (${progress.percent}%)...`
             : redeeming
               ? 'Confirming Payment...'
-              : !canRunWithCurrentEntitlement
-                ? 'Pay R19.99 / Subscribe to OCR'
-                : 'Run OCR & Make Searchable'}
+              : resultUrl
+                ? 'Run OCR Again'
+                : !canRunWithCurrentEntitlement
+                  ? 'Pay R19.99 / Subscribe to OCR'
+                  : 'Run OCR & Make Searchable'}
         </button>
 
-        {requiresPaidOrSubForFile && !hasRedemptionToken && (
+        {requiresPaidOrSubForFile && !hasRedemptionToken && !resultUrl && (
           <>
             <button
               type="button"
@@ -663,12 +673,14 @@ export default function PdfOcr({
             </button>
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
+                const pending = readPendingItemisedJob();
                 redeemItemisedEntitlement({
-                  operation: OPERATION,
-                  targetName: downloadName,
-                })
-              }
+                  operation: pending?.operation || OPERATION,
+                  artifactId: pending?.artifactId ?? null,
+                  targetName: pending?.fileName || downloadName,
+                });
+              }}
               disabled={redeeming}
               className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-xs font-semibold transition"
             >
