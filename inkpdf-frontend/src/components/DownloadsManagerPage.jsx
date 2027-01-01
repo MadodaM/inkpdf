@@ -1,7 +1,10 @@
 import React, { useMemo, useState } from 'react';
 import { useDownloadManagerSync } from '../hooks/useDownloadManagerSync';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://api.inkpdf.co';
+const API_BASE =
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  'https://api.inkpdf.co';
 
 function formatSast(isoString) {
   if (!isoString) return '—';
@@ -28,20 +31,32 @@ function inferOperationFromPlan(planName = '') {
   return match?.[1]?.trim().toLowerCase() || 'merge';
 }
 
-export default function DownloadsManagerPage({ token, onSaveArtifact, onJobLinked }) {
+export default function DownloadsManagerPage({
+  token,
+  history: controlledHistory,
+  banner: controlledBanner,
+  busyJobId: controlledBusyJobId,
+  onRefresh,
+  onRetrigger,
+  onRequireAuth,
+  onSaveArtifact,
+  onJobLinked,
+}) {
   const [linkingRef, setLinkingRef] = useState('');
   const [linkError, setLinkError] = useState('');
 
-  const {
-    history,
-    banner,
-    busyJobId,
-    fetchHistory,
-    retriggerDownload,
-  } = useDownloadManagerSync({
+  const isControlled = Boolean(controlledHistory);
+
+  const fallbackSync = useDownloadManagerSync({
     apiBase: API_BASE,
-    token,
+    token: isControlled ? '' : token,
   });
+
+  const history = isControlled ? controlledHistory : fallbackSync.history;
+  const banner = controlledBanner ?? fallbackSync.banner;
+  const busyJobId = controlledBusyJobId ?? fallbackSync.busyJobId;
+  const refreshHistory = onRefresh ?? fallbackSync.fetchHistory;
+  const retriggerDownload = onRetrigger ?? fallbackSync.retriggerDownload;
 
   const items = history?.items ?? [];
   const unlinkedInvoices = history?.unlinkedInvoices ?? [];
@@ -56,7 +71,12 @@ export default function DownloadsManagerPage({ token, onSaveArtifact, onJobLinke
   }, [items]);
 
   async function handleLinkInvoice(invoice) {
-    if (!token || !invoice?.invoice_reference) return;
+    if (!invoice?.invoice_reference) return;
+    if (!token) {
+      onRequireAuth?.();
+      return;
+    }
+
     setLinkError('');
     setLinkingRef(invoice.invoice_reference);
 
@@ -81,7 +101,7 @@ export default function DownloadsManagerPage({ token, onSaveArtifact, onJobLinke
         throw new Error(data.error || 'Could not start a download job for this invoice.');
       }
 
-      await fetchHistory();
+      await refreshHistory();
       onJobLinked?.(data.job ?? data);
     } catch (err) {
       setLinkError(err.message || 'Failed to bind invoice to a download job.');
@@ -96,6 +116,28 @@ export default function DownloadsManagerPage({ token, onSaveArtifact, onJobLinke
     warn: 'border-amber-300 bg-amber-50 text-amber-900',
     error: 'border-rose-300 bg-rose-50 text-rose-900',
   };
+
+  if (!token && !isControlled) {
+    return (
+      <section className="mx-auto max-w-5xl space-y-4 p-6">
+        <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-3">
+          <h1 className="text-xl font-semibold text-slate-900">Download Manager</h1>
+          <p className="text-sm text-slate-600">
+            Sign in to view your download jobs, SHA-256 audit trail, and unlinked Yoco receipts.
+          </p>
+          {onRequireAuth && (
+            <button
+              type="button"
+              onClick={onRequireAuth}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+            >
+              Sign In
+            </button>
+          )}
+        </div>
+      </section>
+    );
+  }
 
   return (
     <section className="mx-auto max-w-5xl space-y-6 p-6">
@@ -112,7 +154,7 @@ export default function DownloadsManagerPage({ token, onSaveArtifact, onJobLinke
           </div>
           <button
             type="button"
-            onClick={() => fetchHistory()}
+            onClick={() => refreshHistory()}
             className="rounded-lg border px-3 py-1.5 text-sm font-medium hover:bg-slate-50"
           >
             Refresh
