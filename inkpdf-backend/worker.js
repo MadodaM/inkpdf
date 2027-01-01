@@ -3701,25 +3701,23 @@ app.get('/api/downloads/history', async (c) => {
     client = await getDb(c.env);
 
     const jobsRes = await client.query(
-      `SELECT id AS job_id,
-              operation,
-              billing_mode,
-              status,
-              artifact_id,
-              artifact_hash_sha256,
-              page_count,
-              output_bytes,
-              release_count,
-              preview_expires_at,
-              released_at,
-              completed_at,
-              created_at
-       FROM download_jobs
-       WHERE user_id = $1
-       ORDER BY created_at DESC
-       LIMIT $2`,
-      [payload.userId, limit]
-    );
+	  `SELECT id AS job_id,
+			  operation,
+			  billing_mode,
+			  status,
+			  artifact_id,
+			  artifact_hash_sha256,
+			  page_count,
+			  output_bytes,
+			  release_count,
+			  preview_expires_at,
+			  completed_at
+	   FROM download_jobs
+	   WHERE user_id = $1
+	   ORDER BY completed_at DESC NULLS LAST, preview_expires_at DESC NULLS LAST, id DESC
+	   LIMIT $2`,
+	  [payload.userId, limit]
+	);
 
     const invoicesRes = await client.query(
       `SELECT invoice_reference,
@@ -3737,11 +3735,11 @@ app.get('/api/downloads/history', async (c) => {
     );
 
     const usageRes = await client.query(
-      `SELECT id, operation, download_job_id, created_at
-       FROM usage_logs
-       WHERE user_id = $1
-       ORDER BY created_at DESC
-       LIMIT $2`,
+      `SELECT id, operation, download_job_id
+		FROM usage_logs
+		WHERE user_id = $1
+		ORDER BY id DESC
+		LIMIT $2`,
       [payload.userId, limit]
     );
 
@@ -3777,7 +3775,7 @@ app.get('/api/downloads/history', async (c) => {
           billingMode: job.billing_mode,
           artifactId: job.artifact_id,
           pageCount: job.page_count,
-          createdAt: job.created_at,
+          createdAt: job.preview_expires_at || job.completed_at || null,
         },
         progress: {
           stage,
