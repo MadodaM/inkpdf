@@ -26,6 +26,7 @@ import PdfSplitter from './components/PdfSplitter';
 import PdfCompressor from './components/PdfCompressor';
 import PdfConverter from './components/PdfConverter';
 import PdfOcr from './components/PdfOcr';
+import DownloadsManagerPage from './components/DownloadsManagerPage';
 import PrivacyModal from './components/PrivacyModal';
 import UpgradeModal from './components/UpgradeModal';
 import AccountSettings from './components/AccountSettings';
@@ -33,8 +34,12 @@ import BillingPortal from './components/BillingPortal';
 import AdBanner from './components/AdBanner';
 import LegalPage from './components/LegalPage';
 import Footer from './components/Footer';
+import { useDownloadManagerSync } from './hooks/useDownloadManagerSync';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  'https://api.inkpdf.co';
 
 // Keep false until live ad tags are active so raw placeholders stay hidden
 const SHOW_AD_PLACEHOLDERS = false;
@@ -45,6 +50,7 @@ const PATH_TO_TAB = {
   '/refunds': 'refunds',
   '/security': 'security',
   '/compliance': 'security',
+  '/downloads': 'downloads',
   '/convert': 'converter',
   '/converter': 'converter',
   '/jpg-to-pdf': 'converter',
@@ -60,6 +66,7 @@ const TAB_TO_PATH = {
   privacy: '/privacy',
   refunds: '/refunds',
   security: '/security',
+  downloads: '/downloads',
   converter: '/convert',
   ocr: '/ocr',
 };
@@ -90,6 +97,7 @@ const QUERY_TOOL_TO_TAB = {
   'pdf-to-office': 'converter',
   ocr: 'ocr',
   'searchable-pdf': 'ocr',
+  downloads: 'downloads',
 };
 
 const CONVERSION_MODES = new Set([
@@ -207,6 +215,9 @@ function SideAdSlot({ position }) {
 
 export default function App() {
   const [user, setUser] = useState(null);
+  const [authToken, setAuthToken] = useState(() =>
+    typeof window !== 'undefined' ? localStorage.getItem('inkpdf_token') || '' : ''
+  );
   const [signToken, setSignToken] = useState(() => extractSignToken(window.location.pathname));
   const [activeTab, setActiveTab] = useState(() => {
     if (extractSignToken(window.location.pathname)) return 'signer';
@@ -222,6 +233,7 @@ export default function App() {
   const [loadingRemotePdf, setLoadingRemotePdf] = useState(false);
   const [remotePdfError, setRemotePdfError] = useState('');
   const pendingTabRef = useRef('viewer');
+  const pendingPaymentSyncRef = useRef(null);
   const toolsMenuRef = useRef(null);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
 
@@ -248,6 +260,67 @@ export default function App() {
       window.history.pushState({}, '', targetPath);
     }
   }, []);
+
+  const refreshQuota = useCallback(async () => {
+    const token = localStorage.getItem('inkpdf_token');
+    if (!token) {
+      setQuota({ loading: false, envelopeUsed: 0, envelopeLimit: 1, itemisedPriceZar: 19.99 });
+      return;
+    }
+
+    setQuota((prev) => ({ ...prev, loading: true }));
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/usage/status`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) throw new Error('Failed to fetch usage status');
+      const data = await res.json();
+      const pro = Boolean(data.isPro);
+      setIsPro(pro);
+      setQuota({
+        loading: false,
+        envelopeUsed: data.envelopeUsed ?? 0,
+        envelopeLimit: data.envelopeLimit ?? (pro ? 50 : 1),
+        itemisedPriceZar: data.itemisedPriceZar ?? 19.99,
+      });
+    } catch (err) {
+      console.error('Failed to verify usage status:', err);
+      setQuota((prev) => ({ ...prev, loading: false }));
+    }
+  }, []);
+
+  const checkProStatus = useCallback(async () => {
+    try {
+      const token = localStorage.getItem('inkpdf_token');
+      if (!token) return;
+      const res = await fetch(`${API_BASE_URL}/api/subscription`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (res.ok && data.status === 'active' && data.plan_name?.toLowerCase().includes('pro')) {
+        setIsPro(true);
+      }
+      await refreshQuota();
+    } catch (err) {
+      console.error('Failed to verify subscription status:', err);
+    }
+  }, [refreshQuota]);
+
+  const {
+    history: downloadHistory,
+    banner: downloadBanner,
+    busyJobId,
+    fetchHistory: refreshDownloadHistory,
+    startPostPaymentSync,
+    retriggerDownload,
+  } = useDownloadManagerSync({
+    apiBase: API_BASE_URL,
+    token: authToken,
+    onConfirmed: () => {
+      sessionStorage.removeItem('inkpdf_pending_job_id');
+      checkProStatus();
+    },
+  });
 
   const handleRequireAuth = useCallback(
     (returnTab = 'viewer') => {
@@ -324,13 +397,36 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Handle extension / deep-link query params (?pdfUrl=...&tool=...&mode=...)
+  // Handle checkout return (?payment=success&ref=...), extension / deep-link params (?pdfUrl=...&tool=...&mode=...)
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
+    const paymentStatus = (params.get('payment') || '').toLowerCase();
+    const invoiceRef = params.get('ref') || params.get('invoiceReference') || '';
+    const queryJobId = params.get('jobId') || '';
+    const pendingJobId = sessionStorage.getItem('inkpdf_pending_job_id') || '';
+    const hasPaymentReturn =
+      paymentStatus === 'success' || Boolean(invoiceRef) || Boolean(queryJobId) || Boolean(pendingJobId);
+
     const pdfUrl = params.get('pdfUrl');
     const rawTool = (params.get('tool') || '').toLowerCase();
     const rawMode = (params.get('mode') || '').toLowerCase();
     const mappedTab = QUERY_TOOL_TO_TAB[rawTool];
+
+    if (hasPaymentReturn) {
+      const syncRef = invoiceRef || queryJobId || pendingJobId;
+      pendingPaymentSyncRef.current = syncRef;
+      setActiveTab('downloads');
+      const targetPath = TAB_TO_PATH.downloads || '/downloads';
+      ['payment', 'ref', 'invoiceReference', 'jobId'].forEach((key) => params.delete(key));
+      const nextQuery = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${targetPath}${nextQuery ? `?${nextQuery}` : ''}`
+      );
+      setTimeout(scrollToWorkspace, 80);
+      return;
+    }
 
     if (mappedTab) {
       setActiveTab(mappedTab);
@@ -402,53 +498,20 @@ export default function App() {
     };
   }, [scrollToWorkspace]);
 
-  const refreshQuota = useCallback(async () => {
-    const token = localStorage.getItem('inkpdf_token');
-    if (!token) {
-      setQuota({ loading: false, envelopeUsed: 0, envelopeLimit: 1, itemisedPriceZar: 19.99 });
-      return;
-    }
-
-    setQuota((prev) => ({ ...prev, loading: true }));
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/usage/status`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!res.ok) throw new Error('Failed to fetch usage status');
-      const data = await res.json();
-      const pro = Boolean(data.isPro);
-      setIsPro(pro);
-      setQuota({
-        loading: false,
-        envelopeUsed: data.envelopeUsed ?? 0,
-        envelopeLimit: data.envelopeLimit ?? (pro ? 50 : 1),
-        itemisedPriceZar: data.itemisedPriceZar ?? 19.99,
-      });
-    } catch (err) {
-      console.error('Failed to verify usage status:', err);
-      setQuota((prev) => ({ ...prev, loading: false }));
-    }
-  }, []);
-
-  const checkProStatus = useCallback(async () => {
-    try {
-      const token = localStorage.getItem('inkpdf_token');
-      if (!token) return;
-      const res = await fetch(`${API_BASE_URL}/api/subscription`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const data = await res.json();
-      if (res.ok && data.status === 'active' && data.plan_name?.toLowerCase().includes('pro')) {
-        setIsPro(true);
-      }
-      await refreshQuota();
-    } catch (err) {
-      console.error('Failed to verify subscription status:', err);
-    }
-  }, [refreshQuota]);
+  // Start post-payment webhook sync as soon as auth token is hydrated
+  useEffect(() => {
+    if (!authToken || pendingPaymentSyncRef.current === null) return;
+    const syncRef = pendingPaymentSyncRef.current;
+    pendingPaymentSyncRef.current = null;
+    startPostPaymentSync(syncRef);
+  }, [authToken, startPostPaymentSync]);
 
   useEffect(() => {
     const savedUser = localStorage.getItem('inkpdf_user');
+    const savedToken = localStorage.getItem('inkpdf_token') || '';
+    if (savedToken) {
+      setAuthToken(savedToken);
+    }
     if (savedUser) {
       try {
         setUser(JSON.parse(savedUser));
@@ -462,6 +525,8 @@ export default function App() {
   const handleLogout = () => {
     localStorage.removeItem('inkpdf_token');
     localStorage.removeItem('inkpdf_user');
+    sessionStorage.removeItem('inkpdf_pending_job_id');
+    setAuthToken('');
     setUser(null);
     setIsPro(false);
     setShowUpgradeModal(false);
@@ -476,7 +541,6 @@ export default function App() {
   }, [refreshQuota]);
 
   const isLegalTab = activeTab === 'terms' || activeTab === 'privacy' || activeTab === 'refunds';
-  const authToken = typeof window !== 'undefined' ? localStorage.getItem('inkpdf_token') || '' : '';
   const tier = isPro ? 'pro' : 'free';
   const envelopeQuota = {
     used: quota.envelopeUsed,
@@ -582,6 +646,18 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       setToolsMenuOpen(false);
+                      navigateTab('downloads');
+                    }}
+                    className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
+                      activeTab === 'downloads' ? 'bg-white text-indigo-600 shadow-sm' : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    Downloads
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setToolsMenuOpen(false);
                       navigateTab('billing');
                     }}
                     className={`px-3 py-1 rounded-md text-xs font-semibold transition whitespace-nowrap ${
@@ -663,6 +739,23 @@ export default function App() {
                 )}
               </div>
             </header>
+
+            {/* Post-Payment Webhook Sync Banner */}
+            {downloadBanner && activeTab !== 'downloads' && (
+              <div
+                role="status"
+                className="p-3.5 rounded-xl border border-indigo-200 bg-indigo-50 text-indigo-900 text-xs font-medium flex items-center justify-between gap-3"
+              >
+                <span>{downloadBanner.text}</span>
+                <button
+                  type="button"
+                  onClick={() => navigateTab('downloads')}
+                  className="underline font-semibold shrink-0"
+                >
+                  Open Downloads
+                </button>
+              </div>
+            )}
 
             {/* Remote PDF Status Banner (when launched with ?pdfUrl=...) */}
             {(loadingRemotePdf || remotePdfError) && (
@@ -1013,11 +1106,23 @@ export default function App() {
                 <AuthForm
                   onLoginSuccess={(userData) => {
                     setUser(userData);
+                    setAuthToken(localStorage.getItem('inkpdf_token') || '');
                     checkProStatus();
                     const next = pendingTabRef.current || 'viewer';
                     pendingTabRef.current = 'viewer';
                     navigateTab(next);
                   }}
+                />
+              )}
+              {activeTab === 'downloads' && (
+                <DownloadsManagerPage
+                  token={authToken}
+                  history={downloadHistory}
+                  banner={downloadBanner}
+                  busyJobId={busyJobId}
+                  onRefresh={refreshDownloadHistory}
+                  onRetrigger={retriggerDownload}
+                  onRequireAuth={() => handleRequireAuth('downloads')}
                 />
               )}
               {activeTab === 'viewer' && (
@@ -1030,9 +1135,13 @@ export default function App() {
                   ocrPages={ocrViewerPayload?.pages || []}
                   ocrFullText={ocrViewerPayload?.fullText || ''}
                   onRequireAuth={() => handleRequireAuth('viewer')}
-                  onOperationComplete={refreshQuota}
+                  onOperationComplete={() => {
+                    refreshQuota();
+                    refreshDownloadHistory();
+                  }}
                   onQuotaExceeded={handleQuotaExceeded}
                   onOpenProCheckout={() => navigateTab('billing')}
+                  onOpenDownloads={() => navigateTab('downloads')}
                 />
               )}
               {activeTab === 'merger' && (
@@ -1042,9 +1151,13 @@ export default function App() {
                   authToken={authToken}
                   initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('merger')}
-                  onOperationComplete={refreshQuota}
+                  onOperationComplete={() => {
+                    refreshQuota();
+                    refreshDownloadHistory();
+                  }}
                   onQuotaExceeded={handleQuotaExceeded}
                   onOpenProCheckout={() => navigateTab('billing')}
+                  onOpenDownloads={() => navigateTab('downloads')}
                 />
               )}
               {activeTab === 'signer' && (
@@ -1057,9 +1170,13 @@ export default function App() {
                   signingToken={signToken}
                   initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('signer')}
-                  onOperationComplete={refreshQuota}
+                  onOperationComplete={() => {
+                    refreshQuota();
+                    refreshDownloadHistory();
+                  }}
                   onQuotaExceeded={handleQuotaExceeded}
                   onOpenProCheckout={() => navigateTab('billing')}
+                  onOpenDownloads={() => navigateTab('downloads')}
                 />
               )}
               {activeTab === 'splitter' && (
@@ -1069,9 +1186,13 @@ export default function App() {
                   authToken={authToken}
                   initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('splitter')}
-                  onOperationComplete={refreshQuota}
+                  onOperationComplete={() => {
+                    refreshQuota();
+                    refreshDownloadHistory();
+                  }}
                   onQuotaExceeded={handleQuotaExceeded}
                   onOpenProCheckout={() => navigateTab('billing')}
+                  onOpenDownloads={() => navigateTab('downloads')}
                 />
               )}
               {activeTab === 'compressor' && (
@@ -1082,9 +1203,13 @@ export default function App() {
                   authToken={authToken}
                   initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('compressor')}
-                  onOperationComplete={refreshQuota}
+                  onOperationComplete={() => {
+                    refreshQuota();
+                    refreshDownloadHistory();
+                  }}
                   onQuotaExceeded={handleQuotaExceeded}
                   onOpenProCheckout={() => navigateTab('billing')}
+                  onOpenDownloads={() => navigateTab('downloads')}
                 />
               )}
               {activeTab === 'converter' && (
@@ -1096,9 +1221,13 @@ export default function App() {
                   initialFile={sharedPdfFile}
                   initialMode={converterMode}
                   onRequireAuth={() => handleRequireAuth('converter')}
-                  onOperationComplete={refreshQuota}
+                  onOperationComplete={() => {
+                    refreshQuota();
+                    refreshDownloadHistory();
+                  }}
                   onQuotaExceeded={handleQuotaExceeded}
                   onOpenProCheckout={() => navigateTab('billing')}
+                  onOpenDownloads={() => navigateTab('downloads')}
                 />
               )}
               {activeTab === 'ocr' && (
@@ -1109,18 +1238,27 @@ export default function App() {
                   authToken={authToken}
                   initialFile={sharedPdfFile}
                   onRequireAuth={() => handleRequireAuth('ocr')}
-                  onOperationComplete={refreshQuota}
+                  onOperationComplete={() => {
+                    refreshQuota();
+                    refreshDownloadHistory();
+                  }}
                   onQuotaExceeded={handleQuotaExceeded}
                   onOpenProCheckout={() => navigateTab('billing')}
+                  onOpenDownloads={() => navigateTab('downloads')}
                   onOpenInViewer={handleOpenOcrInViewer}
                 />
               )}
               {activeTab === 'billing' && (
                 <BillingPortal
-                  user={user}
-                  onRequireAuth={() => handleRequireAuth('billing')}
-                  onSubscriptionUpdated={checkProStatus}
-                />
+				  user={user}
+				  onRequireAuth={() => handleRequireAuth('billing')}
+				  onPaymentReturn={(ref) => startPostPaymentSync(ref)}
+				  onOpenDownloads={() => navigateTab('downloads')}
+				  onSubscriptionUpdated={() => {
+					checkProStatus();
+					refreshDownloadHistory();
+				  }}
+				/>
               )}
               {activeTab === 'security' && (
                 <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-sm space-y-6">

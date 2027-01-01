@@ -1,7 +1,12 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { CreditCard, ExternalLink, Zap, Receipt, XCircle } from 'lucide-react';
+import { CreditCard, ExternalLink, Zap, Receipt, XCircle, Download } from 'lucide-react';
 
-const API_BASE_URL = import.meta.env.VITE_API_URL || 'https://inkpdf-api.madoda.workers.dev';
+const API_BASE_URL =
+  import.meta.env.VITE_API_BASE_URL ||
+  import.meta.env.VITE_API_URL ||
+  'https://api.inkpdf.co';
+
+const PENDING_JOB_STORAGE_KEY = 'inkpdf_pending_job_id';
 
 function formatZar(cents = 15000) {
   return `R${(Number(cents || 0) / 100).toFixed(2)}`;
@@ -21,6 +26,8 @@ function splitVatInclusiveZar(cents = 15000) {
 export default function BillingPortal({
   onRequireAuth,
   onSubscriptionUpdated,
+  onPaymentReturn,
+  onOpenDownloads,
   vatNumber = '',
 }) {
   const [subscription, setSubscription] = useState(null);
@@ -30,6 +37,7 @@ export default function BillingPortal({
   const [cancelLoading, setCancelLoading] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
+  const [showDownloadsCta, setShowDownloadsCta] = useState(false);
 
   const fetchBilling = useCallback(async () => {
     try {
@@ -70,19 +78,46 @@ export default function BillingPortal({
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
-    const paymentStatus = params.get('payment') || params.get('checkout');
+    const paymentStatus = (params.get('payment') || params.get('checkout') || '').toLowerCase();
+    const invoiceRef = params.get('ref') || params.get('invoiceReference') || '';
+    const queryJobId = params.get('jobId') || '';
+    const pendingJobId = sessionStorage.getItem(PENDING_JOB_STORAGE_KEY) || '';
 
     if (paymentStatus === 'success') {
-      setNotice('Payment completed. Checking your InkPDF Pro subscription status...');
-      window.history.replaceState({}, '', window.location.pathname);
+      const syncRef = invoiceRef || queryJobId || pendingJobId;
+      setNotice(
+        syncRef
+          ? `Payment completed (${syncRef}). Checking your InkPDF Pro subscription and Download Manager...`
+          : 'Payment completed. Checking your InkPDF Pro subscription and Download Manager...'
+      );
+      setShowDownloadsCta(true);
+      ['payment', 'checkout', 'ref', 'invoiceReference', 'jobId'].forEach((key) =>
+        params.delete(key)
+      );
+      const nextQuery = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}`
+      );
+      onPaymentReturn?.(syncRef);
       onSubscriptionUpdated?.();
     } else if (paymentStatus === 'cancelled' || paymentStatus === 'canceled') {
+      sessionStorage.removeItem(PENDING_JOB_STORAGE_KEY);
       setError('Checkout was cancelled. No charge was made.');
-      window.history.replaceState({}, '', window.location.pathname);
+      ['payment', 'checkout', 'ref', 'invoiceReference', 'jobId'].forEach((key) =>
+        params.delete(key)
+      );
+      const nextQuery = params.toString();
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}${nextQuery ? `?${nextQuery}` : ''}`
+      );
     }
 
     fetchBilling();
-  }, [fetchBilling, onSubscriptionUpdated]);
+  }, [fetchBilling, onPaymentReturn, onSubscriptionUpdated]);
 
   const handleUpgradeCheckout = async () => {
     setCheckoutLoading(true);
@@ -101,6 +136,7 @@ export default function BillingPortal({
         return;
       }
 
+      const existingPendingJobId = sessionStorage.getItem(PENDING_JOB_STORAGE_KEY) || '';
       const res = await fetch(`${API_BASE_URL}/api/create-checkout-session`, {
         method: 'POST',
         headers: {
@@ -108,14 +144,21 @@ export default function BillingPortal({
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          successUrl: `${window.location.origin}/?checkout=success`,
-          cancelUrl: `${window.location.origin}/?checkout=cancelled`,
+          successUrl: `${window.location.origin}/?payment=success`,
+          cancelUrl: `${window.location.origin}/?payment=cancelled`,
+          ...(existingPendingJobId ? { jobId: existingPendingJobId } : {}),
         }),
       });
       const data = await res.json();
 
       if (!res.ok) {
         throw new Error(data.error || 'Failed to initialize payment session.');
+      }
+
+      const correlationRef =
+        data.jobId || data.pendingJobId || data.invoiceReference || existingPendingJobId;
+      if (correlationRef) {
+        sessionStorage.setItem(PENDING_JOB_STORAGE_KEY, String(correlationRef));
       }
 
       const redirectTarget = data.redirectUrl || data.url;
@@ -178,18 +221,37 @@ export default function BillingPortal({
 
   return (
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
-      <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200">
+      <div className="flex items-center justify-between w-full mb-6 pb-4 border-b border-slate-200 gap-4 flex-wrap">
         <div>
           <h2 className="text-xl font-bold text-indigo-600">Billing &amp; ZAR Subscriptions</h2>
           <p className="text-sm text-slate-600">
             Manage your South African Rand (ZAR) plan, VAT receipts, and supported local payment methods.
           </p>
         </div>
+        {onOpenDownloads && (
+          <button
+            type="button"
+            onClick={onOpenDownloads}
+            className="inline-flex items-center gap-2 px-3.5 py-2 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 rounded-lg text-xs font-semibold transition"
+          >
+            <Download className="w-4 h-4 text-indigo-600" />
+            <span>Download Manager</span>
+          </button>
+        )}
       </div>
 
       {notice && (
-        <div className="w-full mb-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 font-medium">
-          {notice}
+        <div className="w-full mb-4 p-3 bg-emerald-50 border border-emerald-200 rounded-lg text-xs text-emerald-800 font-medium flex items-center justify-between gap-3 flex-wrap">
+          <span>{notice}</span>
+          {showDownloadsCta && onOpenDownloads && (
+            <button
+              type="button"
+              onClick={onOpenDownloads}
+              className="underline font-semibold text-emerald-950"
+            >
+              View in Download Manager
+            </button>
+          )}
         </div>
       )}
 
