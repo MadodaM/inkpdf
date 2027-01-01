@@ -638,8 +638,3 @@ export default function PdfMerger({
     </div>
   );
 }
-```[cite: 7]
-
-### Quick Backend/Modal Check
-* **`ItemisedDownloadModal`:** Make sure it accepts `outputBytes` and `sha256` (or reads them from `inkpdf_pending_itemised_job_merge`) and passes `invoiceReference` in `onRedeemed` so the UI can display the logged invoice immediately[cite: 7].
-* **`/api/downloads/redeem` & `usageTracker`:** Confirm the backend binds `invoiceReference` + `artifactId` to the download job/usage log so **Download Manager** shows a linked receipt instead of an orphan under **Receipts Without a Linked Download Job**[cite: 7].
