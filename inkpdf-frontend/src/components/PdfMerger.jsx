@@ -11,9 +11,17 @@ import {
   Eye,
   CreditCard,
 } from 'lucide-react';
+import * as pdfjsLib from 'pdfjs-dist';
 import { mergePDFs } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
 import ItemisedDownloadModal from './ItemisedDownloadModal.jsx';
+
+if (typeof pdfjsLib.GlobalWorkerOptions !== 'undefined' && !pdfjsLib.GlobalWorkerOptions.workerSrc) {
+  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+    'pdfjs-dist/build/pdf.worker.min.mjs',
+    import.meta.url
+  ).toString();
+}
 
 const RAW_API_BASE = (
   import.meta.env?.VITE_API_BASE_URL ||
@@ -116,6 +124,116 @@ function createArtifactId() {
     return `merge-${crypto.randomUUID()}`;
   }
   return `merge-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function ProtectedCanvasPreview({ blob, fileName }) {
+  const containerRef = useRef(null);
+  const [rendering, setRendering] = useState(false);
+  const [renderError, setRenderError] = useState('');
+  const [pageCount, setPageCount] = useState(0);
+
+  useEffect(() => {
+    let cancelled = false;
+    const container = containerRef.current;
+    if (!blob || !container) return;
+
+    setRendering(true);
+    setRenderError('');
+    setPageCount(0);
+    container.innerHTML = '';
+
+    (async () => {
+      try {
+        const buffer = await blob.arrayBuffer();
+        const loadingTask = pdfjsLib.getDocument({ data: buffer });
+        const pdfDoc = await loadingTask.promise;
+        if (cancelled) return;
+
+        setPageCount(pdfDoc.numPages);
+
+        for (let pageNum = 1; pageNum <= pdfDoc.numPages; pageNum++) {
+          if (cancelled) return;
+          const page = await pdfDoc.getPage(pageNum);
+          const unscaledViewport = page.getViewport({ scale: 1 });
+          const targetWidth = Math.max(280, Math.min(container.clientWidth - 32 || 720, 780));
+          const scale = targetWidth / unscaledViewport.width;
+          const viewport = page.getViewport({ scale });
+
+          const canvas = document.createElement('canvas');
+          const dpr = typeof window !== 'undefined' ? Math.min(window.devicePixelRatio || 1, 2) : 1;
+          canvas.width = Math.floor(viewport.width * dpr);
+          canvas.height = Math.floor(viewport.height * dpr);
+          canvas.style.width = `${Math.floor(viewport.width)}px`;
+          canvas.style.height = `${Math.floor(viewport.height)}px`;
+          canvas.className =
+            'block mx-auto bg-white rounded border border-slate-200 shadow-sm pointer-events-none select-none';
+
+          const ctx = canvas.getContext('2d');
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          await page.render({ canvasContext: ctx, viewport }).promise;
+
+          if (cancelled) return;
+          const wrapper = document.createElement('div');
+          wrapper.className = 'space-y-1.5';
+
+          const label = document.createElement('div');
+          label.className = 'text-[11px] font-medium text-slate-500 text-center';
+          label.textContent = `Page ${pageNum} of ${pdfDoc.numPages}`;
+
+          wrapper.appendChild(canvas);
+          wrapper.appendChild(label);
+          container.appendChild(wrapper);
+        }
+      } catch (err) {
+        if (!cancelled) {
+          console.error('Canvas preview error:', err);
+          setRenderError('Unable to render canvas preview for this PDF.');
+        }
+      } finally {
+        if (!cancelled) {
+          setRendering(false);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [blob]);
+
+  return (
+    <div
+      className="inkpdf-protected-preview relative w-full min-h-80 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden select-none"
+      onContextMenu={(e) => e.preventDefault()}
+      onDragStart={(e) => e.preventDefault()}
+      tabIndex={0}
+      onKeyDown={(e) => {
+        if ((e.ctrlKey || e.metaKey) && ['p', 's', 'u'].includes(e.key.toLowerCase())) {
+          e.preventDefault();
+        }
+      }}
+      aria-label={`Read-only preview for ${fileName}`}
+    >
+      {rendering && (
+        <div className="p-4 text-xs font-medium text-slate-500 text-center">
+          Rendering read-only preview pages...
+        </div>
+      )}
+      {renderError && (
+        <div className="p-4 text-xs font-medium text-rose-700 text-center">{renderError}</div>
+      )}
+      <div
+        ref={containerRef}
+        className="max-h-96 overflow-y-auto p-4 space-y-4"
+      />
+      {pageCount > 0 && (
+        <div className="px-3 py-1.5 bg-white/90 border-t border-slate-200 text-[11px] text-slate-500 flex items-center justify-between">
+          <span>Read-only canvas preview ({pageCount} {pageCount === 1 ? 'page' : 'pages'})</span>
+          <span>Right-click &amp; print disabled</span>
+        </div>
+      )}
+    </div>
+  );
 }
 
 export default function PdfMerger({
@@ -439,6 +557,15 @@ export default function PdfMerger({
       const record = { blob, fileName, sha256, createdAt: Date.now() };
       MERGE_ARTIFACT_CACHE.set(artifactId, record);
       await savePreviewArtifact(artifactId, record);
+      try {
+        const pendingId = window.sessionStorage?.getItem(PENDING_JOB_STORAGE_KEY);
+        if (pendingId && pendingId !== artifactId) {
+          MERGE_ARTIFACT_CACHE.set(pendingId, record);
+          await savePreviewArtifact(pendingId, record);
+        }
+      } catch {
+        // ignore
+      }
 
       if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
       const url = URL.createObjectURL(blob);
@@ -677,22 +804,7 @@ export default function PdfMerger({
             </button>
           </div>
 
-          <div
-            className="inkpdf-protected-preview relative w-full h-80 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden select-none"
-            onContextMenu={(e) => e.preventDefault()}
-            tabIndex={0}
-            onKeyDown={(e) => {
-              if ((e.ctrlKey || e.metaKey) && ['p', 's', 'u'].includes(e.key.toLowerCase())) {
-                e.preventDefault();
-              }
-            }}
-          >
-            <iframe
-              title="Merged PDF Preview (Read-Only)"
-              src={`${preview.url}#toolbar=0&navpanes=0&scrollbar=1`}
-              className="w-full h-full"
-            />
-          </div>
+          <ProtectedCanvasPreview blob={preview.blob} fileName={preview.fileName} />
         </div>
       )}
 

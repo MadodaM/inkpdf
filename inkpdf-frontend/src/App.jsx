@@ -333,49 +333,72 @@ export default function App() {
     }
   }, [refreshQuota]);
 
-  const handleSaveArtifact = useCallback(async (item) => {
-    const candidateIds = [
-      item?.artifactId,
-      item?.jobId,
-      sessionStorage.getItem('inkpdf_pending_job_id'),
-    ].filter(Boolean);
-
-    for (const id of candidateIds) {
-      const record = await loadPreviewArtifactFromDb(id);
-      if (record?.blob) {
-        const url = URL.createObjectURL(record.blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.download = record.fileName || `InkPDF-${item?.requested?.operation || 'export'}.pdf`;
-        document.body.appendChild(link);
-        link.click();
-        link.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 15000);
-        return { saved: true, source: 'indexeddb' };
-      }
+const handleSaveArtifact = useCallback(async (item) => {
+  const safeSessionGet = (key) => {
+    try {
+      return window.sessionStorage?.getItem(key) || null;
+    } catch {
+      return null;
     }
+  };
 
-    const summary = {
-      jobId: item?.jobId || null,
-      operation: item?.requested?.operation || 'pdf',
-      status: item?.progress?.status || 'completed',
-      invoiceReference: item?.transaction?.invoice_reference || null,
-      artifactHashSha256: item?.delivered?.artifactHashSha256 || null,
-      usageLogId: item?.progress?.usageLogId || null,
-      exportedAtSast: new Date().toLocaleString('en-ZA', { timeZone: 'Africa/Johannesburg' }),
-      note: 'Local merged PDF bytes were not found in IndexedDB; retain this audit receipt for support.',
-    };
-    const blob = new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `InkPDF-Audit-${(item?.jobId || 'receipt').slice(0, 8)}.json`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 15000);
-    return { saved: false, source: 'audit-fallback' };
-  }, []);
+  const resolvedInvoiceRef =
+    item?.transaction?.invoice_reference ||
+    item?.invoiceReference ||
+    item?.invoice_reference ||
+    safeSessionGet('inkpdf_last_invoice_ref') ||
+    null;
+
+  const resolvedSha256 =
+    item?.delivered?.artifactHashSha256 ||
+    item?.artifactHashSha256 ||
+    item?.sha256 ||
+    null;
+
+  const candidateIds = [
+    item?.artifactId,
+    item?.jobId,
+    item?.pendingJobId,
+    safeSessionGet('inkpdf_pending_job_id'),
+  ].filter(Boolean);
+
+  for (const id of candidateIds) {
+    const record = await loadPreviewArtifactFromDb(id);
+    if (record?.blob) {
+      const url = URL.createObjectURL(record.blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = record.fileName || `InkPDF-${item?.requested?.operation || 'export'}.pdf`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 15000);
+      return { saved: true, source: 'indexeddb' };
+    }
+  }
+
+  const summary = {
+    jobId: item?.jobId || null,
+    operation: item?.requested?.operation || 'pdf',
+    status: item?.progress?.status || 'completed',
+    invoiceReference: resolvedInvoiceRef,
+    artifactHashSha256: resolvedSha256,
+    usageLogId: item?.progress?.usageLogId || null,
+    exportedAtSast: new Date().toLocaleString('en-ZA', { timeZone: 'Africa/Johannesburg' }),
+    note: 'Local merged PDF bytes were not found in IndexedDB; retain this audit receipt for support.',
+  };
+
+  const blob = new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `InkPDF-Audit-${(item?.jobId || 'receipt').slice(0, 8)}.json`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 15000);
+  return { saved: false, source: 'audit-fallback' };
+}, []);
 
   const {
     history: downloadHistory,
