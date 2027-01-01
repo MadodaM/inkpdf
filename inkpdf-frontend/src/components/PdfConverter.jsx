@@ -581,16 +581,21 @@ export default function PdfConverter({
       setDownloading(true);
       setError("");
       try {
+        const correlation = readSessionJson(CHECKOUT_CORRELATION_KEY);
+        const resolvedArtifactId = artifactId || correlation?.artifactId || undefined;
+        const resolvedJobId = jobId || correlation?.jobId || undefined;
+        const resolvedInvoiceRef =
+          invoiceReference || correlation?.invoiceReference || undefined;
+
         await trackPdfOperation(operation, {
           token: resolveAuthToken(authTokenRef.current),
           redemptionToken:
             nextRedemptionToken || redemptionTokens[operation] || undefined,
-          artifactId,
-          jobId: jobId || undefined,
-          invoiceReference: invoiceReference || undefined,
+          ...(resolvedArtifactId ? { artifactId: resolvedArtifactId } : {}),
+          ...(resolvedJobId ? { jobId: resolvedJobId } : {}),
+          ...(resolvedInvoiceRef ? { invoiceReference: resolvedInvoiceRef } : {}),
         });
 
-        const correlation = readSessionJson(CHECKOUT_CORRELATION_KEY);
         const lookupKeys = [
           artifactId,
           jobId,
@@ -625,10 +630,10 @@ export default function PdfConverter({
           );
         }
 
-        if (invoiceReference) {
-          setInvoiceRef(invoiceReference);
+        if (resolvedInvoiceRef) {
+          setInvoiceRef(resolvedInvoiceRef);
           try {
-            window.sessionStorage?.setItem(LAST_INVOICE_REF_KEY, invoiceReference);
+            window.sessionStorage?.setItem(LAST_INVOICE_REF_KEY, resolvedInvoiceRef);
           } catch {
             // ignore
           }
@@ -691,9 +696,9 @@ export default function PdfConverter({
           },
           body: JSON.stringify({
             operation,
-            artifactId,
-            jobId: jobId || undefined,
-            invoiceReference: invoiceReference || undefined,
+            ...(artifactId ? { artifactId } : {}),
+            ...(jobId ? { jobId } : {}),
+            ...(invoiceReference ? { invoiceReference } : {}),
           }),
         });
 
@@ -795,7 +800,6 @@ export default function PdfConverter({
     setSuccess("");
   }, [initialFile]);
 
-  // Post-checkout return for R19.99 itemised conversion downloads
   useEffect(() => {
     if (typeof window === "undefined") return;
     const url = new URL(window.location.href);
@@ -930,237 +934,256 @@ export default function PdfConverter({
     [activeConfig.multiple, maxSizeBytes]
   );
 
-  const authorizeAndLogQuota = async (
-    operationName,
-    artifactMeta,
-    overrideRedemptionToken = "",
-    { keepTokenUntilComplete = false } = {}
-  ) => {
-    if (hasSubscription) {
-      return { token: authToken, redemptionToken: "", blockedByPaywall: false };
-    }
+  const authorizeAndLogQuota = useCallback(
+    async (
+      operationName,
+      artifactMeta,
+      overrideRedemptionToken = "",
+      { keepTokenUntilComplete = false } = {}
+    ) => {
+      if (hasSubscription) {
+        return { token: authToken, redemptionToken: "", blockedByPaywall: false };
+      }
 
-    if (!authToken && !user) {
-      onRequireAuth?.();
-      throw new Error("Please sign in to run conversions.");
-    }
-
-    const savedRedemption =
-      overrideRedemptionToken || redemptionTokens[operationName] || "";
-    const usageRes = await trackPdfOperation(operationName, {
-      token: authToken,
-      redemptionToken: savedRedemption || undefined,
-    }).catch((e) => e);
-
-    if (usageRes?.status === 402 || usageRes?.code === "ITEMISED_PAYMENT_REQUIRED") {
-      setOperationRedemptionToken(operationName, "");
-      await openItemisedCheckout(operationName, artifactMeta, artifactMeta?.fileName);
-      return { token: authToken, redemptionToken: "", blockedByPaywall: true };
-    }
-
-    if (usageRes instanceof Error) {
-      if (usageRes.isAuthRequired || usageRes.status === 401) {
+      if (!authToken && !user) {
         onRequireAuth?.();
-      } else if (usageRes.isQuotaExceeded || usageRes.status === 429) {
-        onQuotaExceeded?.(usageRes);
+        throw new Error("Please sign in to run conversions.");
       }
-      throw usageRes;
-    }
 
-    if (!keepTokenUntilComplete) {
-      setOperationRedemptionToken(operationName, "");
+      const savedRedemption =
+        overrideRedemptionToken || redemptionTokens[operationName] || "";
+      const usageRes = await trackPdfOperation(operationName, {
+        token: authToken,
+        redemptionToken: savedRedemption || undefined,
+      }).catch((e) => e);
+
+      if (usageRes?.status === 402 || usageRes?.code === "ITEMISED_PAYMENT_REQUIRED") {
+        setOperationRedemptionToken(operationName, "");
+        await openItemisedCheckout(operationName, artifactMeta, artifactMeta?.fileName);
+        return { token: authToken, redemptionToken: "", blockedByPaywall: true };
+      }
+
+      if (usageRes instanceof Error) {
+        if (usageRes.isAuthRequired || usageRes.status === 401) {
+          onRequireAuth?.();
+        } else if (usageRes.isQuotaExceeded || usageRes.status === 429) {
+          onQuotaExceeded?.(usageRes);
+        }
+        throw usageRes;
+      }
+
+      if (!keepTokenUntilComplete) {
+        setOperationRedemptionToken(operationName, "");
+        try {
+          window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${operationName}`);
+        } catch {
+          // ignore
+        }
+      }
+
+      return {
+        token: authToken,
+        redemptionToken: savedRedemption,
+        blockedByPaywall: false,
+      };
+    },
+    [
+      authToken,
+      hasSubscription,
+      onQuotaExceeded,
+      onRequireAuth,
+      openItemisedCheckout,
+      redemptionTokens,
+      setOperationRedemptionToken,
+      user,
+    ]
+  );
+
+  const convertImagesToPdf = useCallback(
+    async (overrideRedemptionToken = "") => {
+      if (files.length === 0) throw new Error("Select at least one image.");
+      const baseName = files[0].name.replace(/\.[^.]+$/, "");
+      const outName = `${baseName}-inkpdf.pdf`;
+
+      const pdfDoc = await PDFDocument.create();
+      const A4_W = 595.28;
+      const A4_H = 841.89;
+      const MARGIN = 24;
+
+      for (let i = 0; i < files.length; i++) {
+        setProgressText(`Embedding image ${i + 1} of ${files.length}...`);
+        const { bytes, type } = await imageFileToJpegOrPngBytes(files[i]);
+        const embedded =
+          type === "image/png"
+            ? await pdfDoc.embedPng(bytes)
+            : await pdfDoc.embedJpg(bytes);
+
+        if (pageSizePreset === "fit") {
+          const page = pdfDoc.addPage([embedded.width, embedded.height]);
+          page.drawImage(embedded, {
+            x: 0,
+            y: 0,
+            width: embedded.width,
+            height: embedded.height,
+          });
+        } else {
+          const page = pdfDoc.addPage([A4_W, A4_H]);
+          const maxW = A4_W - MARGIN * 2;
+          const maxH = A4_H - MARGIN * 2;
+          const ratio = Math.min(maxW / embedded.width, maxH / embedded.height, 1);
+          const drawW = embedded.width * ratio;
+          const drawH = embedded.height * ratio;
+          page.drawImage(embedded, {
+            x: (A4_W - drawW) / 2,
+            y: (A4_H - drawH) / 2,
+            width: drawW,
+            height: drawH,
+          });
+        }
+      }
+
+      const outBytes = await pdfDoc.save();
+      const outBlob = new Blob([outBytes], { type: "application/pdf" });
+      const cached = await cacheAndSetPdfPreview(
+        outBlob,
+        outBytes,
+        outName,
+        "convert_img_to_pdf"
+      );
+
+      const { blockedByPaywall } = await authorizeAndLogQuota(
+        "convert_img_to_pdf",
+        {
+          artifactId: cached.artifactId,
+          fileName: outName,
+          bytes: outBlob.size,
+          sha256: cached.sha256,
+          blob: outBlob,
+        },
+        overrideRedemptionToken
+      );
+      if (blockedByPaywall) return;
+
+      triggerBrowserDownload(outBlob, outName);
+      setInvoiceRef((prev) => prev || window.sessionStorage?.getItem(LAST_INVOICE_REF_KEY) || "");
+      setSuccess(`Converted ${files.length} image(s) into ${outName} and logged invoice.`);
+    },
+    [authorizeAndLogQuota, cacheAndSetPdfPreview, files, pageSizePreset]
+  );
+
+  const convertPdfToImages = useCallback(
+    async (overrideRedemptionToken = "") => {
+      const file = files[0];
+      if (!file) throw new Error("Select a PDF file.");
+      const ext = imageFormat === "image/png" ? "png" : "jpg";
+      const baseName = file.name.replace(/\.pdf$/i, "");
+      const fallbackName = `${baseName}-images.zip`;
+
+      let pdf = null;
       try {
-        window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${operationName}`);
-      } catch {
-        // ignore
-      }
-    }
+        const buf = await file.arrayBuffer();
+        pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
+        const renderScale = hasSubscription ? 2.5 : 1.5;
 
-    return {
-      token: authToken,
-      redemptionToken: savedRedemption,
-      blockedByPaywall: false,
-    };
-  };
+        let outBlob;
+        let outName;
 
-  const convertImagesToPdf = async (overrideRedemptionToken = "") => {
-    if (files.length === 0) throw new Error("Select at least one image.");
-    const baseName = files[0].name.replace(/\.[^.]+$/, "");
-    const outName = `${baseName}-inkpdf.pdf`;
-
-    const pdfDoc = await PDFDocument.create();
-    const A4_W = 595.28;
-    const A4_H = 841.89;
-    const MARGIN = 24;
-
-    for (let i = 0; i < files.length; i++) {
-      setProgressText(`Embedding image ${i + 1} of ${files.length}...`);
-      const { bytes, type } = await imageFileToJpegOrPngBytes(files[i]);
-      const embedded =
-        type === "image/png"
-          ? await pdfDoc.embedPng(bytes)
-          : await pdfDoc.embedJpg(bytes);
-
-      if (pageSizePreset === "fit") {
-        const page = pdfDoc.addPage([embedded.width, embedded.height]);
-        page.drawImage(embedded, {
-          x: 0,
-          y: 0,
-          width: embedded.width,
-          height: embedded.height,
-        });
-      } else {
-        const page = pdfDoc.addPage([A4_W, A4_H]);
-        const maxW = A4_W - MARGIN * 2;
-        const maxH = A4_H - MARGIN * 2;
-        const ratio = Math.min(maxW / embedded.width, maxH / embedded.height, 1);
-        const drawW = embedded.width * ratio;
-        const drawH = embedded.height * ratio;
-        page.drawImage(embedded, {
-          x: (A4_W - drawW) / 2,
-          y: (A4_H - drawH) / 2,
-          width: drawW,
-          height: drawH,
-        });
-      }
-    }
-
-    const outBytes = await pdfDoc.save();
-    const outBlob = new Blob([outBytes], { type: "application/pdf" });
-    const cached = await cacheAndSetPdfPreview(
-      outBlob,
-      outBytes,
-      outName,
-      "convert_img_to_pdf"
-    );
-
-    const { blockedByPaywall } = await authorizeAndLogQuota(
-      "convert_img_to_pdf",
-      {
-        artifactId: cached.artifactId,
-        fileName: outName,
-        bytes: outBlob.size,
-        sha256: cached.sha256,
-        blob: outBlob,
-      },
-      overrideRedemptionToken
-    );
-    if (blockedByPaywall) return;
-
-    triggerBrowserDownload(outBlob, outName);
-    setInvoiceRef((prev) => prev || window.sessionStorage?.getItem(LAST_INVOICE_REF_KEY) || "");
-    setSuccess(`Converted ${files.length} image(s) into ${outName} and logged invoice.`);
-  };
-
-  const convertPdfToImages = async (overrideRedemptionToken = "") => {
-    const file = files[0];
-    if (!file) throw new Error("Select a PDF file.");
-    const ext = imageFormat === "image/png" ? "png" : "jpg";
-    const baseName = file.name.replace(/\.pdf$/i, "");
-    const fallbackName = `${baseName}-images.zip`;
-
-    let pdf = null;
-    try {
-      const buf = await file.arrayBuffer();
-      pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf) }).promise;
-      const renderScale = hasSubscription ? 2.5 : 1.5;
-
-      let outBlob;
-      let outName;
-
-      if (pdf.numPages === 1) {
-        setProgressText("Rendering page 1 of 1...");
-        const page = await pdf.getPage(1);
-        const viewport = page.getViewport({ scale: renderScale });
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.floor(viewport.width);
-        canvas.height = Math.floor(viewport.height);
-        await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-        outBlob = await new Promise((resolve) => canvas.toBlob(resolve, imageFormat, 0.92));
-        outName = `${baseName}-page-1.${ext}`;
-      } else {
-        const zip = new JSZip();
-        for (let p = 1; p <= pdf.numPages; p++) {
-          setProgressText(`Rendering page ${p} of ${pdf.numPages}...`);
-          const page = await pdf.getPage(p);
+        if (pdf.numPages === 1) {
+          setProgressText("Rendering page 1 of 1...");
+          const page = await pdf.getPage(1);
           const viewport = page.getViewport({ scale: renderScale });
           const canvas = document.createElement("canvas");
           canvas.width = Math.floor(viewport.width);
           canvas.height = Math.floor(viewport.height);
           await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
-          const blob = await new Promise((resolve) => canvas.toBlob(resolve, imageFormat, 0.92));
-          zip.file(`${baseName}-page-${String(p).padStart(2, "0")}.${ext}`, blob);
+          outBlob = await new Promise((resolve) => canvas.toBlob(resolve, imageFormat, 0.92));
+          outName = `${baseName}-page-1.${ext}`;
+        } else {
+          const zip = new JSZip();
+          for (let p = 1; p <= pdf.numPages; p++) {
+            setProgressText(`Rendering page ${p} of ${pdf.numPages}...`);
+            const page = await pdf.getPage(p);
+            const viewport = page.getViewport({ scale: renderScale });
+            const canvas = document.createElement("canvas");
+            canvas.width = Math.floor(viewport.width);
+            canvas.height = Math.floor(viewport.height);
+            await page.render({ canvasContext: canvas.getContext("2d"), viewport }).promise;
+            const blob = await new Promise((resolve) => canvas.toBlob(resolve, imageFormat, 0.92));
+            zip.file(`${baseName}-page-${String(p).padStart(2, "0")}.${ext}`, blob);
+          }
+          setProgressText("Packaging ZIP archive...");
+          outBlob = await zip.generateAsync({ type: "blob" });
+          outName = fallbackName;
         }
-        setProgressText("Packaging ZIP archive...");
-        outBlob = await zip.generateAsync({ type: "blob" });
-        outName = fallbackName;
-      }
 
-      const url = await replaceDownloadCopy(outBlob, outName, "convert_pdf_to_img");
+        const url = await replaceDownloadCopy(outBlob, outName, "convert_pdf_to_img");
+        const { blockedByPaywall } = await authorizeAndLogQuota(
+          "convert_pdf_to_img",
+          { fileName: outName, bytes: outBlob.size, blob: outBlob },
+          overrideRedemptionToken
+        );
+        if (blockedByPaywall) return;
+
+        triggerBrowserDownload(url, outName);
+        setSuccess(`Exported ${outName} and logged invoice.`);
+      } finally {
+        if (pdf && typeof pdf.destroy === "function") {
+          await pdf.destroy().catch(() => {});
+        }
+      }
+    },
+    [authorizeAndLogQuota, files, hasSubscription, imageFormat, replaceDownloadCopy]
+  );
+
+  const convertOfficeToPdfClient = useCallback(
+    async (overrideRedemptionToken = "") => {
+      const file = files[0];
+      if (!file) throw new Error("Select a Word, Excel, CSV, or text file.");
+      const baseName = file.name.replace(/\.[^.]+$/, "");
+      const outName = `${baseName}-inkpdf.pdf`;
       const { blockedByPaywall } = await authorizeAndLogQuota(
-        "convert_pdf_to_img",
-        { fileName: outName, bytes: outBlob.size, blob: outBlob },
+        "convert_office_to_pdf",
+        { fileName: outName, bytes: file.size },
         overrideRedemptionToken
       );
       if (blockedByPaywall) return;
 
-      triggerBrowserDownload(url, outName);
-      setSuccess(`Exported ${outName} and logged invoice.`);
-    } finally {
-      if (pdf && typeof pdf.destroy === "function") {
-        await pdf.destroy().catch(() => {});
+      const lower = file.name.toLowerCase();
+      let htmlBody = "";
+
+      setProgressText("Parsing document structure in browser...");
+      if (lower.endsWith(".docx")) {
+        const arrayBuffer = await file.arrayBuffer();
+        const result = await mammoth.convertToHtml({ arrayBuffer });
+        htmlBody = result.value;
+      } else if (/\.(xlsx|xls|csv)$/.test(lower)) {
+        const arrayBuffer = await file.arrayBuffer();
+        const workbook = XLSX.read(arrayBuffer, { type: "array" });
+        const sheetsToRender = hasSubscription
+          ? workbook.SheetNames
+          : workbook.SheetNames.slice(0, 1);
+
+        htmlBody = sheetsToRender
+          .map((sheetName) => {
+            const tableHtml = XLSX.utils.sheet_to_html(workbook.Sheets[sheetName]);
+            return `<section style="page-break-after: always;"><h2>${sheetName}</h2>${tableHtml}</section>`;
+          })
+          .join("");
+      } else {
+        const text = await file.text();
+        const escaped = text
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;");
+        htmlBody = `<pre style="white-space: pre-wrap; font-family: sans-serif;">${escaped}</pre>`;
       }
-    }
-  };
 
-  const convertOfficeToPdfClient = async (overrideRedemptionToken = "") => {
-    const file = files[0];
-    if (!file) throw new Error("Select a Word, Excel, CSV, or text file.");
-    const baseName = file.name.replace(/\.[^.]+$/, "");
-    const outName = `${baseName}-inkpdf.pdf`;
-    const { blockedByPaywall } = await authorizeAndLogQuota(
-      "convert_office_to_pdf",
-      { fileName: outName, bytes: file.size },
-      overrideRedemptionToken
-    );
-    if (blockedByPaywall) return;
+      const printWin = window.open("", "_blank", "width=900,height=700");
+      if (!printWin) {
+        throw new Error("Pop-up blocked. Allow pop-ups for InkPDF to generate PDF output.");
+      }
 
-    const lower = file.name.toLowerCase();
-    let htmlBody = "";
-
-    setProgressText("Parsing document structure in browser...");
-    if (lower.endsWith(".docx")) {
-      const arrayBuffer = await file.arrayBuffer();
-      const result = await mammoth.convertToHtml({ arrayBuffer });
-      htmlBody = result.value;
-    } else if (/\.(xlsx|xls|csv)$/.test(lower)) {
-      const arrayBuffer = await file.arrayBuffer();
-      const workbook = XLSX.read(arrayBuffer, { type: "array" });
-      const sheetsToRender = hasSubscription
-        ? workbook.SheetNames
-        : workbook.SheetNames.slice(0, 1);
-
-      htmlBody = sheetsToRender
-        .map((sheetName) => {
-          const tableHtml = XLSX.utils.sheet_to_html(workbook.Sheets[sheetName]);
-          return `<section style="page-break-after: always;"><h2>${sheetName}</h2>${tableHtml}</section>`;
-        })
-        .join("");
-    } else {
-      const text = await file.text();
-      const escaped = text
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;");
-      htmlBody = `<pre style="white-space: pre-wrap; font-family: sans-serif;">${escaped}</pre>`;
-    }
-
-    const printWin = window.open("", "_blank", "width=900,height=700");
-    if (!printWin) {
-      throw new Error("Pop-up blocked. Allow pop-ups for InkPDF to generate PDF output.");
-    }
-
-    printWin.document.write(`<!doctype html>
+      printWin.document.write(`<!doctype html>
 <html>
 <head>
   <title>${baseName} - InkPDF</title>
@@ -1174,143 +1197,178 @@ export default function PdfConverter({
 </head>
 <body>${htmlBody}</body>
 </html>`);
-    printWin.document.close();
-    printWin.focus();
-    setTimeout(() => {
-      printWin.print();
-    }, 300);
+      printWin.document.close();
+      printWin.focus();
+      setTimeout(() => {
+        printWin.print();
+      }, 300);
 
-    setSuccess(`Prepared "${file.name}" for PDF save/print.`);
-  };
+      setSuccess(`Prepared "${file.name}" for PDF save/print.`);
+    },
+    [authorizeAndLogQuota, files, hasSubscription]
+  );
 
-  const convertUrlToPdf = async (overrideRedemptionToken = "") => {
-    const trimmed = pageUrl.trim();
-    if (!trimmed) throw new Error("Enter a valid http:// or https:// URL.");
+  const convertUrlToPdf = useCallback(
+    async (overrideRedemptionToken = "") => {
+      const trimmed = pageUrl.trim();
+      if (!trimmed) throw new Error("Enter a valid http:// or https:// URL.");
 
-    let parsed;
-    try {
-      parsed = new URL(trimmed);
-    } catch {
-      throw new Error("Invalid URL format.");
-    }
-    if (!["http:", "https:"].includes(parsed.protocol)) {
-      throw new Error("Only HTTP and HTTPS URLs are supported.");
-    }
+      let parsed;
+      try {
+        parsed = new URL(trimmed);
+      } catch {
+        throw new Error("Invalid URL format.");
+      }
+      if (!["http:", "https:"].includes(parsed.protocol)) {
+        throw new Error("Only HTTP and HTTPS URLs are supported.");
+      }
 
-    const safeSlug = parsed.hostname.replace(/[^a-z0-9.-]/gi, "_");
-    const outName = `${safeSlug}-inkpdf.pdf`;
-    const { token, blockedByPaywall } = await authorizeAndLogQuota(
-      "url_to_pdf",
-      { fileName: outName },
-      overrideRedemptionToken
-    );
-    if (blockedByPaywall) return;
-
-    setProgressText("Rendering web page to PDF via InkPDF Cloud...");
-
-    const res = await fetch(`${API_BASE}/api/convert/url-to-pdf`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ url: parsed.toString() }),
-    });
-
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      throw new Error(errData.error || `Web page conversion failed (${res.status}).`);
-    }
-
-    const pdfBlob = await res.blob();
-    const outBytes = new Uint8Array(await pdfBlob.arrayBuffer());
-    await cacheAndSetPdfPreview(pdfBlob, outBytes, outName, "url_to_pdf");
-    triggerBrowserDownload(pdfBlob, outName);
-    setSuccess(`Downloaded PDF snapshot of ${parsed.hostname} and logged invoice.`);
-  };
-
-  const convertPdfToOffice = async (overrideRedemptionToken = "") => {
-    const file = files[0];
-    if (!file) throw new Error("Select a PDF file to convert.");
-    const baseName = file.name.replace(/\.pdf$/i, "");
-    const outName = `${baseName}.${targetOfficeFormat}`;
-    const opName = `convert_pdf_to_${targetOfficeFormat}`;
-
-    if (!hasSubscription && !overrideRedemptionToken && !redemptionTokens[opName]) {
-      await openItemisedCheckout(opName, { fileName: outName, bytes: file.size }, outName);
-      return;
-    }
-
-    const { token, redemptionToken: tokenToSend, blockedByPaywall } =
-      await authorizeAndLogQuota(
-        opName,
-        { fileName: outName, bytes: file.size },
-        overrideRedemptionToken,
-        { keepTokenUntilComplete: true }
+      const safeSlug = parsed.hostname.replace(/[^a-z0-9.-]/gi, "_");
+      const outName = `${safeSlug}-inkpdf.pdf`;
+      const { token, blockedByPaywall } = await authorizeAndLogQuota(
+        "url_to_pdf",
+        { fileName: outName },
+        overrideRedemptionToken
       );
-    if (blockedByPaywall) return;
+      if (blockedByPaywall) return;
 
-    setProgressText(`Converting PDF to .${targetOfficeFormat.toUpperCase()}...`);
+      setProgressText("Rendering web page to PDF via InkPDF Cloud...");
 
-    const formData = new FormData();
-    formData.append("file", file);
-    formData.append("targetFormat", targetOfficeFormat);
-    if (tokenToSend) {
-      formData.append("redemptionToken", tokenToSend);
-    }
+      const res = await fetch(`${API_BASE}/api/convert/url-to-pdf`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ url: parsed.toString() }),
+      });
 
-    const res = await fetch(`${API_BASE}/api/convert/pdf-to-office`, {
-      method: "POST",
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-        ...(tokenToSend ? { "X-Redemption-Token": tokenToSend } : {}),
-      },
-      body: formData,
-    });
+      if (!res.ok) {
+        const rawText = await res.text().catch(() => "");
+        let errMsg = `Web page conversion failed (${res.status}).`;
+        try {
+          const errData = JSON.parse(rawText);
+          if (errData?.error) errMsg = errData.error;
+        } catch {
+          if (rawText) errMsg = `${errMsg} ${rawText.slice(0, 140)}`;
+        }
+        throw new Error(errMsg);
+      }
 
-    if (!res.ok) {
-      const errData = await res.json().catch(() => ({}));
-      if (res.status === 402 || res.status === 403) {
-        setOperationRedemptionToken(opName, "");
-        await openItemisedCheckout(opName, errData, outName);
+      const pdfBlob = await res.blob();
+      const outBytes = new Uint8Array(await pdfBlob.arrayBuffer());
+      await cacheAndSetPdfPreview(pdfBlob, outBytes, outName, "url_to_pdf");
+      triggerBrowserDownload(pdfBlob, outName);
+      setSuccess(`Downloaded PDF snapshot of ${parsed.hostname} and logged invoice.`);
+    },
+    [authorizeAndLogQuota, cacheAndSetPdfPreview, pageUrl]
+  );
+
+  const convertPdfToOffice = useCallback(
+    async (overrideRedemptionToken = "") => {
+      const file = files[0];
+      if (!file) throw new Error("Select a PDF file to convert.");
+      const baseName = file.name.replace(/\.pdf$/i, "");
+      const outName = `${baseName}.${targetOfficeFormat}`;
+      const opName = `convert_pdf_to_${targetOfficeFormat}`;
+
+      if (!hasSubscription && !overrideRedemptionToken && !redemptionTokens[opName]) {
+        await openItemisedCheckout(opName, { fileName: outName, bytes: file.size }, outName);
         return;
       }
-      throw new Error(errData.error || `Conversion failed (${res.status}).`);
-    }
 
-    setOperationRedemptionToken(opName, "");
-    try {
-      window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${opName}`);
-    } catch {
-      // ignore
-    }
+      const { token, redemptionToken: tokenToSend, blockedByPaywall } =
+        await authorizeAndLogQuota(
+          opName,
+          { fileName: outName, bytes: file.size },
+          overrideRedemptionToken,
+          { keepTokenUntilComplete: true }
+        );
+      if (blockedByPaywall) return;
 
-    const outBlob = await res.blob();
-    const url = await replaceDownloadCopy(outBlob, outName, opName);
-    triggerBrowserDownload(url, outName);
-    setSuccess(`Converted ${file.name} to ${outName} and logged invoice.`);
-  };
+      setProgressText(`Converting PDF to .${targetOfficeFormat.toUpperCase()}...`);
 
-  const handleConvert = async (overrideRedemptionToken = "") => {
-    setError("");
-    setSuccess("");
-    setIsProcessing(true);
+      const formData = new FormData();
+      formData.append("file", file);
+      formData.append("targetFormat", targetOfficeFormat);
+      if (tokenToSend) {
+        formData.append("redemptionToken", tokenToSend);
+      }
 
-    try {
-      if (mode === "img-to-pdf") await convertImagesToPdf(overrideRedemptionToken);
-      else if (mode === "pdf-to-img") await convertPdfToImages(overrideRedemptionToken);
-      else if (mode === "office-to-pdf") await convertOfficeToPdfClient(overrideRedemptionToken);
-      else if (mode === "url-to-pdf") await convertUrlToPdf(overrideRedemptionToken);
-      else if (mode === "pdf-to-office") await convertPdfToOffice(overrideRedemptionToken);
+      const res = await fetch(`${API_BASE}/api/convert/pdf-to-office`, {
+        method: "POST",
+        headers: {
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...(tokenToSend ? { "X-Redemption-Token": tokenToSend } : {}),
+        },
+        body: formData,
+      });
 
-      onOperationComplete?.();
-    } catch (err) {
-      setError(err?.message || "Conversion failed.");
-    } finally {
-      setIsProcessing(false);
-      setProgressText("");
-    }
-  };
+      if (!res.ok) {
+        const errData = await res.json().catch(() => ({}));
+        if (res.status === 402 || res.status === 403) {
+          setOperationRedemptionToken(opName, "");
+          await openItemisedCheckout(opName, errData, outName);
+          return;
+        }
+        throw new Error(errData.error || `Conversion failed (${res.status}).`);
+      }
+
+      setOperationRedemptionToken(opName, "");
+      try {
+        window.sessionStorage?.removeItem(`${PENDING_ITEMISED_PREFIX}${opName}`);
+      } catch {
+        // ignore
+      }
+
+      const outBlob = await res.blob();
+      const url = await replaceDownloadCopy(outBlob, outName, opName);
+      triggerBrowserDownload(url, outName);
+      setSuccess(`Converted ${file.name} to ${outName} and logged invoice.`);
+    },
+    [
+      authorizeAndLogQuota,
+      files,
+      hasSubscription,
+      openItemisedCheckout,
+      redemptionTokens,
+      replaceDownloadCopy,
+      setOperationRedemptionToken,
+      targetOfficeFormat,
+    ]
+  );
+
+  const handleConvert = useCallback(
+    async (overrideRedemptionToken = "") => {
+      setError("");
+      setSuccess("");
+      setIsProcessing(true);
+
+      try {
+        if (mode === "img-to-pdf") await convertImagesToPdf(overrideRedemptionToken);
+        else if (mode === "pdf-to-img") await convertPdfToImages(overrideRedemptionToken);
+        else if (mode === "office-to-pdf") await convertOfficeToPdfClient(overrideRedemptionToken);
+        else if (mode === "url-to-pdf") await convertUrlToPdf(overrideRedemptionToken);
+        else if (mode === "pdf-to-office") await convertPdfToOffice(overrideRedemptionToken);
+
+        onOperationComplete?.();
+      } catch (err) {
+        setError(err?.message || "Conversion failed.");
+      } finally {
+        setIsProcessing(false);
+        setProgressText("");
+      }
+    },
+    [
+      convertImagesToPdf,
+      convertOfficeToPdfClient,
+      convertPdfToImages,
+      convertPdfToOffice,
+      convertUrlToPdf,
+      mode,
+      onOperationComplete,
+    ]
+  );
 
   const handleModalRedeemed = useCallback(
     async (payload = {}) => {
@@ -1370,7 +1428,6 @@ export default function PdfConverter({
         </div>
       </div>
 
-      {/* Mode Selector Tabs */}
       <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
         {CONVERSION_MODES.map((item) => {
           const active = mode === item.id;
@@ -1448,7 +1505,6 @@ export default function PdfConverter({
         </div>
       )}
 
-      {/* Mode-Specific Controls */}
       {mode === "img-to-pdf" && (
         <div className="flex flex-wrap items-center gap-3 text-xs">
           <span className="font-medium text-slate-700">Page Size:</span>
@@ -1532,7 +1588,6 @@ export default function PdfConverter({
         </div>
       )}
 
-      {/* Input Area */}
       {mode === "url-to-pdf" ? (
         <div className="space-y-2">
           <label className="block text-xs font-medium text-slate-700">Public Web Page URL</label>
