@@ -1,191 +1,255 @@
-import { useEffect, useState } from 'react';
+import React, { useMemo, useState } from 'react';
+import { useDownloadManagerSync } from '../hooks/useDownloadManagerSync';
+
+const API_BASE = import.meta.env.VITE_API_BASE_URL || 'https://api.inkpdf.co';
+
+function formatSast(isoString) {
+  if (!isoString) return '—';
+  const date = new Date(isoString);
+  if (Number.isNaN(date.getTime())) return '—';
+  return new Intl.DateTimeFormat('en-ZA', {
+    timeZone: 'Africa/Johannesburg',
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  }).format(date);
+}
 
 function formatZar(amountCents, currency = 'ZAR') {
-  if (typeof amountCents !== 'number') return 'Included / Pending';
-  return `${currency} ${(amountCents / 100).toFixed(2)}`;
+  const value = Number(amountCents || 0) / 100;
+  return new Intl.NumberFormat('en-ZA', {
+    style: 'currency',
+    currency,
+    minimumFractionDigits: 2,
+  }).format(value);
 }
 
-function formatBytes(bytes) {
-  if (!bytes && bytes !== 0) return '—';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+function inferOperationFromPlan(planName = '') {
+  const match = planName.match(/\(([^)]+)\)/);
+  return match?.[1]?.trim().toLowerCase() || 'merge';
 }
 
-const STAGE_LABEL = {
-  prepared: 'Preview Ready',
-  grant_issued: 'Release Grant Issued (90s)',
-  delivered: 'Delivered & Verified',
-};
+export default function DownloadsManagerPage({ token, onSaveArtifact, onJobLinked }) {
+  const [linkingRef, setLinkingRef] = useState('');
+  const [linkError, setLinkError] = useState('');
 
-export function DownloadsManagerPage({ apiBase = 'https://api.inkpdf.co', token }) {
-  const [data, setData] = useState({ items: [], unlinkedInvoices: [] });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [retryingJobId, setRetryingJobId] = useState('');
+  const {
+    history,
+    banner,
+    busyJobId,
+    fetchHistory,
+    retriggerDownload,
+  } = useDownloadManagerSync({
+    apiBase: API_BASE,
+    token,
+  });
 
-  async function loadHistory() {
-    setLoading(true);
-    setError('');
+  const items = history?.items ?? [];
+  const unlinkedInvoices = history?.unlinkedInvoices ?? [];
+
+  const totals = useMemo(() => {
+    const completed = items.filter((item) => item.progress?.status === 'completed').length;
+    const totalReleases = items.reduce(
+      (sum, item) => sum + Number(item.progress?.releaseCount || 0),
+      0
+    );
+    return { completed, totalReleases };
+  }, [items]);
+
+  async function handleLinkInvoice(invoice) {
+    if (!token || !invoice?.invoice_reference) return;
+    setLinkError('');
+    setLinkingRef(invoice.invoice_reference);
+
     try {
-      const res = await fetch(`${apiBase}/api/downloads/history?limit=25`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      const json = await res.json();
-      if (!res.ok) throw new Error(json.error || `Failed (${res.status})`);
-      setData(json);
-    } catch (err) {
-      setError(err.message || 'Unable to load download history.');
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  useEffect(() => {
-    if (token) loadHistory();
-  }, [token]);
-
-  async function retryComplete(jobId) {
-    setRetryingJobId(jobId);
-    try {
-      const res = await fetch(`${apiBase}/api/downloads/complete`, {
+      const operation = inferOperationFromPlan(invoice.plan_name);
+      const res = await fetch(`${API_BASE}/api/downloads/jobs`, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${token}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ jobId }),
+        body: JSON.stringify({
+          operation,
+          invoiceReference: invoice.invoice_reference,
+          pageCount: 1,
+          outputBytes: 0,
+        }),
       });
+
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        const json = await res.json().catch(() => ({}));
-        throw new Error(json.error || `Complete failed (${res.status})`);
+        throw new Error(data.error || 'Could not start a download job for this invoice.');
       }
-      await loadHistory();
+
+      await fetchHistory();
+      onJobLinked?.(data.job ?? data);
     } catch (err) {
-      setError(err.message);
+      setLinkError(err.message || 'Failed to bind invoice to a download job.');
     } finally {
-      setRetryingJobId('');
+      setLinkingRef('');
     }
   }
 
-  if (loading) return <div className="p-6 text-sm opacity-75">Loading Download Manager…</div>;
+  const bannerStyles = {
+    info: 'border-sky-300 bg-sky-50 text-sky-900',
+    success: 'border-emerald-300 bg-emerald-50 text-emerald-900',
+    warn: 'border-amber-300 bg-amber-50 text-amber-900',
+    error: 'border-rose-300 bg-rose-50 text-rose-900',
+  };
 
   return (
-    <section className="space-y-6 p-6">
-      <header className="flex items-center justify-between gap-4">
+    <section className="mx-auto max-w-5xl space-y-6 p-6">
+      <header className="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
         <div>
-          <h1 className="text-xl font-semibold">Download Manager &amp; Delivery Audit</h1>
-          <p className="text-sm opacity-75">
-            Verify each requested PDF operation, release progress, SHA-256 delivery proof, and Yoco receipt.
+          <h1 className="text-2xl font-semibold">Download Manager</h1>
+          <p className="text-sm text-slate-600">
+            Requested vs. delivered audit trail, SHA-256 verification, and Yoco receipt correlation (SAST).
           </p>
         </div>
-        <button
-          type="button"
-          onClick={loadHistory}
-          className="rounded border px-3 py-1.5 text-sm font-medium"
-        >
-          Refresh
-        </button>
+        <div className="flex items-center gap-3">
+          <div className="rounded-lg border px-3 py-1.5 text-xs text-slate-700">
+            Completed: <strong>{totals.completed}</strong> · Releases: <strong>{totals.totalReleases}</strong>
+          </div>
+          <button
+            type="button"
+            onClick={() => fetchHistory()}
+            className="rounded-lg border px-3 py-1.5 text-sm font-medium hover:bg-slate-50"
+          >
+            Refresh
+          </button>
+        </div>
       </header>
 
-      {error && (
-        <div className="rounded border border-red-400/50 bg-red-500/10 p-3 text-sm text-red-200">
-          {error}
+      {banner && (
+        <div
+          role="status"
+          className={`rounded-lg border px-4 py-3 text-sm ${bannerStyles[banner.type] || bannerStyles.info}`}
+        >
+          {banner.text}
         </div>
       )}
 
-      <div className="space-y-4">
-        {data.items.map((item) => {
-          const pct =
-            item.progress.stage === 'delivered'
-              ? 100
-              : item.progress.stage === 'grant_issued'
-              ? 65
-              : 25;
+      {linkError && (
+        <div role="alert" className="rounded-lg border border-rose-300 bg-rose-50 px-4 py-3 text-sm text-rose-900">
+          {linkError}
+        </div>
+      )}
 
-          return (
-            <article key={item.jobId} className="rounded-lg border p-4 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <span className="font-mono text-xs opacity-70">{item.jobId}</span>
-                  <h2 className="text-base font-semibold capitalize">
-                    {item.requested.operation.replace(/_/g, ' ')}
-                  </h2>
-                </div>
-                <span className="rounded-full border px-2.5 py-0.5 text-xs font-medium">
-                  {STAGE_LABEL[item.progress.stage] || item.progress.status}
-                </span>
-              </div>
+      <div className="space-y-3">
+        <h2 className="text-lg font-medium">Download Jobs</h2>
 
-              <div className="h-2 w-full overflow-hidden rounded bg-slate-800">
-                <div className="h-full bg-indigo-500 transition-all" style={{ width: `${pct}%` }} />
-              </div>
+        {items.length === 0 ? (
+          <div className="rounded-xl border border-dashed p-6 text-sm text-slate-600">
+            No download jobs recorded yet. Run a tool export or claim a paid receipt below.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {items.map((item) => {
+              const status = item.progress?.status || 'prepared';
+              const isBusy = busyJobId === item.jobId;
+              const hash = item.delivered?.artifactHashSha256;
 
-              <div className="grid gap-4 md:grid-cols-3 text-sm">
-                <div className="rounded border p-3 space-y-1">
-                  <div className="text-xs font-semibold uppercase opacity-65">Requested</div>
-                  <div>Mode: <span className="font-mono">{item.requested.billingMode}</span></div>
-                  <div>Artifact: <span className="font-mono">{item.requested.artifactId || '—'}</span></div>
-                  <div>Pages: {item.requested.pageCount ?? '—'}</div>
-                  <div>Created: {new Date(item.requested.createdAt).toLocaleString('en-ZA')}</div>
-                </div>
-
-                <div className="rounded border p-3 space-y-1">
-                  <div className="text-xs font-semibold uppercase opacity-65">Delivered</div>
-                  <div>Size: {formatBytes(item.delivered.outputBytes)}</div>
-                  <div>Releases: {item.progress.releaseCount}</div>
-                  <div>Audit Log: {item.progress.auditLogged ? `#${item.progress.usageLogId}` : 'Pending'}</div>
-                  <div className="truncate font-mono text-xs" title={item.delivered.artifactHashSha256 || ''}>
-                    SHA-256: {item.delivered.artifactHashSha256 || 'Not recorded'}
-                  </div>
-                </div>
-
-                <div className="rounded border p-3 space-y-1">
-                  <div className="text-xs font-semibold uppercase opacity-65">Transaction</div>
-                  {item.transaction ? (
-                    <>
-                      <div className="font-mono">{item.transaction.invoiceReference}</div>
-                      <div className="font-mono text-xs opacity-80">{item.transaction.transactionId}</div>
-                      <div>
-                        {formatZar(item.transaction.amountCents, item.transaction.currency)} ({item.transaction.status})
+              return (
+                <article key={item.jobId} className="rounded-xl border p-4 shadow-sm">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div className="space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-sm font-semibold">
+                          {item.jobId.slice(0, 8)}…
+                        </span>
+                        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium capitalize">
+                          {item.requested?.operation || 'pdf'}
+                        </span>
+                        <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-900">
+                          {status}
+                        </span>
                       </div>
-                    </>
-                  ) : (
-                    <div className="opacity-70">No correlated invoice within 30m window</div>
-                  )}
-                </div>
-              </div>
 
-              {item.progress.status === 'released' && (
-                <div className="flex justify-end">
-                  <button
-                    type="button"
-                    disabled={retryingJobId === item.jobId}
-                    onClick={() => retryComplete(item.jobId)}
-                    className="rounded bg-indigo-600 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
-                  >
-                    {retryingJobId === item.jobId ? 'Confirming…' : 'Confirm Delivery (Complete Job)'}
-                  </button>
-                </div>
-              )}
-            </article>
-          );
-        })}
+                      <p className="text-xs text-slate-600">
+                        Requested: {formatSast(item.requested?.createdAt)} · Completed:{' '}
+                        {formatSast(item.progress?.completedAt)} · Releases:{' '}
+                        {item.progress?.releaseCount ?? 0}
+                      </p>
+
+                      <p className="text-xs text-slate-600">
+                        Pages: {item.requested?.pageCount ?? '—'} · Size:{' '}
+                        {item.delivered?.outputBytes ? `${item.delivered.outputBytes} bytes` : '—'} · Audit:{' '}
+                        {item.progress?.auditLogged ? `#${item.progress.usageLogId}` : 'pending'}
+                      </p>
+
+                      {hash && (
+                        <p className="break-all font-mono text-[11px] text-slate-500">
+                          SHA-256: {hash}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="flex flex-col items-end gap-2">
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => retriggerDownload(item, onSaveArtifact)}
+                        className="rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
+                      >
+                        {isBusy
+                          ? 'Releasing…'
+                          : status === 'completed'
+                            ? 'Re-trigger Download'
+                            : 'Download Copy'}
+                      </button>
+
+                      {item.transaction?.invoice_reference && (
+                        <span className="text-xs text-slate-600">
+                          Invoice: <strong>{item.transaction.invoice_reference}</strong>
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
       </div>
 
-      {data.unlinkedInvoices.length > 0 && (
-        <div className="rounded-lg border p-4 space-y-2">
-          <h3 className="text-sm font-semibold">Receipts Without a Linked Download Job</h3>
-          <ul className="space-y-1 text-sm">
-            {data.unlinkedInvoices.map((inv) => (
-              <li key={inv.transaction_id} className="flex flex-wrap justify-between gap-2 font-mono text-xs">
-                <span>{inv.invoice_reference} · {inv.plan_name}</span>
-                <span>{formatZar(Number(inv.amount_cents), inv.currency)} · {inv.status}</span>
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+      <div className="space-y-3">
+        <h2 className="text-lg font-medium">Receipts Without a Linked Download Job</h2>
+
+        {unlinkedInvoices.length === 0 ? (
+          <div className="rounded-xl border border-dashed p-4 text-sm text-slate-600">
+            All paid Yoco receipts are linked to download jobs.
+          </div>
+        ) : (
+          <div className="divide-y rounded-xl border">
+            {unlinkedInvoices.map((inv) => {
+              const isLinking = linkingRef === inv.invoice_reference;
+              return (
+                <div
+                  key={inv.invoice_reference}
+                  className="flex flex-wrap items-center justify-between gap-4 p-4"
+                >
+                  <div>
+                    <p className="font-mono text-sm font-semibold">{inv.invoice_reference}</p>
+                    <p className="text-xs text-slate-600">
+                      {inv.plan_name} · {formatZar(inv.amount_cents, inv.currency)} · {inv.status} · Issued{' '}
+                      {formatSast(inv.issued_at)}
+                    </p>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={isLinking}
+                    onClick={() => handleLinkInvoice(inv)}
+                    className="rounded-lg border border-slate-300 px-3 py-1.5 text-sm font-medium hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    {isLinking ? 'Starting Job…' : 'Link & Start Job'}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
     </section>
   );
 }
