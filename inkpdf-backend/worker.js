@@ -22,6 +22,8 @@ export class PdfOfficeContainer extends Container {
 	sleepAfter = "10m";
 }
 
+import { createDownloadsHandlers } from './Routes/downloads.js';
+
 const app = new Hono();
 const APPLE_JWKS = createRemoteJWKSet(new URL('https://appleid.apple.com/auth/keys'));
 
@@ -3608,6 +3610,84 @@ app.post('/api/usage/log', async (c) => {
   }
 });
 
+// Create a preview_ready download_jobs row for browser/WASM release & completion tracking
+app.post('/api/downloads/jobs', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  const body = await c.req.json().catch(() => null);
+  const operation = normalizeOperation(body?.operation);
+  const artifactId =
+    typeof body?.artifactId === 'string' && body.artifactId.trim()
+      ? body.artifactId.trim().slice(0, 128)
+      : null;
+  const pageCount = Number.isInteger(body?.pageCount) && body.pageCount >= 0 ? body.pageCount : null;
+  const outputBytes =
+    Number.isInteger(body?.outputBytes) && body.outputBytes >= 0 ? body.outputBytes : null;
+
+  if (!operation) {
+    return c.json({ error: 'operation is required.' }, 400);
+  }
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const subRes = await client.query(
+      `SELECT plan_type, status, current_period_end
+       FROM subscriptions
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT 1`,
+      [payload.userId]
+    );
+    const isPro = evaluateProSubscription(subRes.rows[0]);
+    const billingMode = ENVELOPE_OPERATIONS.has(operation)
+      ? 'subscription_quota'
+      : isPro
+      ? 'pro_unlimited'
+      : 'itemised_entitlement';
+
+    const res = await client.query(
+      `INSERT INTO download_jobs (
+         user_id,
+         operation,
+         status,
+         billing_mode,
+         artifact_id,
+         page_count,
+         output_bytes,
+         preview_expires_at
+       )
+       VALUES ($1, $2, 'preview_ready', $3, $4, $5, $6, NOW() + INTERVAL '1 hour')
+       RETURNING id, user_id, status, operation, billing_mode, artifact_id, page_count, output_bytes, preview_expires_at`,
+      [payload.userId, operation, billingMode, artifactId, pageCount, outputBytes]
+    );
+
+    return c.json({ job: res.rows[0] }, 201);
+  } catch (err) {
+    console.error('Create download job error:', err);
+    return c.json({ error: 'Failed to create download job.' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+const { releaseDownloadHandler, completeDownloadHandler } = createDownloadsHandlers({
+  getDb,
+  requireJwtPayload,
+  evaluateProSubscription,
+  normalizeOperation,
+  verifyAndConsumeRedemptionToken,
+  findOrClaimDownloadEntitlement,
+  ENVELOPE_OPERATIONS,
+  PRO_ONLY_OPERATIONS,
+  ITEMISED_OPERATIONS,
+  ITEMISED_PRICE_CENTS,
+});
+
+app.post('/api/downloads/release', releaseDownloadHandler);
+app.post('/api/downloads/complete', completeDownloadHandler);
+
 // Redeem Yoco itemised download entitlement (single-use jti via short-lived token)
 app.post('/api/downloads/redeem', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
@@ -3618,6 +3698,11 @@ app.post('/api/downloads/redeem', async (c) => {
   const artifactId =
     typeof body?.artifactId === 'string' && body.artifactId.trim()
       ? body.artifactId.trim()
+      : null;
+  // Optional jobId correlation; deliberately never coerced into download_jobs.entitlement_id (uuid vs bigint)
+  const jobId =
+    typeof body?.jobId === 'string' && body.jobId.trim()
+      ? body.jobId.trim()
       : null;
 
   let client;
@@ -3671,6 +3756,7 @@ app.post('/api/downloads/redeem', async (c) => {
         userId: payload.userId,
         operation: normalizeOperation(entitlement.operation || operation),
         entitlementId: entitlement.id,
+        jobId,
         exp: Math.floor(Date.now() / 1000) + 300,
       },
       c.env.JWT_SECRET,
@@ -3681,6 +3767,7 @@ app.post('/api/downloads/redeem', async (c) => {
       ok: true,
       redeemed: true,
       entitlementId: entitlement.id,
+      jobId,
       redemptionToken,
     });
   } catch (err) {
@@ -3713,6 +3800,10 @@ app.post('/api/create-checkout-session', async (c) => {
   const artifactId =
     typeof body?.artifactId === 'string' && body.artifactId.trim()
       ? body.artifactId.trim()
+      : null;
+  const jobId =
+    typeof body?.jobId === 'string' && body.jobId.trim()
+      ? body.jobId.trim()
       : null;
 
   const allowedOrigins = (
@@ -3772,6 +3863,7 @@ app.post('/api/create-checkout-session', async (c) => {
                 email: payload.email || '',
                 operation,
                 artifactId,
+                jobId,
               }
             : {
                 userId: String(payload.userId),
