@@ -605,10 +605,12 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Handle checkout return (?payment=success&ref=...), extension / deep-link params (?pdfUrl=...&tool=...&mode=...)
+  // Handle checkout return (?payment=success&ref=... / ?checkout=itemised_success&op=...), extension / deep-link params
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const paymentStatus = (params.get('payment') || '').toLowerCase();
+    const checkoutParam = (params.get('checkout') || '').toLowerCase();
+    const checkoutOp = (params.get('op') || '').toLowerCase();
     const invoiceRef = params.get('ref') || params.get('invoiceReference') || '';
     const queryJobId = params.get('jobId') || '';
     const queryArtifactId = params.get('artifactId') || '';
@@ -617,6 +619,8 @@ export default function App() {
     const storedInvoiceRef = safeReadSessionString(LAST_INVOICE_REF_KEY);
     const hasPaymentReturn =
       paymentStatus === 'success' ||
+      checkoutParam === 'itemised_success' ||
+      checkoutParam === 'success' ||
       Boolean(invoiceRef) ||
       Boolean(queryJobId) ||
       Boolean(queryArtifactId) ||
@@ -633,12 +637,13 @@ export default function App() {
       const resolvedRef =
         invoiceRef || correlation?.invoiceReference || storedInvoiceRef || null;
 
-      if (resolvedJobId || resolvedArtifactId || resolvedRef) {
+      if (resolvedJobId || resolvedArtifactId || resolvedRef || checkoutOp) {
         safeWriteSessionJson(CHECKOUT_CORRELATION_KEY, {
           ...correlation,
           jobId: resolvedJobId,
           artifactId: resolvedArtifactId,
           invoiceReference: resolvedRef,
+          operation: correlation?.operation || checkoutOp || undefined,
           updatedAt: Date.now(),
         });
       }
@@ -653,8 +658,8 @@ export default function App() {
       };
       setActiveTab('downloads');
       const targetPath = TAB_TO_PATH.downloads || '/downloads';
-      ['payment', 'ref', 'invoiceReference', 'jobId', 'artifactId'].forEach((key) =>
-        params.delete(key)
+      ['payment', 'checkout', 'op', 'ref', 'invoiceReference', 'jobId', 'artifactId'].forEach(
+        (key) => params.delete(key)
       );
       const nextQuery = params.toString();
       window.history.replaceState(
