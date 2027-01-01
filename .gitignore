@@ -21,3 +21,10 @@ Thumbs.db
 .vscode/
 .idea/
 *.swp
+
+.dev.vars
+inkpdf-backend/.dev.vars
+.wrangler/tmp/
+inkpdf-backend/.wrangler/tmp/
+tmp-*.json
+inkpdf-backend/tmp-*.json

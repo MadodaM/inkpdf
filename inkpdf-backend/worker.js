@@ -3688,6 +3688,179 @@ const { releaseDownloadHandler, completeDownloadHandler } = createDownloadsHandl
 app.post('/api/downloads/release', releaseDownloadHandler);
 app.post('/api/downloads/complete', completeDownloadHandler);
 
+// GET /api/downloads/history?limit=25
+app.get('/api/downloads/history', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  const rawLimit = Number(c.req.query('limit') || 25);
+  const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(100, Math.trunc(rawLimit))) : 25;
+
+  let client;
+  try {
+    client = await getDb(c.env);
+
+    const jobsRes = await client.query(
+      `SELECT id AS job_id,
+              operation,
+              billing_mode,
+              status,
+              artifact_id,
+              artifact_hash_sha256,
+              page_count,
+              output_bytes,
+              release_count,
+              preview_expires_at,
+              released_at,
+              completed_at,
+              created_at
+       FROM download_jobs
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [payload.userId, limit]
+    );
+
+    const invoicesRes = await client.query(
+      `SELECT invoice_reference,
+              transaction_id,
+              amount_cents,
+              currency,
+              plan_name,
+              status,
+              issued_at
+       FROM billing_invoices
+       WHERE user_id = $1
+       ORDER BY issued_at DESC
+       LIMIT $2`,
+      [payload.userId, limit]
+    );
+
+    const usageRes = await client.query(
+      `SELECT id, operation, download_job_id, created_at
+       FROM usage_logs
+       WHERE user_id = $1
+       ORDER BY created_at DESC
+       LIMIT $2`,
+      [payload.userId, limit]
+    );
+
+    const usageByJob = new Map();
+    for (const row of usageRes.rows) {
+      if (row.download_job_id && !usageByJob.has(row.download_job_id)) {
+        usageByJob.set(row.download_job_id, row);
+      }
+    }
+
+    const items = jobsRes.rows.map((job) => {
+      const matchedUsage = usageByJob.get(job.job_id) || null;
+      const jobTime = new Date(job.created_at).getTime();
+
+      // Match closest paid invoice within a 30-minute checkout window when explicit jobId isn't stored on invoices
+      const matchedInvoice =
+        invoicesRes.rows.find((inv) => {
+          const invTime = new Date(inv.issued_at).getTime();
+          return Math.abs(invTime - jobTime) <= 30 * 60 * 1000;
+        }) || null;
+
+      const stage =
+        job.status === 'completed'
+          ? 'delivered'
+          : job.status === 'released'
+          ? 'grant_issued'
+          : 'prepared';
+
+      return {
+        jobId: job.job_id,
+        requested: {
+          operation: job.operation,
+          billingMode: job.billing_mode,
+          artifactId: job.artifact_id,
+          pageCount: job.page_count,
+          createdAt: job.created_at,
+        },
+        progress: {
+          stage,
+          status: job.status,
+          releaseCount: Number(job.release_count || 0),
+          previewExpiresAt: job.preview_expires_at,
+          releasedAt: job.released_at,
+          completedAt: job.completed_at,
+          auditLogged: Boolean(matchedUsage),
+          usageLogId: matchedUsage?.id ?? null,
+        },
+        delivered: {
+          outputBytes: job.output_bytes,
+          artifactHashSha256: job.artifact_hash_sha256,
+          verified: job.status === 'completed' && Boolean(job.artifact_hash_sha256),
+        },
+        transaction: matchedInvoice
+          ? {
+              invoiceReference: matchedInvoice.invoice_reference,
+              transactionId: matchedInvoice.transaction_id,
+              amountCents: Number(matchedInvoice.amount_cents),
+              currency: matchedInvoice.currency,
+              planName: matchedInvoice.plan_name,
+              status: matchedInvoice.status,
+              issuedAt: matchedInvoice.issued_at,
+            }
+          : null,
+      };
+    });
+
+    return c.json({
+      items,
+      unlinkedInvoices: invoicesRes.rows.filter(
+        (inv) => !items.some((item) => item.transaction?.transactionId === inv.transaction_id)
+      ),
+    });
+  } catch (err) {
+    console.error('Download history error:', err);
+    return c.json({ error: 'Failed to load download manager history.' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
+app.get('/api/downloads/jobs/:jobId', async (c) => {
+  const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+  if (errorResponse) return errorResponse;
+
+  const jobId = String(c.req.param('jobId') || '').trim();
+  if (!jobId) return c.json({ error: 'Missing jobId' }, 400);
+
+  let client;
+  try {
+    client = await getDb(c.env);
+    const res = await client.query(
+      `SELECT id AS job_id,
+              operation,
+              billing_mode,
+              status,
+              artifact_id,
+              artifact_hash_sha256,
+              page_count,
+              output_bytes,
+              release_count,
+              preview_expires_at,
+              released_at,
+              completed_at,
+              created_at
+       FROM download_jobs
+       WHERE id = $1 AND user_id = $2
+       LIMIT 1`,
+      [jobId, payload.userId]
+    );
+    if (res.rows.length === 0) return c.json({ error: 'Job not found' }, 404);
+    return c.json({ job: res.rows[0] });
+  } catch (err) {
+    console.error('Get download job error:', err);
+    return c.json({ error: 'Failed to load download job.' }, 500);
+  } finally {
+    if (client) await client.end().catch(() => {});
+  }
+});
+
 // Redeem Yoco itemised download entitlement (single-use jti via short-lived token)
 app.post('/api/downloads/redeem', async (c) => {
   const { payload, errorResponse } = await requireJwtPayload(c, c.env);
