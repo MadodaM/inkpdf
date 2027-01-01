@@ -161,20 +161,31 @@ export function useDownloadManagerSync({
     const expectedJobIds = new Set(
       [correlation?.jobId, pendingJobId].filter(Boolean)
     );
+    const expectedArtifactId = correlation?.artifactId || '';
     const expectedInvoiceRef =
       correlation?.invoiceReference || targetInvoiceRef.current || '';
 
-    // Seed pre-existing completed jobs once on initial mount so opening /downloads
-    // doesn't unexpectedly download old history rows.
-    if (!seededExistingRef.current && !postPaymentActiveRef.current) {
+    // Seed pre-existing completed jobs once on initial mount unless post-payment sync is active.
+    if (!seededExistingRef.current) {
       seededExistingRef.current = true;
-      for (const item of items) {
-        if (item?.jobId && item?.progress?.status === 'completed') {
-          autoDownloadedRef.current.add(item.jobId);
+      if (!postPaymentActiveRef.current) {
+        for (const item of items) {
+          if (item?.jobId && item?.progress?.status === 'completed') {
+            autoDownloadedRef.current.add(item.jobId);
+          }
         }
+        return;
       }
-      return;
     }
+
+    const newestCompletedJobId = items.find(
+      (it) => it?.jobId && it?.progress?.status === 'completed'
+    )?.jobId;
+
+    const hasPaidWebhook =
+      (Array.isArray(history?.unlinkedInvoices) &&
+        history.unlinkedInvoices.some((i) => i.status === 'paid')) ||
+      items.some((it) => it?.transaction?.status === 'paid');
 
     for (const item of items) {
       const id = item?.jobId;
@@ -182,6 +193,7 @@ export function useDownloadManagerSync({
       if (!id || status !== 'completed') continue;
       if (autoDownloadedRef.current.has(id)) continue;
 
+      const itemArtifactId = item?.artifactId || item?.delivered?.artifactId || '';
       const itemInvoiceRef =
         item?.transaction?.invoice_reference ||
         item?.invoiceReference ||
@@ -190,8 +202,13 @@ export function useDownloadManagerSync({
 
       const matchesSession =
         expectedJobIds.has(id) ||
+        (expectedArtifactId && itemArtifactId && itemArtifactId === expectedArtifactId) ||
         (expectedInvoiceRef && itemInvoiceRef && itemInvoiceRef === expectedInvoiceRef) ||
-        (postPaymentActiveRef.current && item?.transaction?.status === 'paid');
+        (postPaymentActiveRef.current && item?.transaction?.status === 'paid') ||
+        (postPaymentActiveRef.current &&
+          hasPaidWebhook &&
+          expectedJobIds.size === 0 &&
+          id === newestCompletedJobId);
 
       if (!matchesSession) continue;
 
@@ -200,7 +217,7 @@ export function useDownloadManagerSync({
 
       const enrichedItem = {
         ...item,
-        artifactId: item?.artifactId || correlation?.artifactId || null,
+        artifactId: itemArtifactId || expectedArtifactId || null,
         invoiceReference: itemInvoiceRef || expectedInvoiceRef || null,
       };
       onSaveArtifact?.(enrichedItem);
