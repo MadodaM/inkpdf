@@ -41,6 +41,33 @@ const API_BASE_URL =
   import.meta.env.VITE_API_URL ||
   'https://api.inkpdf.co';
 
+const PREVIEW_DB_NAME = 'inkpdf_preview_blobs';
+const PREVIEW_STORE = 'artifacts';
+
+async function loadPreviewArtifactFromDb(artifactId) {
+  if (!artifactId || typeof indexedDB === 'undefined') return null;
+  try {
+    const db = await new Promise((resolve, reject) => {
+      const req = indexedDB.open(PREVIEW_DB_NAME, 1);
+      req.onupgradeneeded = () => {
+        if (!req.result.objectStoreNames.contains(PREVIEW_STORE)) {
+          req.result.createObjectStore(PREVIEW_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(PREVIEW_STORE, 'readonly');
+      const req = tx.objectStore(PREVIEW_STORE).get(artifactId);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+  } catch {
+    return null;
+  }
+}
+
 // Keep false until live ad tags are active so raw placeholders stay hidden
 const SHOW_AD_PLACEHOLDERS = false;
 
@@ -305,6 +332,50 @@ export default function App() {
       console.error('Failed to verify subscription status:', err);
     }
   }, [refreshQuota]);
+
+  const handleSaveArtifact = useCallback(async (item) => {
+    const candidateIds = [
+      item?.artifactId,
+      item?.jobId,
+      sessionStorage.getItem('inkpdf_pending_job_id'),
+    ].filter(Boolean);
+
+    for (const id of candidateIds) {
+      const record = await loadPreviewArtifactFromDb(id);
+      if (record?.blob) {
+        const url = URL.createObjectURL(record.blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = record.fileName || `InkPDF-${item?.requested?.operation || 'export'}.pdf`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 15000);
+        return { saved: true, source: 'indexeddb' };
+      }
+    }
+
+    const summary = {
+      jobId: item?.jobId || null,
+      operation: item?.requested?.operation || 'pdf',
+      status: item?.progress?.status || 'completed',
+      invoiceReference: item?.transaction?.invoice_reference || null,
+      artifactHashSha256: item?.delivered?.artifactHashSha256 || null,
+      usageLogId: item?.progress?.usageLogId || null,
+      exportedAtSast: new Date().toLocaleString('en-ZA', { timeZone: 'Africa/Johannesburg' }),
+      note: 'Local merged PDF bytes were not found in IndexedDB; retain this audit receipt for support.',
+    };
+    const blob = new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `InkPDF-Audit-${(item?.jobId || 'receipt').slice(0, 8)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+    return { saved: false, source: 'audit-fallback' };
+  }, []);
 
   const {
     history: downloadHistory,
@@ -1122,6 +1193,7 @@ export default function App() {
                   busyJobId={busyJobId}
                   onRefresh={refreshDownloadHistory}
                   onRetrigger={retriggerDownload}
+                  onSaveArtifact={handleSaveArtifact}
                   onRequireAuth={() => handleRequireAuth('downloads')}
                 />
               )}
@@ -1250,15 +1322,15 @@ export default function App() {
               )}
               {activeTab === 'billing' && (
                 <BillingPortal
-				  user={user}
-				  onRequireAuth={() => handleRequireAuth('billing')}
-				  onPaymentReturn={(ref) => startPostPaymentSync(ref)}
-				  onOpenDownloads={() => navigateTab('downloads')}
-				  onSubscriptionUpdated={() => {
-					checkProStatus();
-					refreshDownloadHistory();
-				  }}
-				/>
+                  user={user}
+                  onRequireAuth={() => handleRequireAuth('billing')}
+                  onPaymentReturn={(ref) => startPostPaymentSync(ref)}
+                  onOpenDownloads={() => navigateTab('downloads')}
+                  onSubscriptionUpdated={() => {
+                    checkProStatus();
+                    refreshDownloadHistory();
+                  }}
+                />
               )}
               {activeTab === 'security' && (
                 <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-sm space-y-6">

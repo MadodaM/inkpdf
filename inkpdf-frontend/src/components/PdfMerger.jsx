@@ -33,8 +33,65 @@ const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
 const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
 const PENDING_JOB_STORAGE_KEY = 'inkpdf_pending_job_id';
 
+const PREVIEW_DB_NAME = 'inkpdf_preview_blobs';
+const PREVIEW_STORE = 'artifacts';
+
 // Module-level blob registry for same-tab preview -> checkout -> download survival
 const MERGE_ARTIFACT_CACHE = new Map();
+
+function openPreviewDb() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB unavailable'));
+      return;
+    }
+    const req = indexedDB.open(PREVIEW_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(PREVIEW_STORE)) {
+        req.result.createObjectStore(PREVIEW_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function savePreviewArtifact(artifactId, record) {
+  try {
+    const db = await openPreviewDb();
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(PREVIEW_STORE, 'readwrite');
+      tx.objectStore(PREVIEW_STORE).put(record, artifactId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+  } catch {
+    // ignore storage errors; module cache remains active for same-tab session
+  }
+}
+
+async function loadPreviewArtifact(artifactId) {
+  if (!artifactId) return null;
+  if (MERGE_ARTIFACT_CACHE.has(artifactId)) {
+    return MERGE_ARTIFACT_CACHE.get(artifactId);
+  }
+  try {
+    const db = await openPreviewDb();
+    const record = await new Promise((resolve, reject) => {
+      const tx = db.transaction(PREVIEW_STORE, 'readonly');
+      const req = tx.objectStore(PREVIEW_STORE).get(artifactId);
+      req.onsuccess = () => resolve(req.result || null);
+      req.onerror = () => reject(req.error);
+    });
+    if (record?.blob) {
+      MERGE_ARTIFACT_CACHE.set(artifactId, record);
+      return record;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
 
 function resolveAuthToken(explicitToken) {
   if (explicitToken) return String(explicitToken);
@@ -80,7 +137,7 @@ export default function PdfMerger({
   const [success, setSuccess] = useState(false);
   const [actionError, setActionError] = useState('');
   const [invoiceRef, setInvoiceRef] = useState('');
-  const [preview, setPreview] = useState(null); // { artifactId, url, fileName, bytes, sha256 }
+  const [preview, setPreview] = useState(null);
   const [redemptionToken, setRedemptionToken] = useState(() => {
     if (typeof window === 'undefined') return '';
     return window.sessionStorage?.getItem(REDEMPTION_TOKEN_KEY) || '';
@@ -127,7 +184,7 @@ export default function PdfMerger({
   }, []);
 
   const finalizePaidDownload = useCallback(
-    async ({ token, artifactId, fileName, nextRedemptionToken, invoiceReference }) => {
+    async ({ artifactId, fileName, nextRedemptionToken, invoiceReference }) => {
       setDownloading(true);
       setActionError('');
       try {
@@ -138,7 +195,7 @@ export default function PdfMerger({
           invoiceReference: invoiceReference || undefined,
         });
 
-        let cached = artifactId ? MERGE_ARTIFACT_CACHE.get(artifactId) : null;
+        let cached = await loadPreviewArtifact(artifactId);
         if (!cached && preview?.blob) {
           cached = { blob: preview.blob, fileName: preview.fileName || fileName };
         }
@@ -181,7 +238,16 @@ export default function PdfMerger({
         setDownloading(false);
       }
     },
-    [authToken, clearRedemptionToken, onOperationComplete, onRequireAuth, onQuotaExceeded, preview, redemptionToken, triggerDownload]
+    [
+      authToken,
+      clearRedemptionToken,
+      onOperationComplete,
+      onRequireAuth,
+      onQuotaExceeded,
+      preview,
+      redemptionToken,
+      triggerDownload,
+    ]
   );
 
   useEffect(() => {
@@ -239,17 +305,18 @@ export default function PdfMerger({
     const targetName = pending?.fileName || 'InkPDF-Merged.pdf';
     const resolvedRef = refFromQuery || pending?.invoiceReference || '';
 
-    if (artifactId && MERGE_ARTIFACT_CACHE.has(artifactId)) {
-      const cached = MERGE_ARTIFACT_CACHE.get(artifactId);
-      setPreview({
-        artifactId,
-        blob: cached.blob,
-        url: URL.createObjectURL(cached.blob),
-        fileName: cached.fileName || targetName,
-        bytes: cached.blob.size,
-        sha256: cached.sha256 || '',
-      });
-    }
+    loadPreviewArtifact(artifactId).then((cached) => {
+      if (cached?.blob) {
+        setPreview({
+          artifactId,
+          blob: cached.blob,
+          url: URL.createObjectURL(cached.blob),
+          fileName: cached.fileName || targetName,
+          bytes: cached.blob.size,
+          sha256: cached.sha256 || '',
+        });
+      }
+    });
 
     fetch(`${API_BASE}/api/downloads/redeem`, {
       method: 'POST',
@@ -293,7 +360,6 @@ export default function PdfMerger({
 
         const loggedRef = data.invoiceReference || resolvedRef;
         await finalizePaidDownload({
-          token: authToken,
           artifactId,
           fileName: targetName,
           nextRedemptionToken: nextToken,
@@ -356,7 +422,6 @@ export default function PdfMerger({
     setItemisedModal({ open: true, ...job });
   };
 
-  // Step 3: Merge locally -> Step 4: Preview (no charge yet)
   const handleMergePreview = async () => {
     if (files.length < 2 || merging) return;
 
@@ -371,7 +436,9 @@ export default function PdfMerger({
       const artifactId = createArtifactId();
       const fileName = 'InkPDF-Merged.pdf';
 
-      MERGE_ARTIFACT_CACHE.set(artifactId, { blob, fileName, sha256 });
+      const record = { blob, fileName, sha256, createdAt: Date.now() };
+      MERGE_ARTIFACT_CACHE.set(artifactId, record);
+      await savePreviewArtifact(artifactId, record);
 
       if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
       const url = URL.createObjectURL(blob);
@@ -392,7 +459,6 @@ export default function PdfMerger({
     }
   };
 
-  // Step 5/6/7: Pay via Yoco (if needed) -> Download -> Log Invoice
   const handleDownloadOrPay = async () => {
     if (!preview || downloading) return;
 
@@ -403,7 +469,6 @@ export default function PdfMerger({
 
     if (isPro || redemptionToken) {
       await finalizePaidDownload({
-        token: authToken,
         artifactId: preview.artifactId,
         fileName: preview.fileName,
         nextRedemptionToken: redemptionToken,
@@ -429,14 +494,13 @@ export default function PdfMerger({
       setItemisedModal((prev) => ({ ...prev, open: false }));
 
       await finalizePaidDownload({
-        token: authToken,
         artifactId: preview?.artifactId || payload?.artifactId || null,
         fileName: preview?.fileName || 'InkPDF-Merged.pdf',
         nextRedemptionToken: nextToken,
         invoiceReference: payload?.invoiceReference || '',
       });
     },
-    [authToken, finalizePaidDownload, preview]
+    [finalizePaidDownload, preview]
   );
 
   return (
@@ -583,7 +647,9 @@ export default function PdfMerger({
         <div className="w-full mt-6 p-4 bg-white border border-indigo-200 rounded-xl shadow-sm space-y-4">
           <div className="flex items-center justify-between gap-4 flex-wrap">
             <div>
-              <h3 className="text-sm font-bold text-slate-900">Merged Preview — {preview.fileName}</h3>
+              <h3 className="text-sm font-bold text-slate-900">
+                Merged Preview (Read-Only) — {preview.fileName}
+              </h3>
               <p className="text-xs text-slate-500">
                 {(preview.bytes / 1024).toFixed(1)} KB
                 {preview.sha256 ? ` • SHA-256: ${preview.sha256.slice(0, 16)}…` : ''}
@@ -611,11 +677,22 @@ export default function PdfMerger({
             </button>
           </div>
 
-          <iframe
-            title="Merged PDF Preview"
-            src={preview.url}
-            className="w-full h-80 rounded-lg border border-slate-200 bg-slate-50"
-          />
+          <div
+            className="inkpdf-protected-preview relative w-full h-80 rounded-lg border border-slate-200 bg-slate-50 overflow-hidden select-none"
+            onContextMenu={(e) => e.preventDefault()}
+            tabIndex={0}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && ['p', 's', 'u'].includes(e.key.toLowerCase())) {
+                e.preventDefault();
+              }
+            }}
+          >
+            <iframe
+              title="Merged PDF Preview (Read-Only)"
+              src={`${preview.url}#toolbar=0&navpanes=0&scrollbar=1`}
+              className="w-full h-full"
+            />
+          </div>
         </div>
       )}
 
