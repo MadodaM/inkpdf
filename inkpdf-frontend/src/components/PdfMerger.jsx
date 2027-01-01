@@ -8,12 +8,20 @@ import {
   ArrowUp,
   ArrowDown,
   AlertCircle,
+  Eye,
+  CreditCard,
 } from 'lucide-react';
 import { mergePDFs } from '../utils/pdfEngine';
 import { trackPdfOperation } from '../utils/usageTracker';
 import ItemisedDownloadModal from './ItemisedDownloadModal.jsx';
 
-const RAW_API_BASE = (import.meta.env?.VITE_API_URL || '').trim().replace(/\/+$/, '');
+const RAW_API_BASE = (
+  import.meta.env?.VITE_API_BASE_URL ||
+  import.meta.env?.VITE_API_URL ||
+  ''
+)
+  .trim()
+  .replace(/\/+$/, '');
 const API_BASE =
   RAW_API_BASE ||
   (typeof window !== 'undefined' && window.location.hostname === 'inkpdf.co'
@@ -23,6 +31,10 @@ const API_BASE =
 const OPERATION = 'merge';
 const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
 const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
+const PENDING_JOB_STORAGE_KEY = 'inkpdf_pending_job_id';
+
+// Module-level blob registry for same-tab preview -> checkout -> download survival
+const MERGE_ARTIFACT_CACHE = new Map();
 
 function resolveAuthToken(explicitToken) {
   if (explicitToken) return String(explicitToken);
@@ -34,6 +46,21 @@ function resolveAuthToken(explicitToken) {
   return '';
 }
 
+async function computeSha256Hex(bytes) {
+  if (typeof crypto === 'undefined' || !crypto.subtle) return '';
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
+
+function createArtifactId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return `merge-${crypto.randomUUID()}`;
+  }
+  return `merge-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
 export default function PdfMerger({
   initialFile = null,
   authToken: propAuthToken = '',
@@ -42,16 +69,18 @@ export default function PdfMerger({
   onQuotaExceeded,
   onRequireAuth,
   onOpenProCheckout,
+  onOpenDownloads,
 }) {
   const authToken = resolveAuthToken(propAuthToken);
   const isPro = tier === 'pro';
 
   const [files, setFiles] = useState([]);
   const [merging, setMerging] = useState(false);
+  const [downloading, setDownloading] = useState(false);
   const [success, setSuccess] = useState(false);
   const [actionError, setActionError] = useState('');
-  const [downloadUrl, setDownloadUrl] = useState('');
-  const [downloadName, setDownloadName] = useState('InkPDF-Merged.pdf');
+  const [invoiceRef, setInvoiceRef] = useState('');
+  const [preview, setPreview] = useState(null); // { artifactId, url, fileName, bytes, sha256 }
   const [redemptionToken, setRedemptionToken] = useState(() => {
     if (typeof window === 'undefined') return '';
     return window.sessionStorage?.getItem(REDEMPTION_TOKEN_KEY) || '';
@@ -61,19 +90,21 @@ export default function PdfMerger({
     operation: OPERATION,
     artifactId: null,
     fileName: 'InkPDF-Merged.pdf',
+    outputBytes: 0,
+    sha256: '',
   });
 
   const lastInjectedRef = useRef(null);
   const retryGuardRef = useRef(false);
-  const downloadUrlRef = useRef('');
+  const previewUrlRef = useRef('');
 
   useEffect(() => {
-    downloadUrlRef.current = downloadUrl;
-  }, [downloadUrl]);
+    previewUrlRef.current = preview?.url || '';
+  }, [preview]);
 
   useEffect(() => {
     return () => {
-      if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
+      if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
     };
   }, []);
 
@@ -85,6 +116,73 @@ export default function PdfMerger({
       // ignore
     }
   }, []);
+
+  const triggerDownload = useCallback((url, fileName) => {
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = fileName;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+  }, []);
+
+  const finalizePaidDownload = useCallback(
+    async ({ token, artifactId, fileName, nextRedemptionToken, invoiceReference }) => {
+      setDownloading(true);
+      setActionError('');
+      try {
+        await trackPdfOperation(OPERATION, {
+          token: authToken,
+          redemptionToken: nextRedemptionToken || redemptionToken || undefined,
+          artifactId,
+          invoiceReference: invoiceReference || undefined,
+        });
+
+        let cached = artifactId ? MERGE_ARTIFACT_CACHE.get(artifactId) : null;
+        if (!cached && preview?.blob) {
+          cached = { blob: preview.blob, fileName: preview.fileName || fileName };
+        }
+
+        if (cached?.blob) {
+          const url = URL.createObjectURL(cached.blob);
+          triggerDownload(url, cached.fileName || fileName || 'InkPDF-Merged.pdf');
+          setTimeout(() => URL.revokeObjectURL(url), 15000);
+        } else if (preview?.url) {
+          triggerDownload(preview.url, preview.fileName || fileName || 'InkPDF-Merged.pdf');
+        } else {
+          setActionError(
+            'Payment is logged, but the local merged PDF is no longer in memory. Re-merge or open Download Manager to verify your invoice.'
+          );
+        }
+
+        if (invoiceReference) {
+          setInvoiceRef(invoiceReference);
+        }
+
+        clearRedemptionToken();
+        try {
+          window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+          window.sessionStorage?.removeItem(PENDING_JOB_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+
+        setSuccess(true);
+        onOperationComplete?.();
+      } catch (err) {
+        if (err?.isAuthRequired || err?.status === 401) {
+          onRequireAuth?.();
+        } else if (err?.isQuotaExceeded || err?.status === 429) {
+          onQuotaExceeded?.();
+        } else {
+          setActionError(err?.message || 'Could not complete download after payment.');
+        }
+      } finally {
+        setDownloading(false);
+      }
+    },
+    [authToken, clearRedemptionToken, onOperationComplete, onRequireAuth, onQuotaExceeded, preview, redemptionToken, triggerDownload]
+  );
 
   useEffect(() => {
     if (!initialFile || initialFile.type !== 'application/pdf') return;
@@ -106,19 +204,21 @@ export default function PdfMerger({
     if (typeof window === 'undefined') return;
     const url = new URL(window.location.href);
     const checkoutState = url.searchParams.get('checkout');
-    if (checkoutState !== 'itemised_success' && checkoutState !== 'itemised_cancelled') {
-      return;
-    }
-
+    const paymentState = url.searchParams.get('payment');
     const opFromQuery = url.searchParams.get('op');
+    const refFromQuery = url.searchParams.get('ref') || url.searchParams.get('invoiceReference') || '';
+
+    const isSuccess = checkoutState === 'itemised_success' || paymentState === 'success';
+    const isCancelled = checkoutState === 'itemised_cancelled' || paymentState === 'cancelled';
+
+    if (!isSuccess && !isCancelled) return;
     if (opFromQuery && opFromQuery !== OPERATION) return;
 
-    url.searchParams.delete('checkout');
-    url.searchParams.delete('op');
+    ['checkout', 'payment', 'op', 'ref', 'invoiceReference'].forEach((k) => url.searchParams.delete(k));
     window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
 
-    if (checkoutState === 'itemised_cancelled') {
-      setActionError('Itemised R19.99 download checkout was cancelled.');
+    if (isCancelled) {
+      setActionError('Itemised R19.99 download checkout was cancelled. Your preview is still ready.');
       return;
     }
 
@@ -137,7 +237,19 @@ export default function PdfMerger({
 
     const artifactId = pending?.artifactId || null;
     const targetName = pending?.fileName || 'InkPDF-Merged.pdf';
-    setDownloadName(targetName);
+    const resolvedRef = refFromQuery || pending?.invoiceReference || '';
+
+    if (artifactId && MERGE_ARTIFACT_CACHE.has(artifactId)) {
+      const cached = MERGE_ARTIFACT_CACHE.get(artifactId);
+      setPreview({
+        artifactId,
+        blob: cached.blob,
+        url: URL.createObjectURL(cached.blob),
+        fileName: cached.fileName || targetName,
+        bytes: cached.blob.size,
+        sha256: cached.sha256 || '',
+      });
+    }
 
     fetch(`${API_BASE}/api/downloads/redeem`, {
       method: 'POST',
@@ -145,42 +257,53 @@ export default function PdfMerger({
         'Content-Type': 'application/json',
         ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       },
-      body: JSON.stringify({ operation, artifactId }),
+      body: JSON.stringify({
+        operation,
+        artifactId,
+        invoiceReference: resolvedRef || undefined,
+      }),
     })
       .then(async (res) => {
         const data = await res.json().catch(() => ({}));
         if (res.status === 402) {
           clearRedemptionToken();
-          setItemisedModal({ open: true, operation, artifactId, fileName: targetName });
+          setItemisedModal({
+            open: true,
+            operation,
+            artifactId,
+            fileName: targetName,
+            outputBytes: pending?.outputBytes || 0,
+            sha256: pending?.sha256 || '',
+          });
           return;
         }
         if (!res.ok) {
           throw new Error(data.error || 'Could not redeem download entitlement.');
         }
 
-        if (data.redemptionToken) {
-          setRedemptionToken(data.redemptionToken);
+        const nextToken = data.redemptionToken || '';
+        if (nextToken) {
+          setRedemptionToken(nextToken);
           try {
-            window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, data.redemptionToken);
+            window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, nextToken);
           } catch {
             // ignore
           }
         }
 
-        try {
-          window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
-        } catch {
-          // ignore
-        }
-
-        setSuccess(true);
-        setActionError('');
-        onOperationComplete?.();
+        const loggedRef = data.invoiceReference || resolvedRef;
+        await finalizePaidDownload({
+          token: authToken,
+          artifactId,
+          fileName: targetName,
+          nextRedemptionToken: nextToken,
+          invoiceReference: loggedRef,
+        });
       })
       .catch((err) => {
         setActionError(err.message || 'Unable to complete itemised download.');
       });
-  }, [authToken, clearRedemptionToken, onOperationComplete]);
+  }, [authToken, clearRedemptionToken, finalizePaidDownload]);
 
   const handleFilesSelected = (e) => {
     const selectedFiles = Array.from(e.target.files || []).filter(
@@ -188,6 +311,7 @@ export default function PdfMerger({
     );
     if (selectedFiles.length > 0) {
       setFiles((prev) => [...prev, ...selectedFiles]);
+      setPreview(null);
       setSuccess(false);
       setActionError('');
     }
@@ -196,6 +320,7 @@ export default function PdfMerger({
 
   const removeFile = (index) => {
     setFiles((prev) => prev.filter((_, i) => i !== index));
+    setPreview(null);
     setSuccess(false);
   };
 
@@ -208,55 +333,31 @@ export default function PdfMerger({
       next.splice(targetIndex, 0, moved);
       return next;
     });
+    setPreview(null);
     setSuccess(false);
   };
 
-  const openItemisedCheckout = (err = {}) => {
+  const openItemisedCheckout = (currentPreview = preview) => {
+    const artifactId = currentPreview?.artifactId || createArtifactId();
+    const fileName = currentPreview?.fileName || 'InkPDF-Merged.pdf';
     const job = {
-      operation: err.operation || OPERATION,
-      artifactId: err.artifactId ?? null,
-      fileName: 'InkPDF-Merged.pdf',
+      operation: OPERATION,
+      artifactId,
+      fileName,
+      outputBytes: currentPreview?.bytes || 0,
+      sha256: currentPreview?.sha256 || '',
     };
     try {
       window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
+      window.sessionStorage?.setItem(PENDING_JOB_STORAGE_KEY, artifactId);
     } catch {
       // ignore
     }
     setItemisedModal({ open: true, ...job });
   };
 
-  const handleModalRedeemed = useCallback(
-    (payload = {}) => {
-      if (payload?.redemptionToken) {
-        setRedemptionToken(payload.redemptionToken);
-        try {
-          window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, payload.redemptionToken);
-        } catch {
-          // ignore
-        }
-      }
-      try {
-        window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
-      } catch {
-        // ignore
-      }
-      setActionError('');
-      setItemisedModal((prev) => ({ ...prev, open: false }));
-      onOperationComplete?.();
-    },
-    [onOperationComplete]
-  );
-
-  const triggerDownload = (url, fileName) => {
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = fileName;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-  };
-
-  const handleMergeAction = async () => {
+  // Step 3: Merge locally -> Step 4: Preview (no charge yet)
+  const handleMergePreview = async () => {
     if (files.length < 2 || merging) return;
 
     setMerging(true);
@@ -264,55 +365,79 @@ export default function PdfMerger({
     setActionError('');
 
     try {
-      const usageRes = await trackPdfOperation(OPERATION, {
-        token: authToken,
-        redemptionToken: redemptionToken || undefined,
-      }).catch((e) => e);
-
-      if (usageRes?.status === 402 || usageRes?.code === 'ITEMISED_PAYMENT_REQUIRED') {
-        clearRedemptionToken();
-        openItemisedCheckout(usageRes);
-        return;
-      }
-      if (usageRes instanceof Error) {
-        throw usageRes;
-      }
-
       const mergedBytes = await mergePDFs(files);
       const blob = new Blob([mergedBytes], { type: 'application/pdf' });
-      const nextUrl = URL.createObjectURL(blob);
+      const sha256 = await computeSha256Hex(mergedBytes);
+      const artifactId = createArtifactId();
+      const fileName = 'InkPDF-Merged.pdf';
 
-      if (downloadUrlRef.current) URL.revokeObjectURL(downloadUrlRef.current);
-      downloadUrlRef.current = nextUrl;
-      setDownloadUrl(nextUrl);
-      setDownloadName('InkPDF-Merged.pdf');
+      MERGE_ARTIFACT_CACHE.set(artifactId, { blob, fileName, sha256 });
 
-      triggerDownload(nextUrl, 'InkPDF-Merged.pdf');
+      if (previewUrlRef.current) URL.revokeObjectURL(previewUrlRef.current);
+      const url = URL.createObjectURL(blob);
 
-      try {
-        window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
-      } catch {
-        // ignore
-      }
-      clearRedemptionToken();
-      setSuccess(true);
-      onOperationComplete?.();
+      setPreview({
+        artifactId,
+        blob,
+        url,
+        fileName,
+        bytes: blob.size,
+        sha256,
+      });
     } catch (err) {
-      console.error('Merge error:', err);
-      if (err?.isAuthRequired || err?.status === 401) {
-        onRequireAuth?.();
-      } else if (err?.status === 402 || err?.code === 'ITEMISED_PAYMENT_REQUIRED') {
-        clearRedemptionToken();
-        openItemisedCheckout(err);
-      } else if (err?.isQuotaExceeded || err?.status === 429) {
-        onQuotaExceeded?.();
-      } else {
-        setActionError(err.message || 'Failed to merge PDF files.');
-      }
+      console.error('Merge preview error:', err);
+      setActionError(err.message || 'Failed to merge PDF files for preview.');
     } finally {
       setMerging(false);
     }
   };
+
+  // Step 5/6/7: Pay via Yoco (if needed) -> Download -> Log Invoice
+  const handleDownloadOrPay = async () => {
+    if (!preview || downloading) return;
+
+    if (!authToken) {
+      onRequireAuth?.();
+      return;
+    }
+
+    if (isPro || redemptionToken) {
+      await finalizePaidDownload({
+        token: authToken,
+        artifactId: preview.artifactId,
+        fileName: preview.fileName,
+        nextRedemptionToken: redemptionToken,
+        invoiceReference: invoiceRef,
+      });
+      return;
+    }
+
+    openItemisedCheckout(preview);
+  };
+
+  const handleModalRedeemed = useCallback(
+    async (payload = {}) => {
+      const nextToken = payload?.redemptionToken || '';
+      if (nextToken) {
+        setRedemptionToken(nextToken);
+        try {
+          window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, nextToken);
+        } catch {
+          // ignore
+        }
+      }
+      setItemisedModal((prev) => ({ ...prev, open: false }));
+
+      await finalizePaidDownload({
+        token: authToken,
+        artifactId: preview?.artifactId || payload?.artifactId || null,
+        fileName: preview?.fileName || 'InkPDF-Merged.pdf',
+        nextRedemptionToken: nextToken,
+        invoiceReference: payload?.invoiceReference || '',
+      });
+    },
+    [authToken, finalizePaidDownload, preview]
+  );
 
   return (
     <div className="flex flex-col items-center w-full max-w-4xl mx-auto p-6 bg-[#fdfbf7] rounded-2xl text-slate-900 border border-slate-200 shadow-xl">
@@ -321,17 +446,13 @@ export default function PdfMerger({
           <div className="flex items-center gap-2 flex-wrap">
             <h2 className="text-xl font-bold text-indigo-600">Merge PDF Documents</h2>
             {!isPro && (
-              <button
-                type="button"
-                onClick={() => openItemisedCheckout()}
-                className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold hover:bg-amber-100"
-              >
-                R19.99 / download
-              </button>
+              <span className="text-[11px] px-2 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-semibold">
+                Preview free • R19.99 / download
+              </span>
             )}
           </div>
           <p className="text-sm text-slate-600">
-            Combine multiple PDF files securely in your browser.
+            Upload PDFs, merge for preview, pay via Yoco (if not Pro), then download and log your invoice.
           </p>
         </div>
         <label className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg cursor-pointer text-sm font-semibold transition shadow-sm">
@@ -347,16 +468,6 @@ export default function PdfMerger({
         </label>
       </div>
 
-      {redemptionToken && !isPro && (
-        <div className="w-full mb-4 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-800 flex items-center gap-2">
-          <CheckCircle2 className="w-4 h-4 shrink-0" />
-          <span>
-            Payment confirmed! Add your PDFs (if cleared after checkout) and click{' '}
-            <strong>Merge &amp; Download</strong> to generate your merged file.
-          </span>
-        </div>
-      )}
-
       {actionError && (
         <div className="w-full mb-4 p-3 rounded-lg bg-rose-50 border border-rose-200 text-sm text-rose-700 flex items-center gap-2">
           <AlertCircle className="w-4 h-4 shrink-0" />
@@ -364,22 +475,24 @@ export default function PdfMerger({
         </div>
       )}
 
-      {downloadUrl && (
-        <div className="w-full mb-4 p-3 rounded-lg bg-indigo-50 border border-indigo-200 text-sm text-indigo-900 flex items-center justify-between gap-3 flex-wrap">
+      {success && (
+        <div className="w-full mb-4 p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-sm text-emerald-900 flex items-center justify-between gap-3 flex-wrap">
           <div className="flex items-center gap-2">
-            <CheckCircle2 className="w-4 h-4 text-indigo-600 shrink-0" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>
-              Your merged copy <strong>{downloadName}</strong> is ready.
+              Download complete and invoice logged
+              {invoiceRef ? ` (${invoiceRef})` : ''}.
             </span>
           </div>
-          <button
-            type="button"
-            onClick={() => triggerDownload(downloadUrl, downloadName)}
-            className="flex items-center gap-2 px-4 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold rounded-lg transition"
-          >
-            <Download className="w-3.5 h-3.5" />
-            <span>Download Copy</span>
-          </button>
+          {onOpenDownloads && (
+            <button
+              type="button"
+              onClick={onOpenDownloads}
+              className="underline font-semibold text-xs"
+            >
+              Open Download Manager
+            </button>
+          )}
         </div>
       )}
 
@@ -446,26 +559,63 @@ export default function PdfMerger({
 
       {files.length > 0 && (
         <div className="flex items-center justify-between w-full pt-4 border-t border-slate-200 gap-4 flex-wrap">
-          {success ? (
-            <div className="flex items-center gap-2 text-emerald-600 text-sm font-medium">
-              <CheckCircle2 className="w-4 h-4" />
-              <span>PDFs merged and ready for download!</span>
-            </div>
-          ) : (
-            <span className="text-xs text-slate-500">
-              {files.length < 2 ? 'Add at least 2 files to merge' : 'Ready to combine'}
-            </span>
-          )}
+          <span className="text-xs text-slate-500">
+            {files.length < 2
+              ? 'Add at least 2 files to merge'
+              : preview
+                ? `Preview ready (${(preview.bytes / 1024).toFixed(1)} KB)`
+                : 'Ready to merge for preview'}
+          </span>
 
           <button
             type="button"
             disabled={files.length < 2 || merging}
-            onClick={handleMergeAction}
-            className="flex items-center gap-2 px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-semibold rounded-lg transition shadow-md shadow-indigo-600/20"
+            onClick={handleMergePreview}
+            className="flex items-center gap-2 px-5 py-2.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white font-semibold rounded-lg transition text-sm"
           >
-            <Download className="w-4 h-4" />
-            <span>{merging ? 'Merging...' : 'Merge & Download'}</span>
+            <Eye className="w-4 h-4" />
+            <span>{merging ? 'Merging Preview...' : preview ? 'Re-generate Preview' : 'Merge & Preview'}</span>
           </button>
+        </div>
+      )}
+
+      {preview && (
+        <div className="w-full mt-6 p-4 bg-white border border-indigo-200 rounded-xl shadow-sm space-y-4">
+          <div className="flex items-center justify-between gap-4 flex-wrap">
+            <div>
+              <h3 className="text-sm font-bold text-slate-900">Merged Preview — {preview.fileName}</h3>
+              <p className="text-xs text-slate-500">
+                {(preview.bytes / 1024).toFixed(1)} KB
+                {preview.sha256 ? ` • SHA-256: ${preview.sha256.slice(0, 16)}…` : ''}
+              </p>
+            </div>
+
+            <button
+              type="button"
+              disabled={downloading}
+              onClick={handleDownloadOrPay}
+              className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-40 text-white font-semibold rounded-lg transition shadow-md shadow-indigo-600/20 text-sm"
+            >
+              {isPro || redemptionToken ? (
+                <Download className="w-4 h-4" />
+              ) : (
+                <CreditCard className="w-4 h-4" />
+              )}
+              <span>
+                {downloading
+                  ? 'Downloading & Logging...'
+                  : isPro || redemptionToken
+                    ? 'Download & Log Invoice'
+                    : 'Pay R19.99 via Yoco & Download'}
+              </span>
+            </button>
+          </div>
+
+          <iframe
+            title="Merged PDF Preview"
+            src={preview.url}
+            className="w-full h-80 rounded-lg border border-slate-200 bg-slate-50"
+          />
         </div>
       )}
 
@@ -475,6 +625,8 @@ export default function PdfMerger({
         operation={itemisedModal.operation}
         artifactId={itemisedModal.artifactId}
         fileName={itemisedModal.fileName}
+        outputBytes={itemisedModal.outputBytes}
+        sha256={itemisedModal.sha256}
         apiBaseUrl={API_BASE}
         authToken={authToken}
         onRedeemed={handleModalRedeemed}
@@ -486,3 +638,8 @@ export default function PdfMerger({
     </div>
   );
 }
+```[cite: 7]
+
+### Quick Backend/Modal Check
+* **`ItemisedDownloadModal`:** Make sure it accepts `outputBytes` and `sha256` (or reads them from `inkpdf_pending_itemised_job_merge`) and passes `invoiceReference` in `onRedeemed` so the UI can display the logged invoice immediately[cite: 7].
+* **`/api/downloads/redeem` & `usageTracker`:** Confirm the backend binds `invoiceReference` + `artifactId` to the download job/usage log so **Download Manager** shows a linked receipt instead of an orphan under **Receipts Without a Linked Download Job**[cite: 7].
