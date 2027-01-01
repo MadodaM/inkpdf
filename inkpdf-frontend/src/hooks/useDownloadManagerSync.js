@@ -1,10 +1,42 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 
-export function useDownloadManagerSync({ apiBase = 'https://api.inkpdf.co', token, onConfirmed }) {
+const CHECKOUT_CORRELATION_KEY = 'inkpdf_checkout_correlation';
+const PENDING_JOB_STORAGE_KEY = 'inkpdf_pending_job_id';
+
+function readSessionJson(key) {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage?.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function readPendingJobId() {
+  if (typeof window === 'undefined') return '';
+  try {
+    return window.sessionStorage?.getItem(PENDING_JOB_STORAGE_KEY) || '';
+  } catch {
+    return '';
+  }
+}
+
+export function useDownloadManagerSync({
+  apiBase = 'https://api.inkpdf.co',
+  token,
+  onConfirmed,
+  onSaveArtifact,
+}) {
   const [history, setHistory] = useState({ items: [], unlinkedInvoices: [] });
   const [busyJobId, setBusyJobId] = useState('');
   const [banner, setBanner] = useState(null);
+
   const pollTimer = useRef(null);
+  const autoDownloadedRef = useRef(new Set());
+  const seededExistingRef = useRef(false);
+  const postPaymentActiveRef = useRef(false);
+  const targetInvoiceRef = useRef('');
 
   const fetchHistory = useCallback(async () => {
     if (!token) return null;
@@ -20,6 +52,9 @@ export function useDownloadManagerSync({ apiBase = 'https://api.inkpdf.co', toke
   // Poll briefly after Yoco redirect until webhook commits the paid invoice / job
   const startPostPaymentSync = useCallback(
     (invoiceRef) => {
+      postPaymentActiveRef.current = true;
+      targetInvoiceRef.current = invoiceRef || '';
+
       setBanner({
         type: 'info',
         text: invoiceRef
@@ -32,17 +67,27 @@ export function useDownloadManagerSync({ apiBase = 'https://api.inkpdf.co', toke
       pollTimer.current = setInterval(async () => {
         attempts += 1;
         const json = await fetchHistory();
+        const items = Array.isArray(json?.items) ? json.items : [];
+        const unlinked = Array.isArray(json?.unlinkedInvoices) ? json.unlinkedInvoices : [];
+
         const hasPaidMatch =
-          json?.unlinkedInvoices?.some((i) => i.status === 'paid') ||
-          json?.items?.some((it) => it.transaction?.status === 'paid');
+          unlinked.some((i) => i.status === 'paid') ||
+          items.some((it) => it.transaction?.status === 'paid');
 
         if (hasPaidMatch || attempts >= 8) {
           clearInterval(pollTimer.current);
           if (hasPaidMatch) {
-            setBanner({ type: 'success', text: 'Payment confirmed. Your download is ready in Download Manager.' });
+            setBanner({
+              type: 'success',
+              text: 'Payment confirmed. Your download is ready in Download Manager.',
+            });
             onConfirmed?.(json);
           } else {
-            setBanner({ type: 'warn', text: 'Still waiting on Yoco webhook. Use Refresh to re-check.' });
+            postPaymentActiveRef.current = false;
+            setBanner({
+              type: 'warn',
+              text: 'Still waiting on Yoco webhook. Use Refresh to re-check.',
+            });
           }
         }
       }, 2500);
@@ -69,8 +114,9 @@ export function useDownloadManagerSync({ apiBase = 'https://api.inkpdf.co', toke
         if (!relRes.ok) throw new Error(rel.error || 'Release failed');
 
         let artifactHashSha256 = item.delivered?.artifactHashSha256 || null;
-        if (typeof saveArtifactFn === 'function') {
-          const saved = await saveArtifactFn(item, rel);
+        const saver = typeof saveArtifactFn === 'function' ? saveArtifactFn : onSaveArtifact;
+        if (typeof saver === 'function') {
+          const saved = await saver(item, rel);
           if (saved?.sha256) artifactHashSha256 = saved.sha256;
         }
 
@@ -89,20 +135,89 @@ export function useDownloadManagerSync({ apiBase = 'https://api.inkpdf.co', toke
         }
 
         await fetchHistory();
-        setBanner({ type: 'success', text: `Download verified for job ${item.jobId.slice(0, 8)}…` });
+        setBanner({
+          type: 'success',
+          text: `Download verified for job ${item.jobId.slice(0, 8)}…`,
+        });
       } catch (err) {
-        setBanner({ type: 'error', text: err.message || 'Could not re-trigger download.' });
+        setBanner({
+          type: 'error',
+          text: err.message || 'Could not re-trigger download.',
+        });
       } finally {
         setBusyJobId('');
       }
     },
-    [apiBase, token, fetchHistory]
+    [apiBase, token, fetchHistory, onSaveArtifact]
   );
+
+  // One-shot auto-download for newly completed/confirmed jobs in the active session
+  useEffect(() => {
+    const items = Array.isArray(history?.items) ? history.items : [];
+    if (!items.length) return;
+
+    const correlation = readSessionJson(CHECKOUT_CORRELATION_KEY) || {};
+    const pendingJobId = readPendingJobId();
+    const expectedJobIds = new Set(
+      [correlation?.jobId, pendingJobId].filter(Boolean)
+    );
+    const expectedInvoiceRef =
+      correlation?.invoiceReference || targetInvoiceRef.current || '';
+
+    // Seed pre-existing completed jobs once on initial mount so opening /downloads
+    // doesn't unexpectedly download old history rows.
+    if (!seededExistingRef.current && !postPaymentActiveRef.current) {
+      seededExistingRef.current = true;
+      for (const item of items) {
+        if (item?.jobId && item?.progress?.status === 'completed') {
+          autoDownloadedRef.current.add(item.jobId);
+        }
+      }
+      return;
+    }
+
+    for (const item of items) {
+      const id = item?.jobId;
+      const status = item?.progress?.status;
+      if (!id || status !== 'completed') continue;
+      if (autoDownloadedRef.current.has(id)) continue;
+
+      const itemInvoiceRef =
+        item?.transaction?.invoice_reference ||
+        item?.invoiceReference ||
+        item?.invoice_reference ||
+        '';
+
+      const matchesSession =
+        expectedJobIds.has(id) ||
+        (expectedInvoiceRef && itemInvoiceRef && itemInvoiceRef === expectedInvoiceRef) ||
+        (postPaymentActiveRef.current && item?.transaction?.status === 'paid');
+
+      if (!matchesSession) continue;
+
+      autoDownloadedRef.current.add(id);
+      postPaymentActiveRef.current = false;
+
+      const enrichedItem = {
+        ...item,
+        artifactId: item?.artifactId || correlation?.artifactId || null,
+        invoiceReference: itemInvoiceRef || expectedInvoiceRef || null,
+      };
+      onSaveArtifact?.(enrichedItem);
+    }
+  }, [history, onSaveArtifact]);
 
   useEffect(() => {
     fetchHistory();
     return () => clearInterval(pollTimer.current);
   }, [fetchHistory]);
 
-  return { history, banner, busyJobId, fetchHistory, startPostPaymentSync, retriggerDownload };
+  return {
+    history,
+    banner,
+    busyJobId,
+    fetchHistory,
+    startPostPaymentSync,
+    retriggerDownload,
+  };
 }

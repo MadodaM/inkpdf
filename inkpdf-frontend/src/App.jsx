@@ -43,6 +43,82 @@ const API_BASE_URL =
 
 const PREVIEW_DB_NAME = 'inkpdf_preview_blobs';
 const PREVIEW_STORE = 'artifacts';
+const CHECKOUT_CORRELATION_KEY = 'inkpdf_checkout_correlation';
+const PENDING_JOB_STORAGE_KEY = 'inkpdf_pending_job_id';
+
+function safeReadSessionJson(key) {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage?.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeWriteSessionJson(key, value) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage?.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore storage restrictions
+  }
+}
+
+async function linkInvoiceToJobAndDownload({
+  apiBase,
+  authToken,
+  jobId,
+  artifactId,
+  invoiceReference,
+  sha256,
+}) {
+  if (!jobId && !artifactId && !invoiceReference) return null;
+
+  const res = await fetch(`${apiBase}/api/downloads/complete`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+    },
+    body: JSON.stringify({
+      jobId: jobId || undefined,
+      artifactId: artifactId || undefined,
+      invoiceReference: invoiceReference || undefined,
+      artifactHashSha256: sha256 || undefined,
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data?.error || 'Failed to link invoice to download job.');
+  }
+
+  const resolvedRef =
+    data?.invoiceReference || data?.invoice_reference || invoiceReference || null;
+  const resolvedJobId = data?.jobId || jobId || null;
+  const resolvedArtifactId = data?.artifactId || artifactId || null;
+
+  const existing = safeReadSessionJson(CHECKOUT_CORRELATION_KEY) || {};
+  safeWriteSessionJson(CHECKOUT_CORRELATION_KEY, {
+    ...existing,
+    jobId: resolvedJobId,
+    artifactId: resolvedArtifactId,
+    sha256: data?.artifactHashSha256 || sha256 || existing.sha256 || '',
+    invoiceReference: resolvedRef,
+    linkedAt: Date.now(),
+  });
+
+  if (resolvedRef) {
+    try {
+      window.sessionStorage?.setItem('inkpdf_last_invoice_ref', resolvedRef);
+    } catch {
+      // ignore
+    }
+  }
+
+  return data;
+}
 
 async function loadPreviewArtifactFromDb(artifactId) {
   if (!artifactId || typeof indexedDB === 'undefined') return null;
@@ -333,72 +409,97 @@ export default function App() {
     }
   }, [refreshQuota]);
 
-const handleSaveArtifact = useCallback(async (item) => {
-  const safeSessionGet = (key) => {
-    try {
-      return window.sessionStorage?.getItem(key) || null;
-    } catch {
-      return null;
+  const handleSaveArtifact = useCallback(async (item) => {
+    const safeSessionGet = (key) => {
+      try {
+        return window.sessionStorage?.getItem(key) || null;
+      } catch {
+        return null;
+      }
+    };
+
+    const correlation = safeReadSessionJson(CHECKOUT_CORRELATION_KEY) || {};
+
+    const resolvedJobId =
+      item?.jobId ||
+      item?.pendingJobId ||
+      correlation?.jobId ||
+      safeSessionGet(PENDING_JOB_STORAGE_KEY) ||
+      null;
+
+    const resolvedArtifactId = item?.artifactId || correlation?.artifactId || null;
+
+    const resolvedInvoiceRef =
+      item?.transaction?.invoice_reference ||
+      item?.invoiceReference ||
+      item?.invoice_reference ||
+      correlation?.invoiceReference ||
+      safeSessionGet('inkpdf_last_invoice_ref') ||
+      null;
+
+    const resolvedSha256 =
+      item?.delivered?.artifactHashSha256 ||
+      item?.artifactHashSha256 ||
+      item?.sha256 ||
+      correlation?.sha256 ||
+      null;
+
+    const candidateIds = Array.from(
+      new Set(
+        [
+          resolvedArtifactId,
+          resolvedJobId,
+          item?.artifactId,
+          item?.jobId,
+          item?.pendingJobId,
+          correlation?.artifactId,
+          correlation?.jobId,
+          safeSessionGet(PENDING_JOB_STORAGE_KEY),
+        ].filter(Boolean)
+      )
+    );
+
+    for (const id of candidateIds) {
+      const record = await loadPreviewArtifactFromDb(id);
+      if (record?.blob) {
+        const url = URL.createObjectURL(record.blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download =
+          record.fileName ||
+          correlation?.fileName ||
+          `InkPDF-${item?.requested?.operation || 'export'}.pdf`;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 15000);
+        return { saved: true, source: 'indexeddb', invoiceReference: resolvedInvoiceRef };
+      }
     }
-  };
 
-  const resolvedInvoiceRef =
-    item?.transaction?.invoice_reference ||
-    item?.invoiceReference ||
-    item?.invoice_reference ||
-    safeSessionGet('inkpdf_last_invoice_ref') ||
-    null;
+    const summary = {
+      jobId: resolvedJobId,
+      artifactId: resolvedArtifactId,
+      operation: item?.requested?.operation || 'pdf',
+      status: item?.progress?.status || 'completed',
+      invoiceReference: resolvedInvoiceRef,
+      artifactHashSha256: resolvedSha256,
+      usageLogId: item?.progress?.usageLogId || null,
+      exportedAtSast: new Date().toLocaleString('en-ZA', { timeZone: 'Africa/Johannesburg' }),
+      note: 'Local merged PDF bytes were not found in IndexedDB; retain this audit receipt for support.',
+    };
 
-  const resolvedSha256 =
-    item?.delivered?.artifactHashSha256 ||
-    item?.artifactHashSha256 ||
-    item?.sha256 ||
-    null;
-
-  const candidateIds = [
-    item?.artifactId,
-    item?.jobId,
-    item?.pendingJobId,
-    safeSessionGet('inkpdf_pending_job_id'),
-  ].filter(Boolean);
-
-  for (const id of candidateIds) {
-    const record = await loadPreviewArtifactFromDb(id);
-    if (record?.blob) {
-      const url = URL.createObjectURL(record.blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = record.fileName || `InkPDF-${item?.requested?.operation || 'export'}.pdf`;
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 15000);
-      return { saved: true, source: 'indexeddb' };
-    }
-  }
-
-  const summary = {
-    jobId: item?.jobId || null,
-    operation: item?.requested?.operation || 'pdf',
-    status: item?.progress?.status || 'completed',
-    invoiceReference: resolvedInvoiceRef,
-    artifactHashSha256: resolvedSha256,
-    usageLogId: item?.progress?.usageLogId || null,
-    exportedAtSast: new Date().toLocaleString('en-ZA', { timeZone: 'Africa/Johannesburg' }),
-    note: 'Local merged PDF bytes were not found in IndexedDB; retain this audit receipt for support.',
-  };
-
-  const blob = new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = `InkPDF-Audit-${(item?.jobId || 'receipt').slice(0, 8)}.json`;
-  document.body.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 15000);
-  return { saved: false, source: 'audit-fallback' };
-}, []);
+    const blob = new Blob([JSON.stringify(summary, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `InkPDF-Audit-${(resolvedJobId || 'receipt').slice(0, 8)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 15000);
+    return { saved: false, source: 'audit-fallback', invoiceReference: resolvedInvoiceRef };
+  }, []);
 
   const {
     history: downloadHistory,
@@ -410,8 +511,9 @@ const handleSaveArtifact = useCallback(async (item) => {
   } = useDownloadManagerSync({
     apiBase: API_BASE_URL,
     token: authToken,
+    onSaveArtifact: handleSaveArtifact,
     onConfirmed: () => {
-      sessionStorage.removeItem('inkpdf_pending_job_id');
+      sessionStorage.removeItem(PENDING_JOB_STORAGE_KEY);
       checkProStatus();
     },
   });
@@ -497,9 +599,15 @@ const handleSaveArtifact = useCallback(async (item) => {
     const paymentStatus = (params.get('payment') || '').toLowerCase();
     const invoiceRef = params.get('ref') || params.get('invoiceReference') || '';
     const queryJobId = params.get('jobId') || '';
-    const pendingJobId = sessionStorage.getItem('inkpdf_pending_job_id') || '';
+    const queryArtifactId = params.get('artifactId') || '';
+    const pendingJobId = sessionStorage.getItem(PENDING_JOB_STORAGE_KEY) || '';
+    const correlation = safeReadSessionJson(CHECKOUT_CORRELATION_KEY) || {};
     const hasPaymentReturn =
-      paymentStatus === 'success' || Boolean(invoiceRef) || Boolean(queryJobId) || Boolean(pendingJobId);
+      paymentStatus === 'success' ||
+      Boolean(invoiceRef) ||
+      Boolean(queryJobId) ||
+      Boolean(queryArtifactId) ||
+      Boolean(pendingJobId);
 
     const pdfUrl = params.get('pdfUrl');
     const rawTool = (params.get('tool') || '').toLowerCase();
@@ -507,11 +615,33 @@ const handleSaveArtifact = useCallback(async (item) => {
     const mappedTab = QUERY_TOOL_TO_TAB[rawTool];
 
     if (hasPaymentReturn) {
-      const syncRef = invoiceRef || queryJobId || pendingJobId;
-      pendingPaymentSyncRef.current = syncRef;
+      const resolvedJobId = queryJobId || correlation?.jobId || pendingJobId || null;
+      const resolvedArtifactId = queryArtifactId || correlation?.artifactId || null;
+      const resolvedRef = invoiceRef || correlation?.invoiceReference || null;
+
+      if (resolvedJobId || resolvedArtifactId || resolvedRef) {
+        safeWriteSessionJson(CHECKOUT_CORRELATION_KEY, {
+          ...correlation,
+          jobId: resolvedJobId,
+          artifactId: resolvedArtifactId,
+          invoiceReference: resolvedRef,
+          updatedAt: Date.now(),
+        });
+      }
+
+      const syncRef = resolvedRef || resolvedJobId || resolvedArtifactId || '';
+      pendingPaymentSyncRef.current = {
+        syncRef,
+        jobId: resolvedJobId,
+        artifactId: resolvedArtifactId,
+        invoiceReference: resolvedRef,
+        sha256: correlation?.sha256 || '',
+      };
       setActiveTab('downloads');
       const targetPath = TAB_TO_PATH.downloads || '/downloads';
-      ['payment', 'ref', 'invoiceReference', 'jobId'].forEach((key) => params.delete(key));
+      ['payment', 'ref', 'invoiceReference', 'jobId', 'artifactId'].forEach((key) =>
+        params.delete(key)
+      );
       const nextQuery = params.toString();
       window.history.replaceState(
         {},
@@ -592,12 +722,39 @@ const handleSaveArtifact = useCallback(async (item) => {
     };
   }, [scrollToWorkspace]);
 
-  // Start post-payment webhook sync as soon as auth token is hydrated
+  // Link invoice -> job -> artifact and start post-payment webhook sync once auth token is hydrated
   useEffect(() => {
     if (!authToken || pendingPaymentSyncRef.current === null) return;
-    const syncRef = pendingPaymentSyncRef.current;
+    const pending = pendingPaymentSyncRef.current;
     pendingPaymentSyncRef.current = null;
-    startPostPaymentSync(syncRef);
+
+    const payload =
+      typeof pending === 'string'
+        ? { syncRef: pending, jobId: null, artifactId: null, invoiceReference: pending, sha256: '' }
+        : pending;
+
+    (async () => {
+      try {
+        const linked = await linkInvoiceToJobAndDownload({
+          apiBase: API_BASE_URL,
+          authToken,
+          jobId: payload.jobId,
+          artifactId: payload.artifactId,
+          invoiceReference: payload.invoiceReference,
+          sha256: payload.sha256,
+        });
+        const syncRef =
+          linked?.invoiceReference ||
+          linked?.jobId ||
+          payload.syncRef ||
+          payload.invoiceReference ||
+          payload.jobId ||
+          '';
+        startPostPaymentSync(syncRef);
+      } catch {
+        startPostPaymentSync(payload.syncRef || '');
+      }
+    })();
   }, [authToken, startPostPaymentSync]);
 
   useEffect(() => {
@@ -619,7 +776,8 @@ const handleSaveArtifact = useCallback(async (item) => {
   const handleLogout = () => {
     localStorage.removeItem('inkpdf_token');
     localStorage.removeItem('inkpdf_user');
-    sessionStorage.removeItem('inkpdf_pending_job_id');
+    sessionStorage.removeItem(PENDING_JOB_STORAGE_KEY);
+    sessionStorage.removeItem(CHECKOUT_CORRELATION_KEY);
     setAuthToken('');
     setUser(null);
     setIsPro(false);

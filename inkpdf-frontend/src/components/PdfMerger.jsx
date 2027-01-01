@@ -40,6 +40,7 @@ const OPERATION = 'merge';
 const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
 const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
 const PENDING_JOB_STORAGE_KEY = 'inkpdf_pending_job_id';
+const CHECKOUT_CORRELATION_KEY = 'inkpdf_checkout_correlation';
 
 const PREVIEW_DB_NAME = 'inkpdf_preview_blobs';
 const PREVIEW_STORE = 'artifacts';
@@ -65,6 +66,7 @@ function openPreviewDb() {
 }
 
 async function savePreviewArtifact(artifactId, record) {
+  if (!artifactId) return;
   try {
     const db = await openPreviewDb();
     await new Promise((resolve, reject) => {
@@ -99,6 +101,25 @@ async function loadPreviewArtifact(artifactId) {
     // ignore
   }
   return null;
+}
+
+function readSessionJson(key) {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage?.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionJson(key, value) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage?.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore
+  }
 }
 
 function resolveAuthToken(explicitToken) {
@@ -302,7 +323,7 @@ export default function PdfMerger({
   }, []);
 
   const finalizePaidDownload = useCallback(
-    async ({ artifactId, fileName, nextRedemptionToken, invoiceReference }) => {
+    async ({ artifactId, jobId, fileName, nextRedemptionToken, invoiceReference }) => {
       setDownloading(true);
       setActionError('');
       try {
@@ -310,10 +331,23 @@ export default function PdfMerger({
           token: authToken,
           redemptionToken: nextRedemptionToken || redemptionToken || undefined,
           artifactId,
+          jobId: jobId || undefined,
           invoiceReference: invoiceReference || undefined,
         });
 
-        let cached = await loadPreviewArtifact(artifactId);
+        const correlation = readSessionJson(CHECKOUT_CORRELATION_KEY);
+        const lookupKeys = [
+          artifactId,
+          jobId,
+          correlation?.artifactId,
+          correlation?.jobId,
+        ].filter(Boolean);
+
+        let cached = null;
+        for (const key of lookupKeys) {
+          cached = await loadPreviewArtifact(key);
+          if (cached?.blob) break;
+        }
         if (!cached && preview?.blob) {
           cached = { blob: preview.blob, fileName: preview.fileName || fileName };
         }
@@ -332,12 +366,18 @@ export default function PdfMerger({
 
         if (invoiceReference) {
           setInvoiceRef(invoiceReference);
+          try {
+            window.sessionStorage?.setItem('inkpdf_last_invoice_ref', invoiceReference);
+          } catch {
+            // ignore
+          }
         }
 
         clearRedemptionToken();
         try {
           window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
           window.sessionStorage?.removeItem(PENDING_JOB_STORAGE_KEY);
+          window.sessionStorage?.removeItem(CHECKOUT_CORRELATION_KEY);
         } catch {
           // ignore
         }
@@ -391,6 +431,7 @@ export default function PdfMerger({
     const paymentState = url.searchParams.get('payment');
     const opFromQuery = url.searchParams.get('op');
     const refFromQuery = url.searchParams.get('ref') || url.searchParams.get('invoiceReference') || '';
+    const jobIdFromQuery = url.searchParams.get('jobId') || '';
 
     const isSuccess = checkoutState === 'itemised_success' || paymentState === 'success';
     const isCancelled = checkoutState === 'itemised_cancelled' || paymentState === 'cancelled';
@@ -398,7 +439,9 @@ export default function PdfMerger({
     if (!isSuccess && !isCancelled) return;
     if (opFromQuery && opFromQuery !== OPERATION) return;
 
-    ['checkout', 'payment', 'op', 'ref', 'invoiceReference'].forEach((k) => url.searchParams.delete(k));
+    ['checkout', 'payment', 'op', 'ref', 'invoiceReference', 'jobId'].forEach((k) =>
+      url.searchParams.delete(k)
+    );
     window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
 
     if (isCancelled) {
@@ -409,32 +452,38 @@ export default function PdfMerger({
     if (retryGuardRef.current) return;
     retryGuardRef.current = true;
 
-    let pending = null;
-    try {
-      pending = JSON.parse(window.sessionStorage?.getItem(PENDING_ITEMISED_KEY) || 'null');
-    } catch {
-      pending = null;
-    }
+    const pending = readSessionJson(PENDING_ITEMISED_KEY);
+    const correlation = readSessionJson(CHECKOUT_CORRELATION_KEY);
 
     const operation = pending?.operation || opFromQuery || OPERATION;
     if (operation !== OPERATION) return;
 
-    const artifactId = pending?.artifactId || null;
-    const targetName = pending?.fileName || 'InkPDF-Merged.pdf';
-    const resolvedRef = refFromQuery || pending?.invoiceReference || '';
+    const artifactId = pending?.artifactId || correlation?.artifactId || null;
+    const jobId =
+      jobIdFromQuery ||
+      correlation?.jobId ||
+      window.sessionStorage?.getItem(PENDING_JOB_STORAGE_KEY) ||
+      null;
+    const targetName = pending?.fileName || correlation?.fileName || 'InkPDF-Merged.pdf';
+    const resolvedRef = refFromQuery || pending?.invoiceReference || correlation?.invoiceReference || '';
 
-    loadPreviewArtifact(artifactId).then((cached) => {
+    (async () => {
+      let cached = null;
+      for (const key of [artifactId, jobId].filter(Boolean)) {
+        cached = await loadPreviewArtifact(key);
+        if (cached?.blob) break;
+      }
       if (cached?.blob) {
         setPreview({
-          artifactId,
+          artifactId: artifactId || jobId,
           blob: cached.blob,
           url: URL.createObjectURL(cached.blob),
           fileName: cached.fileName || targetName,
           bytes: cached.blob.size,
-          sha256: cached.sha256 || '',
+          sha256: cached.sha256 || correlation?.sha256 || '',
         });
       }
-    });
+    })();
 
     fetch(`${API_BASE}/api/downloads/redeem`, {
       method: 'POST',
@@ -445,6 +494,7 @@ export default function PdfMerger({
       body: JSON.stringify({
         operation,
         artifactId,
+        jobId: jobId || undefined,
         invoiceReference: resolvedRef || undefined,
       }),
     })
@@ -458,7 +508,7 @@ export default function PdfMerger({
             artifactId,
             fileName: targetName,
             outputBytes: pending?.outputBytes || 0,
-            sha256: pending?.sha256 || '',
+            sha256: pending?.sha256 || correlation?.sha256 || '',
           });
           return;
         }
@@ -477,8 +527,21 @@ export default function PdfMerger({
         }
 
         const loggedRef = data.invoiceReference || resolvedRef;
+        const resolvedJobId = data.jobId || jobId;
+        if (loggedRef || resolvedJobId) {
+          writeSessionJson(CHECKOUT_CORRELATION_KEY, {
+            jobId: resolvedJobId || null,
+            artifactId,
+            fileName: targetName,
+            sha256: pending?.sha256 || correlation?.sha256 || '',
+            invoiceReference: loggedRef || null,
+            createdAt: correlation?.createdAt || Date.now(),
+          });
+        }
+
         await finalizePaidDownload({
           artifactId,
+          jobId: resolvedJobId,
           fileName: targetName,
           nextRedemptionToken: nextToken,
           invoiceReference: loggedRef,
@@ -521,21 +584,43 @@ export default function PdfMerger({
     setSuccess(false);
   };
 
-  const openItemisedCheckout = (currentPreview = preview) => {
+  const openItemisedCheckout = async (currentPreview = preview) => {
     const artifactId = currentPreview?.artifactId || createArtifactId();
     const fileName = currentPreview?.fileName || 'InkPDF-Merged.pdf';
+    let pendingJobId = null;
+    try {
+      pendingJobId = window.sessionStorage?.getItem(PENDING_JOB_STORAGE_KEY) || null;
+    } catch {
+      pendingJobId = null;
+    }
+
+    const correlation = {
+      jobId: pendingJobId || null,
+      artifactId,
+      fileName,
+      sha256: currentPreview?.sha256 || '',
+      invoiceReference: invoiceRef || null,
+      createdAt: Date.now(),
+    };
+    writeSessionJson(CHECKOUT_CORRELATION_KEY, correlation);
+
     const job = {
       operation: OPERATION,
       artifactId,
+      jobId: pendingJobId,
       fileName,
       outputBytes: currentPreview?.bytes || 0,
       sha256: currentPreview?.sha256 || '',
     };
-    try {
-      window.sessionStorage?.setItem(PENDING_ITEMISED_KEY, JSON.stringify(job));
-      window.sessionStorage?.setItem(PENDING_JOB_STORAGE_KEY, artifactId);
-    } catch {
-      // ignore
+    writeSessionJson(PENDING_ITEMISED_KEY, job);
+    if (pendingJobId) {
+      const cached = currentPreview?.blob
+        ? { blob: currentPreview.blob, fileName, sha256: currentPreview.sha256 || '', createdAt: Date.now() }
+        : await loadPreviewArtifact(artifactId);
+      if (cached?.blob) {
+        MERGE_ARTIFACT_CACHE.set(pendingJobId, cached);
+        await savePreviewArtifact(pendingJobId, cached);
+      }
     }
     setItemisedModal({ open: true, ...job });
   };
@@ -604,7 +689,7 @@ export default function PdfMerger({
       return;
     }
 
-    openItemisedCheckout(preview);
+    await openItemisedCheckout(preview);
   };
 
   const handleModalRedeemed = useCallback(
@@ -622,6 +707,7 @@ export default function PdfMerger({
 
       await finalizePaidDownload({
         artifactId: preview?.artifactId || payload?.artifactId || null,
+        jobId: payload?.jobId || null,
         fileName: preview?.fileName || 'InkPDF-Merged.pdf',
         nextRedemptionToken: nextToken,
         invoiceReference: payload?.invoiceReference || '',
