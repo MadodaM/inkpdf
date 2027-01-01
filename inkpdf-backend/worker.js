@@ -1117,6 +1117,35 @@ app.get('/api/proxy-pdf', async (c) => {
 
 // Tier 2 Format Conversion: Web Page URL -> PDF
 app.post('/api/convert/url-to-pdf', async (c) => {
+  
+	  // Inside your router / fetch handler for POST /api/convert/url-to-pdf
+	if (url.pathname === "/api/convert/url-to-pdf" && request.method === "POST") {
+	  // 1. CORS headers helper ready (so 503 still includes Access-Control-Allow-Origin)
+	  // 2. Auth / JWT check (keep rejected requests as 401)
+
+	  // 3. PAUSE GUARD — right here, BEFORE billing/credits and BEFORE calling the renderer
+	  if (env.ENABLE_URL_CONVERSIONS !== "true") {
+		return new Response(
+		  JSON.stringify({
+			error: "Web conversion is temporarily unavailable while we upgrade our renderer.",
+			code: "FEATURE_PAUSED",
+		  }),
+		  {
+			status: 503,
+			headers: {
+			  "Content-Type": "application/json",
+			  "Cache-Control": "no-store",
+			  "Access-Control-Allow-Origin": "https://inkpdf.co",
+			  "Access-Control-Allow-Credentials": "true",
+			},
+		  }
+		);
+	  }
+
+	  // 4. Credit / quota check & deduction
+	  // 5. fetch(rendererUrl, ...)
+	}
+  
   const { errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
 
@@ -1147,49 +1176,58 @@ app.post('/api/convert/url-to-pdf', async (c) => {
     return c.json({ error: 'Target hostname is not permitted' }, 403);
   }
 
-  if (!c.env.CONVERTER_SERVICE_URL) {
+  const rendererUrl = c.env.RENDERER_URL || c.env.CONVERTER_SERVICE_URL;
+  if (!rendererUrl) {
     return c.json(
-      { error: 'Web-to-PDF conversion engine is not configured (missing CONVERTER_SERVICE_URL).' },
+      { error: 'Web-to-PDF conversion engine is not configured (missing RENDERER_URL).' },
       501
     );
   }
 
+  const targetUrl = parsedTarget.toString();
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), CONVERT_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), 25_000);
 
   try {
-    const formData = new FormData();
-    formData.append('url', parsedTarget.toString());
-
-    const headers = {};
-    if (c.env.CONVERTER_API_KEY) {
-      headers.Authorization = `Bearer ${c.env.CONVERTER_API_KEY}`;
+    const headers = { 'Content-Type': 'application/json' };
+    if (c.env.RENDERER_API_KEY) {
+      headers['x-renderer-key'] = c.env.RENDERER_API_KEY;
     }
 
-    const upstream = await fetch(
-      buildServiceUrl(c.env.CONVERTER_SERVICE_URL, '/forms/chromium/convert/url'),
-      {
-        method: 'POST',
-        headers,
-        body: formData,
-        signal: controller.signal,
-      }
-    );
-
-    clearTimeout(timeoutId);
+    const upstream = await fetch(rendererUrl, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        url: targetUrl,
+        waitUntil: 'domcontentloaded',
+        timeoutMs: 20_000,
+      }),
+      signal: controller.signal,
+    });
 
     if (!upstream.ok) {
+      const detail = (await upstream.text().catch(() => '')).slice(0, 200);
+      console.error('url-to-pdf upstream error', {
+        status: upstream.status,
+        cfRay: upstream.headers.get('cf-ray'),
+        detail,
+      });
       return c.json(
-        { error: await parseUpstreamError(upstream, 'Web page renderer failed') },
-        502
+        {
+          error: 'Web page renderer failed',
+          code: 'RENDERER_UPSTREAM_ERROR',
+          upstreamStatus: upstream.status,
+        },
+        upstream.status === 504 ? 504 : 502
       );
     }
 
-    const pdfBytes = new Uint8Array(await upstream.arrayBuffer());
-    if (pdfBytes.byteLength > MAX_CONVERT_FILE_BYTES) {
+    const pdfBytes = await upstream.arrayBuffer();
+    const bytes = new Uint8Array(pdfBytes);
+    if (bytes.byteLength > MAX_CONVERT_FILE_BYTES) {
       return c.json({ error: 'Generated PDF exceeds 25 MB limit' }, 413);
     }
-    if (!startsWithPdfHeader(pdfBytes)) {
+    if (!startsWithPdfHeader(bytes)) {
       return c.json({ error: 'Renderer did not return a valid PDF' }, 502);
     }
 
@@ -1197,18 +1235,23 @@ app.post('/api/convert/url-to-pdf', async (c) => {
       status: 200,
       headers: {
         'Content-Type': 'application/pdf',
-        'Content-Length': String(pdfBytes.byteLength),
+        'Content-Length': String(bytes.byteLength),
         'Cache-Control': 'no-store, private',
         'X-Content-Type-Options': 'nosniff',
       },
     });
   } catch (err) {
-    clearTimeout(timeoutId);
     const isTimeout = err?.name === 'AbortError';
+    console.error('url-to-pdf exception', { isTimeout, message: err?.message });
     return c.json(
-      { error: isTimeout ? 'Web page PDF conversion timed out' : 'Failed to convert web page to PDF' },
+      {
+        error: isTimeout ? 'Web page render timed out' : 'Web page renderer unavailable',
+        code: isTimeout ? 'RENDERER_TIMEOUT' : 'RENDERER_UNAVAILABLE',
+      },
       isTimeout ? 504 : 502
     );
+  } finally {
+    clearTimeout(timer);
   }
 });
 

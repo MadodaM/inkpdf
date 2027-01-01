@@ -94,6 +94,18 @@ const CONVERSION_MODES = [
   },
 ];
 
+const HIDDEN_MODE_IDS = new Set(["url-to-pdf", "pdf-to-office"]);
+const VISIBLE_CONVERSION_MODES = CONVERSION_MODES.filter(
+  (mode) => !HIDDEN_MODE_IDS.has(mode.id)
+);
+
+function resolveVisibleMode(candidateMode) {
+  if (candidateMode && VISIBLE_CONVERSION_MODES.some((m) => m.id === candidateMode)) {
+    return candidateMode;
+  }
+  return VISIBLE_CONVERSION_MODES[0]?.id || "img-to-pdf";
+}
+
 const ALL_OPERATIONS = [
   "convert_img_to_pdf",
   "convert_pdf_to_img",
@@ -384,7 +396,7 @@ export default function PdfConverter({
     authTokenRef.current = authToken;
   }, [authToken]);
 
-  const [mode, setMode] = useState(initialMode);
+  const [mode, setMode] = useState(() => resolveVisibleMode(initialMode));
   const [files, setFiles] = useState([]);
   const [pageUrl, setPageUrl] = useState("");
   const [pageSizePreset, setPageSizePreset] = useState("a4");
@@ -419,7 +431,7 @@ export default function PdfConverter({
   });
 
   const activeConfig =
-    CONVERSION_MODES.find((m) => m.id === mode) || CONVERSION_MODES[0];
+    VISIBLE_CONVERSION_MODES.find((m) => m.id === mode) || VISIBLE_CONVERSION_MODES[0];
   const activeOperation =
     mode === "pdf-to-office"
       ? `convert_pdf_to_${targetOfficeFormat}`
@@ -778,9 +790,7 @@ export default function PdfConverter({
   );
 
   useEffect(() => {
-    if (initialMode && CONVERSION_MODES.some((m) => m.id === initialMode)) {
-      setMode(initialMode);
-    }
+    setMode(resolveVisibleMode(initialMode));
   }, [initialMode]);
 
   useEffect(() => {
@@ -826,7 +836,7 @@ export default function PdfConverter({
 
     if (!isSuccessReturn && !isCancelledReturn) return;
 
-    const matchedCfg = CONVERSION_MODES.find(
+    const matchedCfg = VISIBLE_CONVERSION_MODES.find(
       (cfg) =>
         cfg.operation === opFromQuery ||
         (opFromQuery && opFromQuery.startsWith("convert_pdf_to_") && cfg.id === "pdf-to-office")
@@ -864,7 +874,7 @@ export default function PdfConverter({
 
     const officeMatch = operation.match(/^convert_pdf_to_(docx|xlsx|pptx)$/);
     if (officeMatch) {
-      setMode("pdf-to-office");
+      setMode(resolveVisibleMode("pdf-to-office"));
       setTargetOfficeFormat(officeMatch[1]);
     } else if (matchedCfg) {
       setMode(matchedCfg.id);
@@ -901,7 +911,7 @@ export default function PdfConverter({
   }, [activeOperation, redeemItemisedEntitlement]);
 
   const handleModeSwitch = (nextMode) => {
-    setMode(nextMode);
+    setMode(resolveVisibleMode(nextMode));
     setFiles([]);
     setPreview(null);
     setError("");
@@ -1423,13 +1433,13 @@ export default function PdfConverter({
             )}
           </div>
           <p className="text-xs text-slate-500">
-            Convert between PDF, images, Office documents, and web pages with zero file storage.
+            Convert between PDF, images, and Office documents with zero file storage.
           </p>
         </div>
       </div>
 
-      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-5">
-        {CONVERSION_MODES.map((item) => {
+      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
+        {VISIBLE_CONVERSION_MODES.map((item) => {
           const active = mode === item.id;
           return (
             <button

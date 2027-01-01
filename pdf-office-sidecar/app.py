@@ -1,4 +1,3 @@
-import io
 import os
 import tempfile
 from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
@@ -87,7 +86,6 @@ async def convert_pdf_to_office(
         with open(out_path, "rb") as f:
             out_bytes = f.read()
 
-    # TempDirectory cleans up input.pdf and output.* immediately on exit
     if not out_bytes.startswith(b"PK"):
         raise HTTPException(status_code=502, detail="Sidecar produced non-OOXML output")
 
