@@ -17,6 +17,7 @@ import {
   sendEnvelopeWhatsAppTemplate,
 } from './services/whatsappTwilio.js';
 import accountRoutes from './Routes/account.js';
+import { createFlipbookRoutes } from './Routes/flipbooks.js';
 export class PdfOfficeContainer extends Container {
 	defaultPort = 3001;
 	sleepAfter = "10m";
@@ -141,6 +142,13 @@ app.use('/api/account/*', async (c, next) => {
 });
 
 app.route('/', accountRoutes);
+
+const flipbookRoutes = createFlipbookRoutes({
+  getDb,
+  requireJwtPayload,
+  isActiveProUser,
+});
+app.route('/', flipbookRoutes);
 
 function timingSafeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) {
@@ -1117,37 +1125,18 @@ app.get('/api/proxy-pdf', async (c) => {
 
 // Tier 2 Format Conversion: Web Page URL -> PDF
 app.post('/api/convert/url-to-pdf', async (c) => {
-  
-	  // Inside your router / fetch handler for POST /api/convert/url-to-pdf
-	if (url.pathname === "/api/convert/url-to-pdf" && request.method === "POST") {
-	  // 1. CORS headers helper ready (so 503 still includes Access-Control-Allow-Origin)
-	  // 2. Auth / JWT check (keep rejected requests as 401)
-
-	  // 3. PAUSE GUARD — right here, BEFORE billing/credits and BEFORE calling the renderer
-	  if (env.ENABLE_URL_CONVERSIONS !== "true") {
-		return new Response(
-		  JSON.stringify({
-			error: "Web conversion is temporarily unavailable while we upgrade our renderer.",
-			code: "FEATURE_PAUSED",
-		  }),
-		  {
-			status: 503,
-			headers: {
-			  "Content-Type": "application/json",
-			  "Cache-Control": "no-store",
-			  "Access-Control-Allow-Origin": "https://inkpdf.co",
-			  "Access-Control-Allow-Credentials": "true",
-			},
-		  }
-		);
-	  }
-
-	  // 4. Credit / quota check & deduction
-	  // 5. fetch(rendererUrl, ...)
-	}
-  
   const { errorResponse } = await requireJwtPayload(c, c.env);
   if (errorResponse) return errorResponse;
+
+  if (c.env.ENABLE_URL_CONVERSIONS !== 'true') {
+    return c.json(
+      {
+        error: 'Web conversion is temporarily unavailable while we upgrade our renderer.',
+        code: 'FEATURE_PAUSED',
+      },
+      503
+    );
+  }
 
   let body = {};
   try {

@@ -7,6 +7,7 @@ import {
   Minimize2,
   RefreshCw,
   ScanText,
+  BookOpen,
   ShieldCheck,
   Sparkles,
   ArrowRight,
@@ -26,6 +27,8 @@ import PdfSplitter from './components/PdfSplitter';
 import PdfCompressor from './components/PdfCompressor';
 import PdfConverter from './components/PdfConverter';
 import PdfOcr from './components/PdfOcr';
+import FlipbookStudio from './components/FlipbookStudio';
+import FlipbookReader from './components/FlipbookReader';
 import DownloadsManagerPage from './components/DownloadsManagerPage';
 import PrivacyModal from './components/PrivacyModal';
 import UpgradeModal from './components/UpgradeModal';
@@ -191,6 +194,7 @@ const PATH_TO_TAB = {
   '/pdf-to-word': 'converter',
   '/webpage-to-pdf': 'converter',
   '/ocr': 'ocr',
+  '/flipbook': 'flipbook',
 };
 
 const TAB_TO_PATH = {
@@ -201,11 +205,17 @@ const TAB_TO_PATH = {
   downloads: '/downloads',
   converter: '/convert',
   ocr: '/ocr',
+  flipbook: '/flipbook',
 };
 
 function extractSignToken(pathname = '') {
   const match = String(pathname || '').match(/^\/sign\/([^/]+)$/);
   return match ? decodeURIComponent(match[1]) : null;
+}
+
+function extractFlipbookSlug(pathname = '') {
+  const match = String(pathname || '').match(/^\/flipbook\/([a-z0-9-]+)$/i);
+  return match ? decodeURIComponent(match[1]).toLowerCase() : null;
 }
 
 const QUERY_TOOL_TO_TAB = {
@@ -229,6 +239,8 @@ const QUERY_TOOL_TO_TAB = {
   'pdf-to-office': 'converter',
   ocr: 'ocr',
   'searchable-pdf': 'ocr',
+  flipbook: 'flipbook',
+  flipbooks: 'flipbook',
   downloads: 'downloads',
 };
 
@@ -321,6 +333,15 @@ const TOOL_CARDS = [
     Icon: ScanText,
     pro: false,
   },
+  {
+    id: 'flipbook',
+    title: 'Flipbooks',
+    badge: 'Web + Analytics',
+    badgeStyle: 'bg-indigo-50 text-indigo-700 border-indigo-200',
+    description: 'Publish interactive web flipbooks with clickable links, media embeds, and analytics.',
+    Icon: BookOpen,
+    pro: false,
+  },
 ];
 
 function SideAdSlot({ position }) {
@@ -351,7 +372,11 @@ export default function App() {
     typeof window !== 'undefined' ? localStorage.getItem('inkpdf_token') || '' : ''
   );
   const [signToken, setSignToken] = useState(() => extractSignToken(window.location.pathname));
+  const [flipbookSlug, setFlipbookSlug] = useState(() =>
+    extractFlipbookSlug(window.location.pathname)
+  );
   const [activeTab, setActiveTab] = useState(() => {
+    if (extractFlipbookSlug(window.location.pathname)) return 'flipbook';
     if (extractSignToken(window.location.pathname)) return 'signer';
     return PATH_TO_TAB[window.location.pathname] || 'viewer';
   });
@@ -422,7 +447,13 @@ export default function App() {
 
   // 30-second auto-advance timer for the highlights carousel
   useEffect(() => {
-    if (activeTab !== 'viewer' || signToken || carouselPaused || carouselHoverPaused) {
+    if (
+      activeTab !== 'viewer' ||
+      signToken ||
+      flipbookSlug ||
+      carouselPaused ||
+      carouselHoverPaused
+    ) {
       return undefined;
     }
 
@@ -444,15 +475,16 @@ export default function App() {
     }, 1000);
 
     return () => window.clearInterval(intervalId);
-  }, [activeTab, signToken, carouselPaused, carouselHoverPaused, scrollSlideIntoTrack]);
+  }, [activeTab, signToken, flipbookSlug, carouselPaused, carouselHoverPaused, scrollSlideIntoTrack]);
 
   const navigateTab = useCallback((nextTab, nextMode = null) => {
     setSignToken(null);
+    setFlipbookSlug(null);
     setActiveTab(nextTab);
     if (nextMode && CONVERSION_MODES.has(nextMode)) {
       setConverterMode(nextMode);
     }
-    const targetPath = TAB_TO_PATH[nextTab] || '/';
+    const targetPath = nextTab === 'flipbook' ? '/flipbook' : TAB_TO_PATH[nextTab] || '/';
     if (window.location.pathname !== targetPath) {
       window.history.pushState({}, '', targetPath);
     }
@@ -637,6 +669,7 @@ export default function App() {
     'compressor',
     'converter',
     'ocr',
+    'flipbook',
   ]);
 
   const TOOL_NAV_LABELS = {
@@ -647,6 +680,7 @@ export default function App() {
     compressor: 'Compress',
     converter: 'Convert',
     ocr: 'OCR',
+    flipbook: 'Flipbooks',
   };
 
   useEffect(() => {
@@ -670,9 +704,11 @@ export default function App() {
   useEffect(() => {
     const handlePopState = () => {
       const path = window.location.pathname;
+      const fbSlug = extractFlipbookSlug(path);
       const token = extractSignToken(path);
+      setFlipbookSlug(fbSlug);
       setSignToken(token);
-      setActiveTab(token ? 'signer' : PATH_TO_TAB[path] || 'viewer');
+      setActiveTab(fbSlug ? 'flipbook' : token ? 'signer' : PATH_TO_TAB[path] || 'viewer');
       setConverterMode(resolveConverterMode('', '', path));
     };
     window.addEventListener('popstate', handlePopState);
@@ -1144,7 +1180,7 @@ export default function App() {
             )}
 
             {/* Enhanced Landing View on Primary View */}
-            {activeTab === 'viewer' && !signToken && (
+            {activeTab === 'viewer' && !signToken && !flipbookSlug && (
               <section className="space-y-6">
                 <div className="bg-white border border-slate-200 rounded-2xl p-6 sm:p-8 shadow-sm space-y-8">
                   {/* Hero */}
@@ -1682,6 +1718,21 @@ export default function App() {
                   onOpenProCheckout={() => navigateTab('billing')}
                   onOpenDownloads={() => navigateTab('downloads')}
                   onOpenInViewer={handleOpenOcrInViewer}
+                />
+              )}
+              {activeTab === 'flipbook' && flipbookSlug && (
+                <FlipbookReader
+                  slug={flipbookSlug}
+                  onBackToStudio={() => navigateTab('flipbook')}
+                />
+              )}
+              {activeTab === 'flipbook' && !flipbookSlug && (
+                <FlipbookStudio
+                  user={user}
+                  isPro={isPro}
+                  authToken={authToken}
+                  initialFile={sharedPdfFile}
+                  onRequireAuth={() => handleRequireAuth('flipbook')}
                 />
               )}
               {activeTab === 'billing' && (
