@@ -47,6 +47,8 @@ const CHECKOUT_CORRELATION_KEY = 'inkpdf_checkout_correlation';
 const PENDING_JOB_STORAGE_KEY = 'inkpdf_pending_job_id';
 const LAST_INVOICE_REF_KEY = 'inkpdf_last_invoice_ref';
 
+const CAROUSEL_INTERVAL_SECONDS = 30;
+
 const HIGHLIGHT_CAROUSEL_SLIDES = [
   { id: 'slide-wasm', label: '1. Local WASM Tools' },
   { id: 'slide-ect', label: '2. ECT Act Envelopes' },
@@ -368,6 +370,9 @@ export default function App() {
   const carouselTrackRef = useRef(null);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
   const [activeSlideId, setActiveSlideId] = useState('slide-wasm');
+  const [carouselSecondsLeft, setCarouselSecondsLeft] = useState(CAROUSEL_INTERVAL_SECONDS);
+  const [carouselPaused, setCarouselPaused] = useState(false);
+  const [carouselHoverPaused, setCarouselHoverPaused] = useState(false);
 
   const [quota, setQuota] = useState({
     loading: false,
@@ -381,28 +386,65 @@ export default function App() {
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }, []);
 
-  const handleCarouselIndicatorClick = useCallback((event, slideId) => {
-    setActiveSlideId(slideId);
+  const scrollSlideIntoTrack = useCallback((slideId, updateHash = false) => {
     const track = carouselTrackRef.current;
     const slideEl = document.getElementById(slideId);
     if (!track || !slideEl) return;
 
-    event.preventDefault();
     const targetLeft =
       slideEl.offsetLeft - track.offsetLeft - (track.clientWidth - slideEl.clientWidth) / 2;
     track.scrollTo({
       left: Math.max(0, targetLeft),
       behavior: 'smooth',
     });
-    slideEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
-    const sectionEl = document.getElementById('highlights-carousel');
-    if (sectionEl) {
-      sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-    if (window.location.hash !== `#${slideId}`) {
+    if (updateHash && window.location.hash !== `#${slideId}`) {
       window.history.replaceState(null, '', `#${slideId}`);
     }
   }, []);
+
+  const handleCarouselIndicatorClick = useCallback(
+    (event, slideId) => {
+      setActiveSlideId(slideId);
+      setCarouselSecondsLeft(CAROUSEL_INTERVAL_SECONDS);
+      const track = carouselTrackRef.current;
+      const slideEl = document.getElementById(slideId);
+      if (!track || !slideEl) return;
+
+      event.preventDefault();
+      scrollSlideIntoTrack(slideId, true);
+      const sectionEl = document.getElementById('highlights-carousel');
+      if (sectionEl) {
+        sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    },
+    [scrollSlideIntoTrack]
+  );
+
+  // 30-second auto-advance timer for the highlights carousel
+  useEffect(() => {
+    if (activeTab !== 'viewer' || signToken || carouselPaused || carouselHoverPaused) {
+      return undefined;
+    }
+
+    const intervalId = window.setInterval(() => {
+      setCarouselSecondsLeft((prev) => {
+        if (prev > 1) return prev - 1;
+
+        setActiveSlideId((currentId) => {
+          const currentIndex = HIGHLIGHT_CAROUSEL_SLIDES.findIndex((s) => s.id === currentId);
+          const nextIndex =
+            currentIndex === -1 ? 0 : (currentIndex + 1) % HIGHLIGHT_CAROUSEL_SLIDES.length;
+          const nextId = HIGHLIGHT_CAROUSEL_SLIDES[nextIndex].id;
+          window.requestAnimationFrame(() => scrollSlideIntoTrack(nextId, false));
+          return nextId;
+        });
+
+        return CAROUSEL_INTERVAL_SECONDS;
+      });
+    }, 1000);
+
+    return () => window.clearInterval(intervalId);
+  }, [activeTab, signToken, carouselPaused, carouselHoverPaused, scrollSlideIntoTrack]);
 
   const navigateTab = useCallback((nextTab, nextMode = null) => {
     setSignToken(null);
@@ -861,6 +903,10 @@ export default function App() {
     limit: quota.envelopeLimit,
   };
 
+  const carouselProgressPercent = Math.round(
+    ((CAROUSEL_INTERVAL_SECONDS - carouselSecondsLeft) / CAROUSEL_INTERVAL_SECONDS) * 100
+  );
+
   return (
     <div className="min-h-screen bg-[#fdfbf7] text-slate-900 flex flex-col justify-between px-4 py-6 sm:px-6 relative">
       <PrivacyModal />
@@ -1147,31 +1193,61 @@ export default function App() {
                   {/* Highlighted Carousel: Value Propositions & Pricing */}
                   <div
                     id="highlights-carousel"
+                    onMouseEnter={() => setCarouselHoverPaused(true)}
+                    onMouseLeave={() => setCarouselHoverPaused(false)}
+                    onFocusCapture={() => setCarouselHoverPaused(true)}
+                    onBlurCapture={() => setCarouselHoverPaused(false)}
                     className="pt-6 border-t border-slate-100 space-y-4 scroll-mt-20"
                   >
-                    <div
-                      className="flex flex-wrap items-center justify-center gap-2"
-                      role="tablist"
-                      aria-label="InkPDF highlights carousel"
-                    >
-                      {HIGHLIGHT_CAROUSEL_SLIDES.map((tab) => {
-                        const isActive = activeSlideId === tab.id;
-                        return (
-                          <a
-                            key={tab.id}
-                            href={`#${tab.id}`}
-                            aria-selected={isActive}
-                            onClick={(e) => handleCarouselIndicatorClick(e, tab.id)}
-                            className={`inline-flex items-center px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
-                              isActive
-                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-300'
-                            }`}
-                          >
-                            {tab.label}
-                          </a>
-                        );
-                      })}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div
+                        className="flex flex-wrap items-center justify-center gap-2"
+                        role="tablist"
+                        aria-label="InkPDF highlights carousel"
+                      >
+                        {HIGHLIGHT_CAROUSEL_SLIDES.map((tab) => {
+                          const isActive = activeSlideId === tab.id;
+                          return (
+                            <a
+                              key={tab.id}
+                              href={`#${tab.id}`}
+                              aria-selected={isActive}
+                              onClick={(e) => handleCarouselIndicatorClick(e, tab.id)}
+                              className={`inline-flex items-center px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
+                                isActive
+                                  ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                                  : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-300'
+                              }`}
+                            >
+                              {tab.label}
+                            </a>
+                          );
+                        })}
+                      </div>
+
+                      <div className="flex items-center gap-2 text-[11px] font-medium text-slate-500">
+                        <span>
+                          {carouselPaused
+                            ? 'Auto-rotate paused'
+                            : carouselHoverPaused
+                              ? `Paused on hover (${carouselSecondsLeft}s)`
+                              : `Next slide in ${carouselSecondsLeft}s`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setCarouselPaused((prev) => !prev)}
+                          className="px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 font-semibold transition"
+                        >
+                          {carouselPaused ? 'Resume' : 'Pause'}
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="h-1 w-full bg-slate-100 rounded-full overflow-hidden">
+                      <div
+                        className="h-full bg-indigo-600 transition-all duration-500"
+                        style={{ width: `${carouselProgressPercent}%` }}
+                      />
                     </div>
 
                     <div
