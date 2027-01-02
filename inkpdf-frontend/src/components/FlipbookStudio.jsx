@@ -143,6 +143,7 @@ export default function FlipbookStudio({
   onRequireAuth,
   onOpenProCheckout,
   onOpenReader,
+  redirectOnSuccess = true,
 }) {
   const authToken = resolveAuthToken(propAuthToken);
 
@@ -183,10 +184,31 @@ export default function FlipbookStudio({
   });
 
   const retryGuardRef = useRef(false);
+  const redirectedRef = useRef(false);
 
   const effectiveFile = file || initialFile;
   const requiresPayment =
     publication?.status === 'preview' || Boolean(publication?.requiresPayment);
+
+  const navigateToReader = useCallback(
+    (targetSlug, targetUrl) => {
+      if (typeof window === 'undefined' || !redirectOnSuccess) return;
+      const cleanSlug = String(targetSlug || '').replace(/^\/?flipbook\//i, '').trim();
+      const readerUrl = targetUrl || buildFlipbookReaderUrl(cleanSlug);
+      if (!cleanSlug && !readerUrl) return;
+      if (redirectedRef.current) return;
+      redirectedRef.current = true;
+
+      if (typeof onOpenReader === 'function' && cleanSlug) {
+        onOpenReader(cleanSlug, readerUrl);
+        return;
+      }
+      if (readerUrl) {
+        window.location.assign(readerUrl);
+      }
+    },
+    [onOpenReader, redirectOnSuccess]
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -270,7 +292,13 @@ export default function FlipbookStudio({
   }, []);
 
   const finalizePaidPublish = useCallback(
-    async ({ flipbookId, flipbookSlug, nextRedemptionToken, invoiceReference }) => {
+    async ({
+      flipbookId,
+      flipbookSlug,
+      nextRedemptionToken,
+      invoiceReference,
+      shouldRedirect = true,
+    }) => {
       const targetId = flipbookId || publication?.id;
       const targetSlug = flipbookSlug || publication?.slug || slug;
       if (!targetId) return;
@@ -307,8 +335,9 @@ export default function FlipbookStudio({
         status: resolvedStatus,
       });
 
-      if (resolvedStatus === 'published' && (manifestUrl || readerUrl)) {
-        setPublishedUrl(manifestUrl || readerUrl);
+      const finalUrl = manifestUrl || readerUrl;
+      if (resolvedStatus === 'published' && finalUrl) {
+        setPublishedUrl(finalUrl);
       }
 
       if (invoiceReference) {
@@ -325,11 +354,16 @@ export default function FlipbookStudio({
       }
       clearPendingItemisedState();
       await loadAnalytics(targetId);
+
+      if (shouldRedirect && resolvedStatus === 'published' && (resolvedSlug || finalUrl)) {
+        navigateToReader(resolvedSlug, finalUrl);
+      }
     },
     [
       authToken,
       clearPendingItemisedState,
       loadAnalytics,
+      navigateToReader,
       publication?.id,
       publication?.slug,
       slug,
@@ -435,6 +469,7 @@ export default function FlipbookStudio({
           flipbookSlug: data.slug || flipbookSlug,
           nextRedemptionToken: nextToken,
           invoiceReference: data.invoiceReference || resolvedRef,
+          shouldRedirect: true,
         });
       })
       .catch((err) => {
@@ -521,8 +556,10 @@ export default function FlipbookStudio({
       });
 
       if (isPaidOrPublished) {
-        setPublishedUrl(data.url || data.publicUrl || readerUrl);
+        const finalUrl = data.url || data.publicUrl || readerUrl;
+        setPublishedUrl(finalUrl);
         await loadAnalytics(data.id);
+        navigateToReader(resolvedSlug, finalUrl);
       } else {
         setPublishedUrl('');
         setAnalytics(null);
@@ -600,9 +637,10 @@ export default function FlipbookStudio({
 
       await finalizePaidPublish({
         flipbookId: publication?.id || payload?.jobId || null,
-        flipbookSlug: publication?.slug || slug,
+        flipbookSlug: payload?.slug || publication?.slug || slug,
         nextRedemptionToken: nextToken,
         invoiceReference: payload?.invoiceReference || '',
+        shouldRedirect: true,
       });
     },
     [finalizePaidPublish, publication?.id, publication?.slug, slug]
