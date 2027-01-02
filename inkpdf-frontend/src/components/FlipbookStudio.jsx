@@ -1,10 +1,23 @@
 import React, { useState, useMemo } from 'react';
-import { BookOpen, Link2, PlaySquare, BarChart3, Globe, Copy, Check } from 'lucide-react';
+import {
+  BookOpen,
+  Link2,
+  PlaySquare,
+  BarChart3,
+  Globe,
+  Copy,
+  Check,
+  CreditCard,
+  Eye,
+} from 'lucide-react';
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ||
   import.meta.env.VITE_API_URL ||
   'https://api.inkpdf.co';
+
+const ITEMIZED_PRICE = 19.99;
+const ITEMIZED_CURRENCY = 'ZAR';
 
 export default function FlipbookStudio({
   user,
@@ -21,18 +34,39 @@ export default function FlipbookStudio({
   const [activePage, setActivePage] = useState(1);
   const [hotspots, setHotspots] = useState([]);
   const [draftLink, setDraftLink] = useState({ label: '', url: '', mediaType: 'link' });
+
   const [publishing, setPublishing] = useState(false);
+  const [checkingOut, setCheckingOut] = useState(false);
+  const [publication, setPublication] = useState(null);
+  const [checkoutInfo, setCheckoutInfo] = useState(null);
   const [publishedUrl, setPublishedUrl] = useState('');
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
   const [analytics, setAnalytics] = useState(null);
 
   const effectiveFile = file || initialFile;
+  const requiresPayment =
+    publication?.status === 'preview' || Boolean(publication?.requiresPayment);
 
   const pageHotspots = useMemo(
     () => hotspots.filter((h) => h.page === activePage),
     [hotspots, activePage]
   );
+
+  const loadAnalytics = async (flipbookId) => {
+    if (!flipbookId || !authToken) return;
+    const statsRes = await fetch(`${API_BASE_URL}/api/flipbooks/${flipbookId}/analytics`, {
+      headers: { Authorization: `Bearer ${authToken}` },
+    });
+    if (!statsRes.ok) return;
+    const raw = await statsRes.json().catch(() => null);
+    if (!raw) return;
+    setAnalytics({
+      views: raw.totals?.opens ?? raw.totals?.pageViews ?? raw.views ?? 0,
+      linkClicks: raw.totals?.clicks ?? raw.linkClicks ?? 0,
+      status: raw.flipbook?.status ?? raw.status,
+    });
+  };
 
   const addHotspot = (e) => {
     e.preventDefault();
@@ -45,7 +79,6 @@ export default function FlipbookStudio({
         label: draftLink.label.trim() || 'Open link',
         url: draftLink.url.trim(),
         mediaType: draftLink.mediaType,
-        // Normalized 0-100 coordinates for responsive overlays
         x: 15,
         y: 20 + prev.length * 8,
         w: 32,
@@ -57,12 +90,14 @@ export default function FlipbookStudio({
 
   const handlePublish = async () => {
     setError('');
+    setCheckoutInfo(null);
+
     if (!authToken || !user) {
       onRequireAuth?.('flipbook');
       return;
     }
     if (!effectiveFile) {
-      setError('Select or load a PDF first to publish a flipbook.');
+      setError('Select or load a PDF first to create a flipbook preview.');
       return;
     }
 
@@ -88,24 +123,74 @@ export default function FlipbookStudio({
         body: formData,
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.error || 'Failed to publish flipbook.');
+      if (!res.ok) throw new Error(data?.error || 'Failed to create flipbook preview.');
 
-      const shareUrl =
-        data.publicUrl || `${window.location.origin}/flipbook/${data.slug || slug}`;
-      setPublishedUrl(shareUrl);
+      setPublication(data);
 
-      if (data.id) {
-        const statsRes = await fetch(`${API_BASE_URL}/api/flipbooks/${data.id}/analytics`, {
-          headers: { Authorization: `Bearer ${authToken}` },
-        });
-        if (statsRes.ok) {
-          setAnalytics(await statsRes.json());
-        }
+      const isPaidOrPublished = data.status === 'published' && !data.requiresPayment;
+      if (isPaidOrPublished) {
+        const shareUrl =
+          data.url ||
+          data.publicUrl ||
+          `${window.location.origin}/flipbook/${data.slug || slug}`;
+        setPublishedUrl(shareUrl);
+        await loadAnalytics(data.id);
+      } else {
+        setPublishedUrl('');
+        setAnalytics(null);
       }
     } catch (err) {
-      setError(err?.message || 'Unable to publish flipbook.');
+      setError(err?.message || 'Unable to create flipbook preview.');
     } finally {
       setPublishing(false);
+    }
+  };
+
+  const handlePayAfterPreview = async () => {
+    setError('');
+    if (!authToken || !user) {
+      onRequireAuth?.('flipbook');
+      return;
+    }
+    if (!publication?.id) {
+      setError('Generate a preview first before paying.');
+      return;
+    }
+
+    setCheckingOut(true);
+    try {
+      const res = await fetch(`${API_BASE_URL}/api/flipbooks/${publication.id}/checkout`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${authToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          billingMode: 'itemized',
+          amount: Number(publication.amount ?? ITEMIZED_PRICE),
+          currency: publication.currency || ITEMIZED_CURRENCY,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data?.error || 'Failed to initiate itemized checkout.');
+
+      if (data.alreadyPaid || data.status === 'published') {
+        const shareUrl =
+          data.url || `${window.location.origin}/flipbook/${publication.slug}`;
+        setPublication((prev) => ({ ...prev, status: 'published', requiresPayment: false }));
+        setPublishedUrl(shareUrl);
+        await loadAnalytics(publication.id);
+        return;
+      }
+
+      setCheckoutInfo(data);
+      if (data.checkoutUrl) {
+        window.location.assign(data.checkoutUrl);
+      }
+    } catch (err) {
+      setError(err?.message || 'Unable to start R19.99 checkout.');
+    } finally {
+      setCheckingOut(false);
     }
   };
 
@@ -116,6 +201,12 @@ export default function FlipbookStudio({
     setTimeout(() => setCopied(false), 1800);
   };
 
+  const billingAmount = Number(publication?.amount ?? ITEMIZED_PRICE).toFixed(2);
+  const billingCurrency = publication?.currency || ITEMIZED_CURRENCY;
+  const previewHref =
+    publication?.previewUrl ||
+    (publication?.slug ? `${window.location.origin}/flipbook/${publication.slug}?preview=1` : '');
+
   return (
     <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-100 pb-4">
@@ -125,12 +216,12 @@ export default function FlipbookStudio({
             <span>Interactive Flipbooks &amp; Web Publications</span>
           </div>
           <p className="text-xs text-slate-600">
-            Turn a PDF into a branded web publication with clickable links, media embeds, and reader analytics.
-            Publishing uploads a snapshot for hosting; local editing stays in your browser until you publish.
+            Preview your flipbook first, then pay R{ITEMIZED_PRICE.toFixed(2)} itemized only when ready to publish
+            (or publish free with Pro).
           </p>
         </div>
         <span className="text-[11px] px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
-          {isPro ? 'Pro • Custom Branding & Analytics' : 'Free Draft Preview'}
+          {isPro ? 'Pro • Included' : `Itemized • R${ITEMIZED_PRICE.toFixed(2)} after preview`}
         </span>
       </div>
 
@@ -189,7 +280,10 @@ export default function FlipbookStudio({
             </div>
           </div>
 
-          <form onSubmit={addHotspot} className="p-3.5 rounded-xl bg-[#fdfbf7] border border-slate-200 space-y-2.5">
+          <form
+            onSubmit={addHotspot}
+            className="p-3.5 rounded-xl bg-[#fdfbf7] border border-slate-200 space-y-2.5"
+          >
             <div className="flex items-center justify-between text-xs font-semibold text-slate-800">
               <span>Add Overlay (Page {activePage})</span>
               <select
@@ -232,8 +326,44 @@ export default function FlipbookStudio({
             style={{ backgroundColor: brandColor }}
           >
             <Globe className="w-4 h-4" />
-            <span>{publishing ? 'Publishing...' : 'Publish Web Flipbook'}</span>
+            <span>
+              {publishing
+                ? 'Saving Preview...'
+                : isPro
+                  ? 'Publish Web Flipbook'
+                  : 'Create Free Preview (Pay After)'}
+            </span>
           </button>
+
+          {requiresPayment && (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-2.5">
+              <div className="text-xs font-semibold text-amber-950">
+                Preview Ready — Pay {billingCurrency} {billingAmount} to Publish
+              </div>
+              <p className="text-[11px] text-amber-800">
+                No charge has been made yet. Completing itemized checkout unlocks the public URL and live
+                analytics.
+              </p>
+              <button
+                type="button"
+                disabled={checkingOut}
+                onClick={handlePayAfterPreview}
+                className="w-full py-2 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition disabled:opacity-60 inline-flex items-center justify-center gap-2"
+              >
+                <CreditCard className="w-4 h-4" />
+                <span>
+                  {checkingOut
+                    ? 'Creating Invoice...'
+                    : `Pay ${billingCurrency} ${billingAmount} & Publish`}
+                </span>
+              </button>
+              {checkoutInfo?.invoiceId && !checkoutInfo?.checkoutUrl && (
+                <div className="text-[11px] text-amber-900 font-mono break-all">
+                  Invoice {checkoutInfo.invoiceId} created ({checkoutInfo.status}).
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Right: Stage & Overlays List */}
@@ -291,7 +421,14 @@ export default function FlipbookStudio({
               <span className="font-semibold text-slate-800">
                 {title || 'Untitled Publication'}
               </span>
-              <span>{layoutMode === 'spread' ? 'Spread Preview' : 'Single-Page Preview'}</span>
+              <div className="flex items-center gap-2">
+                {requiresPayment && (
+                  <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-semibold">
+                    Preview Only
+                  </span>
+                )}
+                <span>{layoutMode === 'spread' ? 'Spread Preview' : 'Single-Page Preview'}</span>
+              </div>
             </div>
 
             <div className="my-6 space-y-2">
@@ -318,9 +455,21 @@ export default function FlipbookStudio({
               )}
             </div>
 
-            <div className="text-[11px] text-slate-400 flex justify-between">
+            <div className="text-[11px] text-slate-400 flex items-center justify-between gap-2">
               <span>{hotspots.length} total interactive overlay(s)</span>
-              <span>POPIA opt-in publish</span>
+              {previewHref && requiresPayment ? (
+                <a
+                  href={previewHref}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-indigo-600 font-semibold hover:underline"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Open Private Preview
+                </a>
+              ) : (
+                <span>POPIA opt-in publish</span>
+              )}
             </div>
           </div>
 

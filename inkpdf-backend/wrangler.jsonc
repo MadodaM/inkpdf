@@ -17,8 +17,11 @@
 	"r2_buckets": [
 		{
 			"binding": "ENVELOPES_BUCKET",
-			"bucket_name": "inkpdf-envelopes",
-			"remote": true
+			"bucket_name": "inkpdf-envelopes"
+		},
+		{
+			"binding": "FLIPBOOKS_BUCKET",
+			"bucket_name": "inkpdf-flipbooks"
 		}
 	],
 	"containers": [
