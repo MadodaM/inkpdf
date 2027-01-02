@@ -19,6 +19,8 @@ const APP_BASE =
   import.meta.env.VITE_APP_URL ||
   'https://inkpdf.co';
 
+const FLIPBOOK_HANDOFF_KEY = 'inkpdf_flipbook_handoff';
+
 function formatSast(isoString) {
   if (!isoString) return '—';
   const date = new Date(isoString);
@@ -44,6 +46,16 @@ function inferOperationFromPlan(planName = '') {
   return match?.[1]?.trim().toLowerCase() || 'merge';
 }
 
+function readFlipbookHandoff() {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage?.getItem(FLIPBOOK_HANDOFF_KEY);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
 function extractFlipbookSlug(item) {
   const explicitSlug =
     item?.flipbookSlug ||
@@ -65,7 +77,13 @@ function extractFlipbookSlug(item) {
   return match?.[1] || '';
 }
 
-function resolveFlipbookReaderUrl(item) {
+function isFlipbookItem(item) {
+  const op = String(item?.requested?.operation || item?.operation || '').toLowerCase();
+  const kind = String(item?.kind || item?.metadata?.kind || '').toLowerCase();
+  return op === 'flipbook' || kind === 'flipbook_publication' || Boolean(extractFlipbookSlug(item));
+}
+
+function resolveFlipbookReaderUrl(item, handoff = null) {
   const direct =
     item?.flipbookUrl ||
     item?.readerUrl ||
@@ -74,8 +92,21 @@ function resolveFlipbookReaderUrl(item) {
   if (direct) return direct;
 
   const slug = extractFlipbookSlug(item);
-  if (!slug) return '';
-  return `${APP_BASE.replace(/\/+$/, '')}/flipbook/${encodeURIComponent(slug)}`;
+  if (slug) {
+    return `${APP_BASE.replace(/\/+$/, '')}/flipbook/${encodeURIComponent(slug)}`;
+  }
+
+  if (handoff?.readerUrl && isFlipbookItem(item)) {
+    return handoff.readerUrl;
+  }
+  return '';
+}
+
+function resolveFlipbookSlugWithHandoff(item, handoff = null) {
+  const slug = extractFlipbookSlug(item);
+  if (slug) return slug;
+  if (handoff?.slug && isFlipbookItem(item)) return handoff.slug;
+  return '';
 }
 
 function resolveDirectDownloadUrl(item) {
@@ -117,6 +148,7 @@ export default function DownloadsManagerPage({
 
   const items = history?.items ?? [];
   const unlinkedInvoices = history?.unlinkedInvoices ?? [];
+  const handoff = useMemo(() => readFlipbookHandoff(), []);
 
   const totals = useMemo(() => {
     const completed = items.filter((item) => item.progress?.status === 'completed').length;
@@ -181,7 +213,7 @@ export default function DownloadsManagerPage({
   }
 
   function handleOpenReaderClick(e, item, readerUrl) {
-    const slug = extractFlipbookSlug(item);
+    const slug = resolveFlipbookSlugWithHandoff(item, handoff);
     if (onOpenFlipbookReader && slug) {
       e.preventDefault();
       onOpenFlipbookReader(slug, readerUrl);
@@ -201,7 +233,7 @@ export default function DownloadsManagerPage({
         <div className="rounded-xl border border-slate-200 bg-white p-6 shadow-sm space-y-3">
           <h1 className="text-xl font-semibold text-slate-900">Download Manager</h1>
           <p className="text-sm text-slate-600">
-            Sign in to view your download jobs, SHA-256 audit trail, and unlinked Yoco receipts.
+            Sign in to view your download jobs, flipbook reader links, SHA-256 audit trail, and unlinked Yoco receipts.
           </p>
           {onRequireAuth && (
             <button
@@ -217,9 +249,15 @@ export default function DownloadsManagerPage({
     );
   }
 
-  const latestReaderUrl = latestCompletedItem ? resolveFlipbookReaderUrl(latestCompletedItem) : '';
-  const latestSlug = latestCompletedItem ? extractFlipbookSlug(latestCompletedItem) : '';
-  const latestDownloadUrl = latestCompletedItem ? resolveDirectDownloadUrl(latestCompletedItem) : '';
+  const latestIsFlipbook = latestCompletedItem ? isFlipbookItem(latestCompletedItem) : false;
+  const latestReaderUrl = latestCompletedItem
+    ? resolveFlipbookReaderUrl(latestCompletedItem, handoff)
+    : '';
+  const latestSlug = latestCompletedItem
+    ? resolveFlipbookSlugWithHandoff(latestCompletedItem, handoff)
+    : '';
+  const latestDownloadUrl =
+    latestCompletedItem && !latestIsFlipbook ? resolveDirectDownloadUrl(latestCompletedItem) : '';
 
   return (
     <section className="mx-auto max-w-5xl space-y-6 p-6">
@@ -253,9 +291,11 @@ export default function DownloadsManagerPage({
                 <CheckCircle2 className="h-4 w-4 text-emerald-600" />
                 <span>
                   Process Complete —{' '}
-                  {latestCompletedItem.delivered?.fileName ||
-                    latestCompletedItem.fileName ||
-                    `${latestCompletedItem.requested?.operation || 'Document'} ready`}
+                  {latestIsFlipbook
+                    ? `${latestSlug || 'Flipbook'} (Web Publication)`
+                    : latestCompletedItem.delivered?.fileName ||
+                      latestCompletedItem.fileName ||
+                      `${latestCompletedItem.requested?.operation || 'Document'} ready`}
                 </span>
               </div>
               <p className="text-xs text-emerald-800">
@@ -268,26 +308,26 @@ export default function DownloadsManagerPage({
             </div>
 
             <div className="flex flex-wrap items-center gap-2.5">
-              <a
-                href={latestDownloadUrl || '#download'}
-                download={latestCompletedItem.delivered?.fileName || 'document.pdf'}
-                onClick={(e) => handleDownloadClick(e, latestCompletedItem)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
-              >
-                <Download className="h-4 w-4" />
-                Download Document
-              </a>
-
-              {latestReaderUrl && (
+              {latestIsFlipbook && latestReaderUrl ? (
                 <a
                   href={latestReaderUrl}
                   onClick={(e) => handleOpenReaderClick(e, latestCompletedItem, latestReaderUrl)}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-4 py-2 text-sm font-medium text-emerald-900 hover:bg-emerald-100/70"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
                 >
                   <BookOpen className="h-4 w-4" />
                   Open Flipbook Reader
                   {latestSlug ? ` (/${latestSlug})` : ''}
                   <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              ) : (
+                <a
+                  href={latestDownloadUrl || '#download'}
+                  download={latestCompletedItem.delivered?.fileName || 'document.pdf'}
+                  onClick={(e) => handleDownloadClick(e, latestCompletedItem)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+                >
+                  <Download className="h-4 w-4" />
+                  Download Document
                 </a>
               )}
             </div>
@@ -324,10 +364,13 @@ export default function DownloadsManagerPage({
               const isBusy = busyJobId === item.jobId;
               const hash = item.delivered?.artifactHashSha256;
               const operation = item.requested?.operation || 'pdf';
-              const fileName = item.delivered?.fileName || item.fileName || `${operation}.pdf`;
-              const downloadUrl = resolveDirectDownloadUrl(item);
-              const readerUrl = resolveFlipbookReaderUrl(item);
-              const readerSlug = extractFlipbookSlug(item);
+              const isFlipbook = isFlipbookItem(item);
+              const readerUrl = resolveFlipbookReaderUrl(item, handoff);
+              const readerSlug = resolveFlipbookSlugWithHandoff(item, handoff);
+              const fileName = isFlipbook
+                ? `${readerSlug || 'flipbook'} (Web Flipbook)`
+                : item.delivered?.fileName || item.fileName || `${operation}.pdf`;
+              const downloadUrl = isFlipbook ? '' : resolveDirectDownloadUrl(item);
 
               return (
                 <article key={item.jobId} className="rounded-xl border bg-white p-4 shadow-sm">
@@ -380,37 +423,43 @@ export default function DownloadsManagerPage({
 
                     <div className="flex flex-col items-end gap-2">
                       <div className="flex flex-wrap items-center justify-end gap-2">
-                        <a
-                          href={downloadUrl || '#download'}
-                          download={fileName}
-                          aria-disabled={isBusy}
-                          onClick={(e) => {
-                            if (isBusy) {
-                              e.preventDefault();
-                              return;
-                            }
-                            handleDownloadClick(e, item);
-                          }}
-                          className={`inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-indigo-700 ${
-                            isBusy ? 'pointer-events-none opacity-50' : ''
-                          }`}
-                        >
-                          <Download className="h-4 w-4" />
-                          {isBusy
-                            ? 'Releasing…'
-                            : status === 'completed'
-                              ? 'Download Document'
-                              : 'Download Copy'}
-                        </a>
-
-                        {readerUrl && (
+                        {isFlipbook ? (
+                          readerUrl ? (
+                            <a
+                              href={readerUrl}
+                              onClick={(e) => handleOpenReaderClick(e, item, readerUrl)}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+                            >
+                              <BookOpen className="h-4 w-4" />
+                              Open Flipbook Reader{readerSlug ? ` · ${readerSlug}` : ''}
+                            </a>
+                          ) : (
+                            <span className="text-xs font-medium text-amber-800">
+                              Flipbook link pending…
+                            </span>
+                          )
+                        ) : (
                           <a
-                            href={readerUrl}
-                            onClick={(e) => handleOpenReaderClick(e, item, readerUrl)}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-sm font-medium text-indigo-900 hover:bg-indigo-100"
+                            href={downloadUrl || '#download'}
+                            download={fileName}
+                            aria-disabled={isBusy}
+                            onClick={(e) => {
+                              if (isBusy) {
+                                e.preventDefault();
+                                return;
+                              }
+                              handleDownloadClick(e, item);
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-indigo-700 ${
+                              isBusy ? 'pointer-events-none opacity-50' : ''
+                            }`}
                           >
-                            <BookOpen className="h-4 w-4" />
-                            Flipbook Reader{readerSlug ? ` · ${readerSlug}` : ''}
+                            <Download className="h-4 w-4" />
+                            {isBusy
+                              ? 'Releasing…'
+                              : status === 'completed'
+                                ? 'Download Document'
+                                : 'Download Copy'}
                           </a>
                         )}
                       </div>

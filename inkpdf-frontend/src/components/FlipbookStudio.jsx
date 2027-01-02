@@ -10,6 +10,7 @@ import {
   CreditCard,
   Eye,
   Trash2,
+  ExternalLink,
 } from 'lucide-react';
 import { GlobalWorkerOptions, getDocument } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
@@ -32,6 +33,7 @@ const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
 const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
 const CHECKOUT_CORRELATION_KEY = 'inkpdf_checkout_correlation';
 const LAST_INVOICE_REF_KEY = 'inkpdf_last_invoice_ref';
+const FLIPBOOK_HANDOFF_KEY = 'inkpdf_flipbook_handoff';
 
 function resolveAuthToken(explicitToken) {
   if (explicitToken) return String(explicitToken);
@@ -60,6 +62,31 @@ function writeSessionJson(key, value) {
   } catch {
     // ignore
   }
+}
+
+function buildFlipbookReaderUrl(rawSlug = '') {
+  const cleanSlug = String(rawSlug || '').replace(/^\/?flipbook\//i, '').trim();
+  if (!cleanSlug || typeof window === 'undefined') return '';
+  return `${window.location.origin}/flipbook/${encodeURIComponent(cleanSlug)}`;
+}
+
+function persistFlipbookHandoff({ flipbookId, slug: rawSlug, title, invoiceReference, status }) {
+  const cleanSlug = String(rawSlug || '').replace(/^\/?flipbook\//i, '').trim();
+  const readerUrl = buildFlipbookReaderUrl(cleanSlug);
+  if (!cleanSlug || !readerUrl) return readerUrl;
+
+  writeSessionJson(FLIPBOOK_HANDOFF_KEY, {
+    kind: 'flipbook_publication',
+    operation: OPERATION,
+    flipbookId: flipbookId || null,
+    slug: cleanSlug,
+    title: title || cleanSlug,
+    readerUrl,
+    status: status || 'published',
+    invoiceReference: invoiceReference || null,
+    updatedAt: Date.now(),
+  });
+  return readerUrl;
 }
 
 async function computeSha256Hex(file) {
@@ -115,6 +142,7 @@ export default function FlipbookStudio({
   initialFile,
   onRequireAuth,
   onOpenProCheckout,
+  onOpenReader,
 }) {
   const authToken = resolveAuthToken(propAuthToken);
 
@@ -247,8 +275,11 @@ export default function FlipbookStudio({
       const targetSlug = flipbookSlug || publication?.slug || slug;
       if (!targetId) return;
 
-      // Confirm flipbook webhook/entitlement state and load live analytics
       const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
+      let resolvedSlug = targetSlug;
+      let resolvedStatus = 'published';
+      let manifestUrl = '';
+
       if (targetSlug) {
         const manifestRes = await fetch(
           `${API_BASE_URL}/api/flipbooks/${encodeURIComponent(targetSlug)}`,
@@ -256,18 +287,28 @@ export default function FlipbookStudio({
         );
         if (manifestRes.ok) {
           const manifest = await manifestRes.json().catch(() => ({}));
+          resolvedSlug = manifest.slug || targetSlug;
+          resolvedStatus = manifest.isPreview ? 'preview' : manifest.status || 'published';
+          manifestUrl = manifest.url || '';
           setPublication((prev) => ({
             ...(prev || {}),
             ...manifest,
             status: manifest.status || 'published',
             requiresPayment: Boolean(manifest.isPreview),
           }));
-          if (!manifest.isPreview) {
-            const shareUrl =
-              manifest.url || `${window.location.origin}/flipbook/${manifest.slug || targetSlug}`;
-            setPublishedUrl(shareUrl);
-          }
         }
+      }
+
+      const readerUrl = persistFlipbookHandoff({
+        flipbookId: targetId,
+        slug: resolvedSlug,
+        title: title || resolvedSlug,
+        invoiceReference,
+        status: resolvedStatus,
+      });
+
+      if (resolvedStatus === 'published' && (manifestUrl || readerUrl)) {
+        setPublishedUrl(manifestUrl || readerUrl);
       }
 
       if (invoiceReference) {
@@ -285,7 +326,15 @@ export default function FlipbookStudio({
       clearPendingItemisedState();
       await loadAnalytics(targetId);
     },
-    [authToken, clearPendingItemisedState, loadAnalytics, publication?.id, publication?.slug, slug]
+    [
+      authToken,
+      clearPendingItemisedState,
+      loadAnalytics,
+      publication?.id,
+      publication?.slug,
+      slug,
+      title,
+    ]
   );
 
   // Post-checkout return for R19.99 itemised flipbook publish (mirrors PdfCompressor)
@@ -320,13 +369,23 @@ export default function FlipbookStudio({
 
     const pending = readSessionJson(PENDING_ITEMISED_KEY);
     const correlation = readSessionJson(CHECKOUT_CORRELATION_KEY);
+    const handoff = readSessionJson(FLIPBOOK_HANDOFF_KEY);
 
     const artifactId = pending?.artifactId || correlation?.artifactId || null;
     const flipbookId =
-      pending?.flipbookId || correlation?.flipbookId || jobIdFromQuery || null;
-    const flipbookSlug = pending?.slug || correlation?.slug || slug || '';
+      pending?.flipbookId ||
+      correlation?.flipbookId ||
+      handoff?.flipbookId ||
+      jobIdFromQuery ||
+      null;
+    const flipbookSlug =
+      pending?.slug || correlation?.slug || handoff?.slug || slug || '';
     const resolvedRef =
-      refFromQuery || pending?.invoiceReference || correlation?.invoiceReference || '';
+      refFromQuery ||
+      pending?.invoiceReference ||
+      correlation?.invoiceReference ||
+      handoff?.invoiceReference ||
+      '';
 
     fetch(`${API_BASE_URL}/api/downloads/redeem`, {
       method: 'POST',
@@ -336,8 +395,10 @@ export default function FlipbookStudio({
       },
       body: JSON.stringify({
         operation: OPERATION,
+        kind: 'flipbook_publication',
         artifactId,
         jobId: flipbookId || undefined,
+        slug: flipbookSlug || undefined,
         invoiceReference: resolvedRef || undefined,
       }),
     })
@@ -349,7 +410,7 @@ export default function FlipbookStudio({
             open: true,
             operation: OPERATION,
             artifactId,
-            fileName: pending?.fileName || effectiveFile?.name || 'Flipbook.pdf',
+            fileName: `${flipbookSlug || 'flipbook'} (Web Flipbook)`,
             outputBytes: pending?.outputBytes || effectiveFile?.size || 0,
             sha256: pending?.sha256 || correlation?.sha256 || '',
           });
@@ -371,7 +432,7 @@ export default function FlipbookStudio({
 
         await finalizePaidPublish({
           flipbookId: data.jobId || flipbookId,
-          flipbookSlug,
+          flipbookSlug: data.slug || flipbookSlug,
           nextRedemptionToken: nextToken,
           invoiceReference: data.invoiceReference || resolvedRef,
         });
@@ -382,7 +443,6 @@ export default function FlipbookStudio({
   }, [
     authToken,
     clearPendingItemisedState,
-    effectiveFile?.name,
     effectiveFile?.size,
     finalizePaidPublish,
     slug,
@@ -449,14 +509,19 @@ export default function FlipbookStudio({
       if (!res.ok) throw new Error(data?.error || 'Failed to create flipbook preview.');
 
       setPublication(data);
+      const resolvedSlug = data.slug || slug;
 
       const isPaidOrPublished = data.status === 'published' && !data.requiresPayment;
+      const readerUrl = persistFlipbookHandoff({
+        flipbookId: data.id,
+        slug: resolvedSlug,
+        title: data.title || title || resolvedSlug,
+        invoiceReference: invoiceRef || null,
+        status: isPaidOrPublished ? 'published' : 'preview',
+      });
+
       if (isPaidOrPublished) {
-        const shareUrl =
-          data.url ||
-          data.publicUrl ||
-          `${window.location.origin}/flipbook/${data.slug || slug}`;
-        setPublishedUrl(shareUrl);
+        setPublishedUrl(data.url || data.publicUrl || readerUrl);
         await loadAnalytics(data.id);
       } else {
         setPublishedUrl('');
@@ -481,15 +546,23 @@ export default function FlipbookStudio({
     }
 
     const sha256 = effectiveFile ? await computeSha256Hex(effectiveFile) : '';
-    const outFileName = `${publication.slug || slug || 'flipbook'}.pdf`;
-    const artifactId = publication.id;
+    const cleanSlug = publication.slug || slug || 'flipbook';
+    const readerUrl = persistFlipbookHandoff({
+      flipbookId: publication.id,
+      slug: cleanSlug,
+      title: title || cleanSlug,
+      invoiceReference: invoiceRef || null,
+      status: publication.status || 'preview',
+    });
 
     const correlation = {
+      kind: 'flipbook_publication',
       jobId: publication.id,
       flipbookId: publication.id,
-      artifactId,
-      slug: publication.slug || slug,
-      fileName: outFileName,
+      artifactId: publication.id,
+      slug: cleanSlug,
+      readerUrl,
+      fileName: `${cleanSlug} (Web Flipbook)`,
       sha256,
       invoiceReference: invoiceRef || null,
       createdAt: Date.now(),
@@ -497,11 +570,13 @@ export default function FlipbookStudio({
     writeSessionJson(CHECKOUT_CORRELATION_KEY, correlation);
 
     const job = {
+      kind: 'flipbook_publication',
       operation: OPERATION,
-      artifactId,
+      artifactId: publication.id,
       flipbookId: publication.id,
-      slug: publication.slug || slug,
-      fileName: outFileName,
+      slug: cleanSlug,
+      readerUrl,
+      fileName: `${cleanSlug} (Web Flipbook)`,
       outputBytes: effectiveFile?.size || 0,
       sha256,
     };
@@ -542,9 +617,11 @@ export default function FlipbookStudio({
 
   const billingAmount = Number(publication?.amount ?? ITEMIZED_PRICE).toFixed(2);
   const billingCurrency = publication?.currency || ITEMIZED_CURRENCY;
+  const activeSlug = publication?.slug || slug;
   const previewHref =
     publication?.previewUrl ||
-    (publication?.slug ? `${window.location.origin}/flipbook/${publication.slug}?preview=1` : '');
+    (activeSlug ? `${window.location.origin}/flipbook/${activeSlug}?preview=1` : '');
+  const readerHref = publishedUrl || buildFlipbookReaderUrl(activeSlug);
 
   return (
     <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-sm space-y-6">
@@ -680,8 +757,8 @@ export default function FlipbookStudio({
                 Preview Ready — Pay R{billingAmount} via Yoco to Publish
               </div>
               <p className="text-[11px] text-amber-800">
-                No charge has been made yet. Completing the itemized modal unlocks your public URL and live
-                analytics.
+                No charge has been made yet. Completing the itemized modal unlocks your public reader link and
+                live analytics.
               </p>
               <button
                 type="button"
@@ -858,16 +935,45 @@ export default function FlipbookStudio({
           </div>
 
           {publishedUrl && (
-            <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-3 text-xs">
-              <span className="truncate font-medium text-emerald-900">{publishedUrl}</span>
-              <button
-                type="button"
-                onClick={copyShareUrl}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-800 font-semibold shrink-0"
-              >
-                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copied ? 'Copied' : 'Copy Link'}
-              </button>
+            <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="font-semibold text-emerald-950">Published Flipbook Reader Link</div>
+                <a
+                  href={readerHref}
+                  onClick={(e) => {
+                    if (onOpenReader && activeSlug) {
+                      e.preventDefault();
+                      onOpenReader(activeSlug, readerHref);
+                    }
+                  }}
+                  className="block truncate font-mono text-emerald-800 underline hover:text-emerald-950"
+                >
+                  {publishedUrl}
+                </a>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                <a
+                  href={readerHref}
+                  onClick={(e) => {
+                    if (onOpenReader && activeSlug) {
+                      e.preventDefault();
+                      onOpenReader(activeSlug, readerHref);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-700 text-white font-semibold hover:bg-emerald-800"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Open Reader
+                </a>
+                <button
+                  type="button"
+                  onClick={copyShareUrl}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-emerald-300 text-emerald-800 font-semibold"
+                >
+                  {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copied ? 'Copied' : 'Copy Link'}
+                </button>
+              </div>
             </div>
           )}
 
