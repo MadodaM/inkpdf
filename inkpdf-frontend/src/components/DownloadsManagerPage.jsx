@@ -1,10 +1,23 @@
 import React, { useMemo, useState } from 'react';
+import {
+  CheckCircle2,
+  Download,
+  BookOpen,
+  RefreshCw,
+  ExternalLink,
+  Link2,
+} from 'lucide-react';
 import { useDownloadManagerSync } from '../hooks/useDownloadManagerSync';
 
 const API_BASE =
   import.meta.env.VITE_API_BASE_URL ||
   import.meta.env.VITE_API_URL ||
   'https://api.inkpdf.co';
+
+const APP_BASE =
+  (typeof window !== 'undefined' && window.location.origin) ||
+  import.meta.env.VITE_APP_URL ||
+  'https://inkpdf.co';
 
 function formatSast(isoString) {
   if (!isoString) return '—';
@@ -31,6 +44,49 @@ function inferOperationFromPlan(planName = '') {
   return match?.[1]?.trim().toLowerCase() || 'merge';
 }
 
+function extractFlipbookSlug(item) {
+  const explicitSlug =
+    item?.flipbookSlug ||
+    item?.slug ||
+    item?.metadata?.slug ||
+    item?.delivered?.flipbookSlug ||
+    '';
+  if (explicitSlug) {
+    return String(explicitSlug).replace(/^\/?flipbook\//i, '').trim();
+  }
+
+  const candidateUrl =
+    item?.flipbookUrl ||
+    item?.readerUrl ||
+    item?.delivered?.flipbookUrl ||
+    item?.url ||
+    '';
+  const match = String(candidateUrl).match(/\/flipbook\/([a-z0-9-]+)/i);
+  return match?.[1] || '';
+}
+
+function resolveFlipbookReaderUrl(item) {
+  const direct =
+    item?.flipbookUrl ||
+    item?.readerUrl ||
+    item?.delivered?.flipbookUrl ||
+    '';
+  if (direct) return direct;
+
+  const slug = extractFlipbookSlug(item);
+  if (!slug) return '';
+  return `${APP_BASE.replace(/\/+$/, '')}/flipbook/${encodeURIComponent(slug)}`;
+}
+
+function resolveDirectDownloadUrl(item) {
+  return (
+    item?.delivered?.downloadUrl ||
+    item?.downloadUrl ||
+    item?.artifactUrl ||
+    ''
+  );
+}
+
 export default function DownloadsManagerPage({
   token,
   history: controlledHistory,
@@ -41,6 +97,7 @@ export default function DownloadsManagerPage({
   onRequireAuth,
   onSaveArtifact,
   onJobLinked,
+  onOpenFlipbookReader,
 }) {
   const [linkingRef, setLinkingRef] = useState('');
   const [linkError, setLinkError] = useState('');
@@ -69,6 +126,11 @@ export default function DownloadsManagerPage({
     );
     return { completed, totalReleases };
   }, [items]);
+
+  const latestCompletedItem = useMemo(
+    () => items.find((item) => item.progress?.status === 'completed') || items[0] || null,
+    [items]
+  );
 
   async function handleLinkInvoice(invoice) {
     if (!invoice?.invoice_reference) return;
@@ -110,6 +172,22 @@ export default function DownloadsManagerPage({
     }
   }
 
+  function handleDownloadClick(e, item) {
+    const directUrl = resolveDirectDownloadUrl(item);
+    if (typeof retriggerDownload === 'function') {
+      if (directUrl) e.preventDefault();
+      retriggerDownload(item, onSaveArtifact);
+    }
+  }
+
+  function handleOpenReaderClick(e, item, readerUrl) {
+    const slug = extractFlipbookSlug(item);
+    if (onOpenFlipbookReader && slug) {
+      e.preventDefault();
+      onOpenFlipbookReader(slug, readerUrl);
+    }
+  }
+
   const bannerStyles = {
     info: 'border-sky-300 bg-sky-50 text-sky-900',
     success: 'border-emerald-300 bg-emerald-50 text-emerald-900',
@@ -139,13 +217,17 @@ export default function DownloadsManagerPage({
     );
   }
 
+  const latestReaderUrl = latestCompletedItem ? resolveFlipbookReaderUrl(latestCompletedItem) : '';
+  const latestSlug = latestCompletedItem ? extractFlipbookSlug(latestCompletedItem) : '';
+  const latestDownloadUrl = latestCompletedItem ? resolveDirectDownloadUrl(latestCompletedItem) : '';
+
   return (
     <section className="mx-auto max-w-5xl space-y-6 p-6">
       <header className="flex flex-wrap items-center justify-between gap-4 border-b pb-4">
         <div>
-          <h1 className="text-2xl font-semibold">Download Manager</h1>
+          <h1 className="text-2xl font-semibold text-slate-900">Process Complete &amp; Downloads</h1>
           <p className="text-sm text-slate-600">
-            Requested vs. delivered audit trail, SHA-256 verification, and Yoco receipt correlation (SAST).
+            Requested vs. delivered audit trail, SHA-256 verification, flipbook reader links, and Yoco receipt correlation (SAST).
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -155,12 +237,63 @@ export default function DownloadsManagerPage({
           <button
             type="button"
             onClick={() => refreshHistory()}
-            className="rounded-lg border px-3 py-1.5 text-sm font-medium hover:bg-slate-50"
+            className="inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-sm font-medium hover:bg-slate-50"
           >
+            <RefreshCw className="h-3.5 w-3.5" />
             Refresh
           </button>
         </div>
       </header>
+
+      {latestCompletedItem && (
+        <div className="rounded-2xl border border-emerald-200 bg-emerald-50/80 p-5 shadow-sm">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="inline-flex items-center gap-2 text-sm font-semibold text-emerald-950">
+                <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                <span>
+                  Process Complete —{' '}
+                  {latestCompletedItem.delivered?.fileName ||
+                    latestCompletedItem.fileName ||
+                    `${latestCompletedItem.requested?.operation || 'Document'} ready`}
+                </span>
+              </div>
+              <p className="text-xs text-emerald-800">
+                Job <span className="font-mono">{latestCompletedItem.jobId.slice(0, 8)}…</span> · Completed{' '}
+                {formatSast(latestCompletedItem.progress?.completedAt)}
+                {latestCompletedItem.transaction?.invoice_reference
+                  ? ` · Invoice ${latestCompletedItem.transaction.invoice_reference}`
+                  : ''}
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2.5">
+              <a
+                href={latestDownloadUrl || '#download'}
+                download={latestCompletedItem.delivered?.fileName || 'document.pdf'}
+                onClick={(e) => handleDownloadClick(e, latestCompletedItem)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-sm font-medium text-white hover:bg-indigo-700"
+              >
+                <Download className="h-4 w-4" />
+                Download Document
+              </a>
+
+              {latestReaderUrl && (
+                <a
+                  href={latestReaderUrl}
+                  onClick={(e) => handleOpenReaderClick(e, latestCompletedItem, latestReaderUrl)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-4 py-2 text-sm font-medium text-emerald-900 hover:bg-emerald-100/70"
+                >
+                  <BookOpen className="h-4 w-4" />
+                  Open Flipbook Reader
+                  {latestSlug ? ` (/${latestSlug})` : ''}
+                  <ExternalLink className="h-3.5 w-3.5" />
+                </a>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {banner && (
         <div
@@ -178,7 +311,7 @@ export default function DownloadsManagerPage({
       )}
 
       <div className="space-y-3">
-        <h2 className="text-lg font-medium">Download Jobs</h2>
+        <h2 className="text-lg font-medium text-slate-900">Completed Jobs &amp; Deliverables</h2>
 
         {items.length === 0 ? (
           <div className="rounded-xl border border-dashed p-6 text-sm text-slate-600">
@@ -190,21 +323,27 @@ export default function DownloadsManagerPage({
               const status = item.progress?.status || 'prepared';
               const isBusy = busyJobId === item.jobId;
               const hash = item.delivered?.artifactHashSha256;
+              const operation = item.requested?.operation || 'pdf';
+              const fileName = item.delivered?.fileName || item.fileName || `${operation}.pdf`;
+              const downloadUrl = resolveDirectDownloadUrl(item);
+              const readerUrl = resolveFlipbookReaderUrl(item);
+              const readerSlug = extractFlipbookSlug(item);
 
               return (
-                <article key={item.jobId} className="rounded-xl border p-4 shadow-sm">
+                <article key={item.jobId} className="rounded-xl border bg-white p-4 shadow-sm">
                   <div className="flex flex-wrap items-start justify-between gap-4">
                     <div className="space-y-1">
-                      <div className="flex items-center gap-2">
-                        <span className="font-mono text-sm font-semibold">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-sm font-semibold text-slate-900">
                           {item.jobId.slice(0, 8)}…
                         </span>
-                        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium capitalize">
-                          {item.requested?.operation || 'pdf'}
+                        <span className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium capitalize text-slate-700">
+                          {operation}
                         </span>
                         <span className="rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-900">
                           {status}
                         </span>
+                        <span className="text-xs font-medium text-slate-700">{fileName}</span>
                       </div>
 
                       <p className="text-xs text-slate-600">
@@ -219,6 +358,19 @@ export default function DownloadsManagerPage({
                         {item.progress?.auditLogged ? `#${item.progress.usageLogId}` : 'pending'}
                       </p>
 
+                      {readerUrl && (
+                        <p className="text-xs text-indigo-700 flex items-center gap-1">
+                          <Link2 className="h-3.5 w-3.5 shrink-0" />
+                          <a
+                            href={readerUrl}
+                            onClick={(e) => handleOpenReaderClick(e, item, readerUrl)}
+                            className="font-mono underline hover:text-indigo-900"
+                          >
+                            {readerUrl}
+                          </a>
+                        </p>
+                      )}
+
                       {hash && (
                         <p className="break-all font-mono text-[11px] text-slate-500">
                           SHA-256: {hash}
@@ -227,18 +379,41 @@ export default function DownloadsManagerPage({
                     </div>
 
                     <div className="flex flex-col items-end gap-2">
-                      <button
-                        type="button"
-                        disabled={isBusy}
-                        onClick={() => retriggerDownload(item, onSaveArtifact)}
-                        className="rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-indigo-700 disabled:opacity-50"
-                      >
-                        {isBusy
-                          ? 'Releasing…'
-                          : status === 'completed'
-                            ? 'Re-trigger Download'
-                            : 'Download Copy'}
-                      </button>
+                      <div className="flex flex-wrap items-center justify-end gap-2">
+                        <a
+                          href={downloadUrl || '#download'}
+                          download={fileName}
+                          aria-disabled={isBusy}
+                          onClick={(e) => {
+                            if (isBusy) {
+                              e.preventDefault();
+                              return;
+                            }
+                            handleDownloadClick(e, item);
+                          }}
+                          className={`inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-indigo-700 ${
+                            isBusy ? 'pointer-events-none opacity-50' : ''
+                          }`}
+                        >
+                          <Download className="h-4 w-4" />
+                          {isBusy
+                            ? 'Releasing…'
+                            : status === 'completed'
+                              ? 'Download Document'
+                              : 'Download Copy'}
+                        </a>
+
+                        {readerUrl && (
+                          <a
+                            href={readerUrl}
+                            onClick={(e) => handleOpenReaderClick(e, item, readerUrl)}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-sm font-medium text-indigo-900 hover:bg-indigo-100"
+                          >
+                            <BookOpen className="h-4 w-4" />
+                            Flipbook Reader{readerSlug ? ` · ${readerSlug}` : ''}
+                          </a>
+                        )}
+                      </div>
 
                       {item.transaction?.invoice_reference && (
                         <span className="text-xs text-slate-600">
@@ -255,14 +430,14 @@ export default function DownloadsManagerPage({
       </div>
 
       <div className="space-y-3">
-        <h2 className="text-lg font-medium">Receipts Without a Linked Download Job</h2>
+        <h2 className="text-lg font-medium text-slate-900">Receipts Without a Linked Download Job</h2>
 
         {unlinkedInvoices.length === 0 ? (
           <div className="rounded-xl border border-dashed p-4 text-sm text-slate-600">
             All paid Yoco receipts are linked to download jobs.
           </div>
         ) : (
-          <div className="divide-y rounded-xl border">
+          <div className="divide-y rounded-xl border bg-white">
             {unlinkedInvoices.map((inv) => {
               const isLinking = linkingRef === inv.invoice_reference;
               return (
@@ -271,7 +446,9 @@ export default function DownloadsManagerPage({
                   className="flex flex-wrap items-center justify-between gap-4 p-4"
                 >
                   <div>
-                    <p className="font-mono text-sm font-semibold">{inv.invoice_reference}</p>
+                    <p className="font-mono text-sm font-semibold text-slate-900">
+                      {inv.invoice_reference}
+                    </p>
                     <p className="text-xs text-slate-600">
                       {inv.plan_name} · {formatZar(inv.amount_cents, inv.currency)} · {inv.status} · Issued{' '}
                       {formatSast(inv.issued_at)}

@@ -90,6 +90,35 @@ async function tryOptionalJwtPayload(c, requireJwtPayload) {
   }
 }
 
+export async function markFlipbookPublished(
+  client,
+  { flipbookId, paymentRef = null, invoiceId = null }
+) {
+  if (invoiceId) {
+    await client.query(
+      `UPDATE flipbook_invoices
+       SET status = 'paid',
+           provider_ref = COALESCE($2, provider_ref),
+           paid_at = COALESCE(paid_at, NOW())
+       WHERE id = $1`,
+      [invoiceId, paymentRef]
+    );
+  }
+
+  const res = await client.query(
+    `UPDATE flipbooks
+     SET status = 'published',
+         payment_ref = COALESCE($2, payment_ref),
+         paid_at = COALESCE(paid_at, NOW()),
+         published_at = COALESCE(published_at, NOW())
+     WHERE id = $1
+     RETURNING id, slug, title, status, paid_at, published_at`,
+    [flipbookId, paymentRef || invoiceId || 'redeemed']
+  );
+
+  return res.rows[0] || null;
+}
+
 export function sanitizeHotspots(input) {
   if (!Array.isArray(input)) return [];
   return input
@@ -219,9 +248,10 @@ export function createFlipbookRoutes({ getDb, requireJwtPayload, isActiveProUser
 
     let client;
     try {
-      const isPro = typeof isActiveProUser === 'function'
-        ? await isActiveProUser(c.env, payload.userId)
-        : false;
+      const isPro =
+        typeof isActiveProUser === 'function'
+          ? await isActiveProUser(c.env, payload.userId)
+          : false;
       client = await getDb(c.env);
 
       await bucket.put(r2Key, pdfBytes, {
@@ -346,7 +376,6 @@ export function createFlipbookRoutes({ getDb, requireJwtPayload, isActiveProUser
         [invoiceId, fb.id, payload.userId, amount, currency]
       );
 
-      // Wire this checkoutUrl/reference into your Ozow/Netcash/Paystack session builder
       return c.json({
         invoiceId,
         flipbookId: fb.id,
@@ -364,6 +393,87 @@ export function createFlipbookRoutes({ getDb, requireJwtPayload, isActiveProUser
       if (client) await client.end().catch(() => {});
     }
   });
+
+  // Shared handler: mark flipbook published upon entitlement redemption
+  async function handleRedeemEntitlement(c, explicitFlipbookId = '') {
+    const { payload, errorResponse } = await requireJwtPayload(c, c.env);
+    if (errorResponse) return errorResponse;
+
+    let body = {};
+    try {
+      body = await c.req.json();
+    } catch {
+      body = {};
+    }
+
+    const flipbookId = String(
+      explicitFlipbookId || body?.flipbookId || body?.jobId || body?.artifactId || ''
+    ).trim();
+    const invoiceId = String(body?.invoiceId || '').trim() || null;
+    const invoiceReference =
+      String(body?.invoiceReference || body?.reference || '').trim() || null;
+
+    if (!flipbookId) {
+      return c.json({ error: 'Missing flipbookId or jobId.' }, 400);
+    }
+
+    let client;
+    try {
+      client = await getDb(c.env);
+      const fbRes = await client.query(
+        `SELECT id, owner_user_id, slug, status, paid_at
+         FROM flipbooks
+         WHERE id = $1
+         LIMIT 1`,
+        [flipbookId]
+      );
+      if (fbRes.rows.length === 0) {
+        return c.json({ error: 'Flipbook not found.' }, 404);
+      }
+
+      const fb = fbRes.rows[0];
+      if (String(fb.owner_user_id) !== String(payload.userId)) {
+        return c.json({ error: 'Forbidden.' }, 403);
+      }
+
+      await client.query('BEGIN');
+      const updated = await markFlipbookPublished(client, {
+        flipbookId: fb.id,
+        paymentRef: invoiceReference || invoiceId || `redeem_${payload.userId}`,
+        invoiceId,
+      });
+      await client.query('COMMIT');
+
+      const appBase = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
+      const redemptionToken = `fb_red_${crypto.randomUUID().replace(/-/g, '')}`;
+
+      return c.json(
+        {
+          ok: true,
+          jobId: updated.id,
+          flipbookId: updated.id,
+          slug: updated.slug,
+          status: updated.status,
+          invoiceReference: invoiceReference || invoiceId || null,
+          redemptionToken,
+          url: `${appBase}/flipbook/${encodeURIComponent(updated.slug)}`,
+          publishedAt: updated.published_at,
+        },
+        200
+      );
+    } catch (err) {
+      if (client) await client.query('ROLLBACK').catch(() => {});
+      console.error('Flipbook redeem error:', err);
+      return c.json({ error: 'Failed to redeem flipbook entitlement.' }, 500);
+    } finally {
+      if (client) await client.end().catch(() => {});
+    }
+  }
+
+  routes.post('/api/flipbooks/redeem', (c) => handleRedeemEntitlement(c));
+  routes.post('/api/flipbooks/:id/redeem', (c) =>
+    handleRedeemEntitlement(c, c.req.param('id'))
+  );
 
   // POST /api/flipbooks/webhook — idempotent payment confirmation to publish
   routes.post('/api/flipbooks/webhook', async (c) => {
@@ -407,27 +517,22 @@ export function createFlipbookRoutes({ getDb, requireJwtPayload, isActiveProUser
       }
 
       const inv = invRes.rows[0];
-      await client.query(
-        `UPDATE flipbook_invoices
-         SET status = 'paid',
-             provider_ref = COALESCE($2, provider_ref),
-             paid_at = COALESCE(paid_at, NOW())
-         WHERE id = $1`,
-        [inv.id, providerRef]
-      );
-
-      await client.query(
-        `UPDATE flipbooks
-         SET status = 'published',
-             payment_ref = COALESCE($2, payment_ref),
-             paid_at = COALESCE(paid_at, NOW()),
-             published_at = COALESCE(published_at, NOW())
-         WHERE id = $1`,
-        [inv.flipbook_id, providerRef || inv.id]
-      );
+      const updated = await markFlipbookPublished(client, {
+        flipbookId: inv.flipbook_id,
+        paymentRef: providerRef || inv.id,
+        invoiceId: inv.id,
+      });
 
       await client.query('COMMIT');
-      return c.json({ ok: true, invoiceId: inv.id, flipbookId: inv.flipbook_id }, 200);
+      return c.json(
+        {
+          ok: true,
+          invoiceId: inv.id,
+          flipbookId: inv.flipbook_id,
+          status: updated?.status || 'published',
+        },
+        200
+      );
     } catch (err) {
       if (client) await client.query('ROLLBACK').catch(() => {});
       console.error('Flipbook webhook error:', err);
@@ -474,6 +579,7 @@ export function createFlipbookRoutes({ getDb, requireJwtPayload, isActiveProUser
       }
 
       const apiBase = (c.env.API_BASE_URL || 'https://api.inkpdf.co').replace(/\/+$/, '');
+      const appBase = (c.env.APP_BASE_URL || 'https://inkpdf.co').replace(/\/+$/, '');
       if (row.status === 'published') {
         c.header('Cache-Control', 'public, max-age=60, s-maxage=300');
       } else {
@@ -493,6 +599,7 @@ export function createFlipbookRoutes({ getDb, requireJwtPayload, isActiveProUser
           currency: row.currency || ITEMIZED_CURRENCY,
           hotspots: sanitizeHotspots(row.hotspots_json),
           pdfUrl: `${apiBase}/api/flipbooks/${encodeURIComponent(row.slug)}/pdf`,
+          url: row.status === 'published' ? `${appBase}/flipbook/${encodeURIComponent(row.slug)}` : null,
           publishedAt: row.published_at,
         },
         200
