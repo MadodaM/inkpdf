@@ -47,6 +47,13 @@ const CHECKOUT_CORRELATION_KEY = 'inkpdf_checkout_correlation';
 const PENDING_JOB_STORAGE_KEY = 'inkpdf_pending_job_id';
 const LAST_INVOICE_REF_KEY = 'inkpdf_last_invoice_ref';
 
+const HIGHLIGHT_CAROUSEL_SLIDES = [
+  { id: 'slide-wasm', label: '1. Local WASM Tools' },
+  { id: 'slide-ect', label: '2. ECT Act Envelopes' },
+  { id: 'slide-payg', label: '3. Pay-As-You-Go (R19.99)' },
+  { id: 'slide-pro', label: '4. InkPDF Pro (R150/mo)' },
+];
+
 function safeReadSessionJson(key) {
   if (typeof window === 'undefined') return null;
   try {
@@ -358,7 +365,9 @@ export default function App() {
   const pendingTabRef = useRef('viewer');
   const pendingPaymentSyncRef = useRef(null);
   const toolsMenuRef = useRef(null);
+  const carouselTrackRef = useRef(null);
   const [toolsMenuOpen, setToolsMenuOpen] = useState(false);
+  const [activeSlideId, setActiveSlideId] = useState('slide-wasm');
 
   const [quota, setQuota] = useState({
     loading: false,
@@ -370,6 +379,29 @@ export default function App() {
   const scrollToWorkspace = useCallback(() => {
     const el = document.getElementById('pdf-workspace');
     if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
+
+  const handleCarouselIndicatorClick = useCallback((event, slideId) => {
+    setActiveSlideId(slideId);
+    const track = carouselTrackRef.current;
+    const slideEl = document.getElementById(slideId);
+    if (!track || !slideEl) return;
+
+    event.preventDefault();
+    const targetLeft =
+      slideEl.offsetLeft - track.offsetLeft - (track.clientWidth - slideEl.clientWidth) / 2;
+    track.scrollTo({
+      left: Math.max(0, targetLeft),
+      behavior: 'smooth',
+    });
+    slideEl.scrollIntoView({ behavior: 'smooth', block: 'nearest', inline: 'center' });
+    const sectionEl = document.getElementById('highlights-carousel');
+    if (sectionEl) {
+      sectionEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    if (window.location.hash !== `#${slideId}`) {
+      window.history.replaceState(null, '', `#${slideId}`);
+    }
   }, []);
 
   const navigateTab = useCallback((nextTab, nextMode = null) => {
@@ -1112,149 +1144,194 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Above-the-Fold Dual Value Proposition */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-6 border-t border-slate-100">
-                    {/* Local WASM Pillar */}
-                    <div className="p-5 rounded-xl bg-emerald-50/40 border border-emerald-200 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="inline-flex items-center gap-2 text-emerald-800 font-bold text-sm">
-                          <Lock className="w-4 h-4 text-emerald-600" />
-                          <span>POPIA-Safe Local WASM Tools</span>
-                        </div>
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-white text-emerald-700 border border-emerald-200 font-semibold">
-                          Zero File Upload
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        View, sign, merge, split, compress, convert, and OCR PDFs directly inside your browser
-                        using WebAssembly. Document bytes never leave your device for local tools.
-                      </p>
-                      <ul className="space-y-1.5 text-xs text-slate-700">
-                        <li className="flex items-center gap-2">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                          <span>Client-side processing with instant downloads</span>
-                        </li>
-                        <li className="flex items-center gap-2">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                          <span>No server-side PDF copy retained for local tools</span>
-                        </li>
-                      </ul>
+                  {/* Highlighted Carousel: Value Propositions & Pricing */}
+                  <div
+                    id="highlights-carousel"
+                    className="pt-6 border-t border-slate-100 space-y-4 scroll-mt-20"
+                  >
+                    <div
+                      className="flex flex-wrap items-center justify-center gap-2"
+                      role="tablist"
+                      aria-label="InkPDF highlights carousel"
+                    >
+                      {HIGHLIGHT_CAROUSEL_SLIDES.map((tab) => {
+                        const isActive = activeSlideId === tab.id;
+                        return (
+                          <a
+                            key={tab.id}
+                            href={`#${tab.id}`}
+                            aria-selected={isActive}
+                            onClick={(e) => handleCarouselIndicatorClick(e, tab.id)}
+                            className={`inline-flex items-center px-3 py-1.5 rounded-full text-xs font-semibold border transition ${
+                              isActive
+                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                                : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-indigo-50 hover:text-indigo-700 hover:border-indigo-300'
+                            }`}
+                          >
+                            {tab.label}
+                          </a>
+                        );
+                      })}
                     </div>
 
-                    {/* ECT Act Multi-Signer Pillar */}
-                    <div className="p-5 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-3">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="inline-flex items-center gap-2 text-indigo-900 font-bold text-sm">
-                          <FileSignature className="w-4 h-4 text-indigo-600" />
-                          <span>ECT Act Multi-Signer Envelopes</span>
-                        </div>
-                        <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-600 text-white font-semibold">
-                          Quota • 1/50 mo
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        Route contracts to multiple signatories via cloud-secured envelopes with WhatsApp &amp;
-                        email dispatch, excluded from R19.99 per-download billing.
-                      </p>
-                      <ul className="space-y-1.5 text-xs text-slate-700">
-                        <li className="flex items-center gap-2">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                          <span><strong>Free: 1 envelope/mo</strong> • <strong>Pro: 50 envelopes/mo</strong></span>
-                        </li>
-                        <li className="flex items-center gap-2">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                          <span>SHA-256 document digests &amp; SAST (UTC+2) timestamps</span>
-                        </li>
-                        <li className="flex items-center gap-2">
-                          <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                          <span>IP &amp; country audit trail for ECT Act s 13(3) integrity</span>
-                        </li>
-                      </ul>
-                    </div>
-                  </div>
-
-                  {/* Pricing Comparison: Pay-Per-Download vs Pro (R150/month ZAR) */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-2">
-                    <div className="p-5 rounded-xl bg-[#fdfbf7] border border-slate-200 flex flex-col justify-between gap-4">
-                      <div className="space-y-3">
-                        <div className="flex items-baseline justify-between">
-                          <h2 className="font-bold text-base text-slate-900">Itemised Pay-As-You-Go</h2>
-                          <span className="text-lg font-bold text-slate-900">
-                            R19.99 <span className="text-xs font-normal text-slate-500">/ download</span>
+                    <div
+                      ref={carouselTrackRef}
+                      className="flex gap-4 overflow-x-auto snap-x snap-mandatory scroll-smooth pb-2"
+                      style={{ scrollbarWidth: 'thin' }}
+                    >
+                      {/* Slide 1: Local WASM Pillar */}
+                      <div
+                        id="slide-wasm"
+                        className="snap-center shrink-0 w-full md:w-[82%] p-5 rounded-xl bg-emerald-50/40 border border-emerald-200 space-y-3 scroll-mt-24"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="inline-flex items-center gap-2 text-emerald-800 font-bold text-sm">
+                            <Lock className="w-4 h-4 text-emerald-600" />
+                            <span>POPIA-Safe Local WASM Tools</span>
+                          </div>
+                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-white text-emerald-700 border border-emerald-200 font-semibold">
+                            Zero File Upload
                           </span>
                         </div>
-                        <p className="text-xs text-slate-600">
-                          No free daily ops allowance; pay per non-envelope PDF tool download with VAT receipt.
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          View, sign, merge, split, compress, convert, and OCR PDFs directly inside your browser
+                          using WebAssembly. Document bytes never leave your device for local tools.
                         </p>
                         <ul className="space-y-1.5 text-xs text-slate-700">
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span><strong>R19.99 ZAR</strong> per download on Sign, Merge, Split, Compress &amp; Convert</span>
+                            <span>Client-side processing with instant downloads</span>
                           </li>
                           <li className="flex items-center gap-2">
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span><strong>1 envelope/month</strong> quota included (no per-download fee)</span>
-                          </li>
-                          <li className="flex items-center gap-2">
-                            <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                            <span>100% local WASM processing (zero file upload)</span>
+                            <span>No server-side PDF copy retained for local tools</span>
                           </li>
                         </ul>
                       </div>
-                      <button
-                        type="button"
-                        onClick={scrollToWorkspace}
-                        className="w-full py-2.5 px-4 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-semibold rounded-lg text-xs transition"
-                      >
-                        Open Tools
-                      </button>
-                    </div>
 
-                    <div className="p-5 rounded-xl bg-white border-2 border-indigo-500 shadow-sm flex flex-col justify-between gap-4">
-                      <div className="space-y-3">
-                        <div className="flex items-baseline justify-between">
-                          <div className="flex items-center gap-2">
-                            <h2 className="font-bold text-base text-indigo-900">InkPDF Pro</h2>
-                            <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
-                              Best for Business
+                      {/* Slide 2: ECT Act Multi-Signer Pillar */}
+                      <div
+                        id="slide-ect"
+                        className="snap-center shrink-0 w-full md:w-[82%] p-5 rounded-xl bg-indigo-50/50 border border-indigo-200 space-y-3 scroll-mt-24"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="inline-flex items-center gap-2 text-indigo-900 font-bold text-sm">
+                            <FileSignature className="w-4 h-4 text-indigo-600" />
+                            <span>ECT Act Multi-Signer Envelopes</span>
+                          </div>
+                          <span className="text-[11px] px-2 py-0.5 rounded-full bg-indigo-600 text-white font-semibold">
+                            Quota • 1/50 mo
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-600 leading-relaxed">
+                          Route contracts to multiple signatories via cloud-secured envelopes with WhatsApp &amp;
+                          email dispatch, excluded from R19.99 per-download billing.
+                        </p>
+                        <ul className="space-y-1.5 text-xs text-slate-700">
+                          <li className="flex items-center gap-2">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                            <span><strong>Free: 1 envelope/mo</strong> • <strong>Pro: 50 envelopes/mo</strong></span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                            <span>SHA-256 document digests &amp; SAST (UTC+2) timestamps</span>
+                          </li>
+                          <li className="flex items-center gap-2">
+                            <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                            <span>IP &amp; country audit trail for ECT Act s 13(3) integrity</span>
+                          </li>
+                        </ul>
+                      </div>
+
+                      {/* Slide 3: Itemised Pay-As-You-Go */}
+                      <div
+                        id="slide-payg"
+                        className="snap-center shrink-0 w-full md:w-[82%] p-5 rounded-xl bg-[#fdfbf7] border border-slate-200 flex flex-col justify-between gap-4 scroll-mt-24"
+                      >
+                        <div className="space-y-3">
+                          <div className="flex items-baseline justify-between">
+                            <h2 className="font-bold text-base text-slate-900">Itemised Pay-As-You-Go</h2>
+                            <span className="text-lg font-bold text-slate-900">
+                              R19.99 <span className="text-xs font-normal text-slate-500">/ download</span>
                             </span>
                           </div>
-                          <span className="text-lg font-bold text-indigo-600">
-                            R150.00 <span className="text-xs font-normal text-slate-500">ZAR/mo</span>
-                          </span>
+                          <p className="text-xs text-slate-600">
+                            No free daily ops allowance; pay per non-envelope PDF tool download with VAT receipt.
+                          </p>
+                          <ul className="space-y-1.5 text-xs text-slate-700">
+                            <li className="flex items-center gap-2">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                              <span><strong>R19.99 ZAR</strong> per download on Sign, Merge, Split, Compress &amp; Convert</span>
+                            </li>
+                            <li className="flex items-center gap-2">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                              <span><strong>1 envelope/month</strong> quota included (no per-download fee)</span>
+                            </li>
+                            <li className="flex items-center gap-2">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                              <span>100% local WASM processing (zero file upload)</span>
+                            </li>
+                          </ul>
                         </div>
-                        <p className="text-xs text-slate-600">
-                          Unlimited local power tools plus cloud-routed ECT Act multi-signer workflows.
-                        </p>
-                        <ul className="space-y-1.5 text-xs text-slate-700">
-                          <li className="flex items-center gap-2">
-                            <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                            <span><strong>Unlimited</strong> PDF tool downloads (no R19.99 per-download charge)</span>
-                          </li>
-                          <li className="flex items-center gap-2">
-                            <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                            <span>Full access: <strong>Merge, Split &amp; Extract, Compress</strong></span>
-                          </li>
-                          <li className="flex items-center gap-2">
-                            <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                            <span><strong>50 ECT Act Multi-Signer Envelopes/month</strong> with WhatsApp dispatch</span>
-                          </li>
-                          <li className="flex items-center gap-2">
-                            <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
-                            <span>Ad-free workspace • VAT-compliant ZAR receipts • Cancel anytime</span>
-                          </li>
-                        </ul>
-                      </div>
-                      {!isPro && (
                         <button
                           type="button"
-                          onClick={() => navigateTab('billing')}
-                          className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg text-xs transition shadow-sm inline-flex items-center justify-center gap-1.5"
+                          onClick={scrollToWorkspace}
+                          className="w-full py-2.5 px-4 bg-white hover:bg-slate-50 text-slate-700 border border-slate-200 font-semibold rounded-lg text-xs transition"
                         >
-                          <Sparkles className="w-3.5 h-3.5" />
-                          <span>Upgrade to Pro — R150/mo</span>
+                          Open Tools
                         </button>
-                      )}
+                      </div>
+
+                      {/* Slide 4: InkPDF Pro */}
+                      <div
+                        id="slide-pro"
+                        className="snap-center shrink-0 w-full md:w-[82%] p-5 rounded-xl bg-white border-2 border-indigo-500 shadow-sm flex flex-col justify-between gap-4 scroll-mt-24"
+                      >
+                        <div className="space-y-3">
+                          <div className="flex items-baseline justify-between">
+                            <div className="flex items-center gap-2">
+                              <h2 className="font-bold text-base text-indigo-900">InkPDF Pro</h2>
+                              <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
+                                Best for Business
+                              </span>
+                            </div>
+                            <span className="text-lg font-bold text-indigo-600">
+                              R150.00 <span className="text-xs font-normal text-slate-500">ZAR/mo</span>
+                            </span>
+                          </div>
+                          <p className="text-xs text-slate-600">
+                            Unlimited local power tools plus cloud-routed ECT Act multi-signer workflows.
+                          </p>
+                          <ul className="space-y-1.5 text-xs text-slate-700">
+                            <li className="flex items-center gap-2">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                              <span><strong>Unlimited</strong> PDF tool downloads (no R19.99 per-download charge)</span>
+                            </li>
+                            <li className="flex items-center gap-2">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                              <span>Full access: <strong>Merge, Split &amp; Extract, Compress</strong></span>
+                            </li>
+                            <li className="flex items-center gap-2">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                              <span><strong>50 ECT Act Multi-Signer Envelopes/month</strong> with WhatsApp dispatch</span>
+                            </li>
+                            <li className="flex items-center gap-2">
+                              <CheckCircle2 className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                              <span>Ad-free workspace • VAT-compliant ZAR receipts • Cancel anytime</span>
+                            </li>
+                          </ul>
+                        </div>
+                        {!isPro && (
+                          <button
+                            type="button"
+                            onClick={() => navigateTab('billing')}
+                            className="w-full py-2.5 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-lg text-xs transition shadow-sm inline-flex items-center justify-center gap-1.5"
+                          >
+                            <Sparkles className="w-3.5 h-3.5" />
+                            <span>Upgrade to Pro — R150/mo</span>
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </div>
 
