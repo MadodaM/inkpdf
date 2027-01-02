@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   BookOpen,
   Link2,
@@ -9,7 +9,12 @@ import {
   Check,
   CreditCard,
   Eye,
+  Trash2,
 } from 'lucide-react';
+import { GlobalWorkerOptions, getDocument } from 'pdfjs-dist';
+import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+
+GlobalWorkerOptions.workerSrc = workerUrl;
 
 const API_BASE_URL =
   import.meta.env.VITE_API_BASE_URL ||
@@ -18,6 +23,43 @@ const API_BASE_URL =
 
 const ITEMIZED_PRICE = 19.99;
 const ITEMIZED_CURRENCY = 'ZAR';
+
+function PdfPageCanvas({ pdfDoc, pageNumber }) {
+  const canvasRef = useRef(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    let renderTask = null;
+
+    async function renderPage() {
+      if (!pdfDoc || !canvasRef.current) return;
+      const page = await pdfDoc.getPage(pageNumber);
+      if (cancelled) return;
+
+      const viewport = page.getViewport({ scale: 1.25 });
+      const canvas = canvasRef.current;
+      const ctx = canvas.getContext('2d');
+      canvas.width = Math.floor(viewport.width);
+      canvas.height = Math.floor(viewport.height);
+
+      renderTask = page.render({ canvasContext: ctx, viewport });
+      await renderTask.promise.catch(() => {});
+    }
+
+    renderPage();
+    return () => {
+      cancelled = true;
+      renderTask?.cancel?.();
+    };
+  }, [pdfDoc, pageNumber]);
+
+  return (
+    <canvas
+      ref={canvasRef}
+      className="w-full h-auto max-h-[380px] object-contain rounded-lg bg-white shadow-2xs"
+    />
+  );
+}
 
 export default function FlipbookStudio({
   user,
@@ -35,6 +77,10 @@ export default function FlipbookStudio({
   const [hotspots, setHotspots] = useState([]);
   const [draftLink, setDraftLink] = useState({ label: '', url: '', mediaType: 'link' });
 
+  const [pdfDoc, setPdfDoc] = useState(null);
+  const [numPages, setNumPages] = useState(1);
+  const [pdfLoading, setPdfLoading] = useState(false);
+
   const [publishing, setPublishing] = useState(false);
   const [checkingOut, setCheckingOut] = useState(false);
   const [publication, setPublication] = useState(null);
@@ -47,6 +93,53 @@ export default function FlipbookStudio({
   const effectiveFile = file || initialFile;
   const requiresPayment =
     publication?.status === 'preview' || Boolean(publication?.requiresPayment);
+
+  useEffect(() => {
+    let cancelled = false;
+    let task = null;
+
+    async function loadLocalPdf() {
+      if (!effectiveFile) {
+        setPdfDoc(null);
+        setNumPages(1);
+        setActivePage(1);
+        return;
+      }
+      setPdfLoading(true);
+      try {
+        const bytes = new Uint8Array(await effectiveFile.arrayBuffer());
+        task = getDocument({ data: bytes });
+        const doc = await task.promise;
+        if (!cancelled) {
+          const total = Math.max(1, doc.numPages || 1);
+          setPdfDoc(doc);
+          setNumPages(total);
+          setActivePage((p) => Math.min(Math.max(1, p), total));
+        }
+      } catch {
+        if (!cancelled) {
+          setPdfDoc(null);
+          setNumPages(1);
+        }
+      } finally {
+        if (!cancelled) setPdfLoading(false);
+      }
+    }
+
+    loadLocalPdf();
+    return () => {
+      cancelled = true;
+      task?.destroy?.();
+    };
+  }, [effectiveFile]);
+
+  const visiblePages = useMemo(
+    () =>
+      layoutMode === 'spread'
+        ? [activePage, activePage + 1].filter((p) => p <= numPages)
+        : [activePage],
+    [layoutMode, activePage, numPages]
+  );
 
   const pageHotspots = useMemo(
     () => hotspots.filter((h) => h.page === activePage),
@@ -79,13 +172,18 @@ export default function FlipbookStudio({
         label: draftLink.label.trim() || 'Open link',
         url: draftLink.url.trim(),
         mediaType: draftLink.mediaType,
+        // Normalized 0-100 coordinates for responsive overlays
         x: 15,
-        y: 20 + prev.length * 8,
+        y: Math.min(82, 20 + prev.length * 8),
         w: 32,
         h: 8,
       },
     ]);
     setDraftLink({ label: '', url: '', mediaType: 'link' });
+  };
+
+  const removeHotspot = (id) => {
+    setHotspots((prev) => prev.filter((h) => h.id !== id));
   };
 
   const handlePublish = async () => {
@@ -397,16 +495,22 @@ export default function FlipbookStudio({
             <div className="flex items-center gap-2 text-xs">
               <button
                 type="button"
-                onClick={() => setActivePage((p) => Math.max(1, p - 1))}
-                className="px-2.5 py-1 rounded border border-slate-200 bg-white"
+                disabled={activePage <= 1}
+                onClick={() => setActivePage((p) => Math.max(1, p - (layoutMode === 'spread' ? 2 : 1)))}
+                className="px-2.5 py-1 rounded border border-slate-200 bg-white disabled:opacity-40"
               >
                 Prev
               </button>
-              <span className="font-semibold text-slate-700">Page {activePage}</span>
+              <span className="font-semibold text-slate-700">
+                Page {visiblePages.join('–')} of {numPages}
+              </span>
               <button
                 type="button"
-                onClick={() => setActivePage((p) => p + 1)}
-                className="px-2.5 py-1 rounded border border-slate-200 bg-white"
+                disabled={activePage >= numPages}
+                onClick={() =>
+                  setActivePage((p) => Math.min(numPages, p + (layoutMode === 'spread' ? 2 : 1)))
+                }
+                className="px-2.5 py-1 rounded border border-slate-200 bg-white disabled:opacity-40"
               >
                 Next
               </button>
@@ -414,7 +518,7 @@ export default function FlipbookStudio({
           </div>
 
           <div
-            className="relative min-h-[300px] rounded-2xl border-2 p-6 flex flex-col justify-between bg-slate-50"
+            className="relative min-h-[300px] rounded-2xl border-2 p-5 flex flex-col justify-between bg-slate-50 gap-4"
             style={{ borderColor: brandColor }}
           >
             <div className="flex items-center justify-between text-xs text-slate-500">
@@ -431,29 +535,71 @@ export default function FlipbookStudio({
               </div>
             </div>
 
-            <div className="my-6 space-y-2">
-              {pageHotspots.length === 0 ? (
-                <p className="text-xs text-slate-500 text-center">
-                  Mount your `pdfjs-dist` canvas here; hotspots placed on page {activePage} appear below.
-                </p>
-              ) : (
-                <div className="flex flex-wrap gap-2 justify-center">
-                  {pageHotspots.map((h) => (
-                    <span
-                      key={h.id}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold bg-white border border-slate-200 shadow-2xs"
-                    >
-                      {h.mediaType === 'link' ? (
-                        <Link2 className="w-3.5 h-3.5 text-indigo-600" />
-                      ) : (
-                        <PlaySquare className="w-3.5 h-3.5 text-indigo-600" />
-                      )}
-                      {h.label}
+            <div
+              className={`relative grid gap-3 ${
+                visiblePages.length > 1 ? 'grid-cols-1 md:grid-cols-2' : 'grid-cols-1'
+              }`}
+            >
+              {visiblePages.map((p) => (
+                <div
+                  key={p}
+                  className="relative rounded-xl border border-slate-200 bg-white p-2 overflow-hidden flex items-center justify-center min-h-[240px]"
+                >
+                  {pdfLoading ? (
+                    <span className="text-xs text-slate-400">Rendering page {p}...</span>
+                  ) : pdfDoc ? (
+                    <PdfPageCanvas pdfDoc={pdfDoc} pageNumber={p} />
+                  ) : (
+                    <span className="text-xs text-slate-400">
+                      Select a PDF to render page {p}
                     </span>
-                  ))}
+                  )}
+
+                  {hotspots
+                    .filter((h) => h.page === p)
+                    .map((h) => (
+                      <div
+                        key={h.id}
+                        style={{
+                          left: `${h.x}%`,
+                          top: `${h.y}%`,
+                          width: `${h.w}%`,
+                          height: `${h.h}%`,
+                        }}
+                        className="absolute rounded border border-indigo-500/80 bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-950 truncate pointer-events-none"
+                      >
+                        {h.label}
+                      </div>
+                    ))}
                 </div>
-              )}
+              ))}
             </div>
+
+            {pageHotspots.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {pageHotspots.map((h) => (
+                  <span
+                    key={h.id}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-white border border-slate-200 shadow-2xs"
+                  >
+                    {h.mediaType === 'link' ? (
+                      <Link2 className="w-3.5 h-3.5 text-indigo-600" />
+                    ) : (
+                      <PlaySquare className="w-3.5 h-3.5 text-indigo-600" />
+                    )}
+                    {h.label}
+                    <button
+                      type="button"
+                      onClick={() => removeHotspot(h.id)}
+                      aria-label={`Remove ${h.label}`}
+                      className="text-slate-400 hover:text-rose-600"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            )}
 
             <div className="text-[11px] text-slate-400 flex items-center justify-between gap-2">
               <span>{hotspots.length} total interactive overlay(s)</span>
