@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect, useRef } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   BookOpen,
   Link2,
@@ -13,16 +13,63 @@ import {
 } from 'lucide-react';
 import { GlobalWorkerOptions, getDocument } from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import ItemisedDownloadModal from './ItemisedDownloadModal.jsx';
 
 GlobalWorkerOptions.workerSrc = workerUrl;
 
-const API_BASE_URL =
+const API_BASE_URL = (
   import.meta.env.VITE_API_BASE_URL ||
   import.meta.env.VITE_API_URL ||
-  'https://api.inkpdf.co';
+  'https://api.inkpdf.co'
+)
+  .trim()
+  .replace(/\/+$/, '');
 
 const ITEMIZED_PRICE = 19.99;
 const ITEMIZED_CURRENCY = 'ZAR';
+const OPERATION = 'flipbook';
+const PENDING_ITEMISED_KEY = `inkpdf_pending_itemised_job_${OPERATION}`;
+const REDEMPTION_TOKEN_KEY = `inkpdf_itemised_redemption_token_${OPERATION}`;
+const CHECKOUT_CORRELATION_KEY = 'inkpdf_checkout_correlation';
+const LAST_INVOICE_REF_KEY = 'inkpdf_last_invoice_ref';
+
+function resolveAuthToken(explicitToken) {
+  if (explicitToken) return String(explicitToken);
+  if (typeof window === 'undefined') return '';
+  for (const key of ['inkpdf_token', 'auth_token', 'token', 'access_token']) {
+    const val = window.localStorage?.getItem(key);
+    if (val) return val;
+  }
+  return '';
+}
+
+function readSessionJson(key) {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage?.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeSessionJson(key, value) {
+  if (typeof window === 'undefined') return;
+  try {
+    window.sessionStorage?.setItem(key, JSON.stringify(value));
+  } catch {
+    // ignore
+  }
+}
+
+async function computeSha256Hex(file) {
+  if (!file || typeof crypto === 'undefined' || !crypto.subtle) return '';
+  const buffer = await file.arrayBuffer();
+  const digest = await crypto.subtle.digest('SHA-256', buffer);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+}
 
 function PdfPageCanvas({ pdfDoc, pageNumber }) {
   const canvasRef = useRef(null);
@@ -64,10 +111,13 @@ function PdfPageCanvas({ pdfDoc, pageNumber }) {
 export default function FlipbookStudio({
   user,
   isPro,
-  authToken,
+  authToken: propAuthToken = '',
   initialFile,
   onRequireAuth,
+  onOpenProCheckout,
 }) {
+  const authToken = resolveAuthToken(propAuthToken);
+
   const [file, setFile] = useState(initialFile || null);
   const [title, setTitle] = useState('');
   const [slug, setSlug] = useState('');
@@ -82,13 +132,29 @@ export default function FlipbookStudio({
   const [pdfLoading, setPdfLoading] = useState(false);
 
   const [publishing, setPublishing] = useState(false);
-  const [checkingOut, setCheckingOut] = useState(false);
   const [publication, setPublication] = useState(null);
-  const [checkoutInfo, setCheckoutInfo] = useState(null);
   const [publishedUrl, setPublishedUrl] = useState('');
+  const [invoiceRef, setInvoiceRef] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return window.sessionStorage?.getItem(LAST_INVOICE_REF_KEY) || '';
+  });
+  const [redemptionToken, setRedemptionToken] = useState(() => {
+    if (typeof window === 'undefined') return '';
+    return window.sessionStorage?.getItem(REDEMPTION_TOKEN_KEY) || '';
+  });
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState('');
   const [analytics, setAnalytics] = useState(null);
+  const [itemisedModal, setItemisedModal] = useState({
+    open: false,
+    operation: OPERATION,
+    artifactId: null,
+    fileName: 'Flipbook.pdf',
+    outputBytes: 0,
+    sha256: '',
+  });
+
+  const retryGuardRef = useRef(false);
 
   const effectiveFile = file || initialFile;
   const requiresPayment =
@@ -146,20 +212,181 @@ export default function FlipbookStudio({
     [hotspots, activePage]
   );
 
-  const loadAnalytics = async (flipbookId) => {
-    if (!flipbookId || !authToken) return;
-    const statsRes = await fetch(`${API_BASE_URL}/api/flipbooks/${flipbookId}/analytics`, {
-      headers: { Authorization: `Bearer ${authToken}` },
-    });
-    if (!statsRes.ok) return;
-    const raw = await statsRes.json().catch(() => null);
-    if (!raw) return;
-    setAnalytics({
-      views: raw.totals?.opens ?? raw.totals?.pageViews ?? raw.views ?? 0,
-      linkClicks: raw.totals?.clicks ?? raw.linkClicks ?? 0,
-      status: raw.flipbook?.status ?? raw.status,
-    });
-  };
+  const loadAnalytics = useCallback(
+    async (flipbookId) => {
+      if (!flipbookId || !authToken) return;
+      const statsRes = await fetch(`${API_BASE_URL}/api/flipbooks/${flipbookId}/analytics`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!statsRes.ok) return;
+      const raw = await statsRes.json().catch(() => null);
+      if (!raw) return;
+      setAnalytics({
+        views: raw.totals?.opens ?? raw.totals?.pageViews ?? raw.views ?? 0,
+        linkClicks: raw.totals?.clicks ?? raw.linkClicks ?? 0,
+        status: raw.flipbook?.status ?? raw.status,
+      });
+    },
+    [authToken]
+  );
+
+  const clearPendingItemisedState = useCallback(() => {
+    setRedemptionToken('');
+    try {
+      window.sessionStorage?.removeItem(REDEMPTION_TOKEN_KEY);
+      window.sessionStorage?.removeItem(PENDING_ITEMISED_KEY);
+      window.sessionStorage?.removeItem(CHECKOUT_CORRELATION_KEY);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  const finalizePaidPublish = useCallback(
+    async ({ flipbookId, flipbookSlug, nextRedemptionToken, invoiceReference }) => {
+      const targetId = flipbookId || publication?.id;
+      const targetSlug = flipbookSlug || publication?.slug || slug;
+      if (!targetId) return;
+
+      // Confirm flipbook webhook/entitlement state and load live analytics
+      const headers = authToken ? { Authorization: `Bearer ${authToken}` } : {};
+      if (targetSlug) {
+        const manifestRes = await fetch(
+          `${API_BASE_URL}/api/flipbooks/${encodeURIComponent(targetSlug)}`,
+          { headers }
+        );
+        if (manifestRes.ok) {
+          const manifest = await manifestRes.json().catch(() => ({}));
+          setPublication((prev) => ({
+            ...(prev || {}),
+            ...manifest,
+            status: manifest.status || 'published',
+            requiresPayment: Boolean(manifest.isPreview),
+          }));
+          if (!manifest.isPreview) {
+            const shareUrl =
+              manifest.url || `${window.location.origin}/flipbook/${manifest.slug || targetSlug}`;
+            setPublishedUrl(shareUrl);
+          }
+        }
+      }
+
+      if (invoiceReference) {
+        setInvoiceRef(invoiceReference);
+        try {
+          window.sessionStorage?.setItem(LAST_INVOICE_REF_KEY, invoiceReference);
+        } catch {
+          // ignore
+        }
+      }
+
+      if (nextRedemptionToken) {
+        setRedemptionToken(nextRedemptionToken);
+      }
+      clearPendingItemisedState();
+      await loadAnalytics(targetId);
+    },
+    [authToken, clearPendingItemisedState, loadAnalytics, publication?.id, publication?.slug, slug]
+  );
+
+  // Post-checkout return for R19.99 itemised flipbook publish (mirrors PdfCompressor)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const url = new URL(window.location.href);
+    const checkoutState = url.searchParams.get('checkout');
+    const paymentState = url.searchParams.get('payment');
+    const opFromQuery = url.searchParams.get('op');
+    const refFromQuery =
+      url.searchParams.get('ref') || url.searchParams.get('invoiceReference') || '';
+    const jobIdFromQuery = url.searchParams.get('jobId') || '';
+
+    const isSuccess = checkoutState === 'itemised_success' || paymentState === 'success';
+    const isCancelled = checkoutState === 'itemised_cancelled' || paymentState === 'cancelled';
+
+    if (!isSuccess && !isCancelled) return;
+    if (opFromQuery && opFromQuery !== OPERATION) return;
+
+    ['checkout', 'payment', 'op', 'ref', 'invoiceReference', 'jobId'].forEach((k) =>
+      url.searchParams.delete(k)
+    );
+    window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+
+    if (isCancelled) {
+      setError('Itemised R19.99 publish checkout was cancelled. Your preview is still ready.');
+      return;
+    }
+
+    if (retryGuardRef.current) return;
+    retryGuardRef.current = true;
+
+    const pending = readSessionJson(PENDING_ITEMISED_KEY);
+    const correlation = readSessionJson(CHECKOUT_CORRELATION_KEY);
+
+    const artifactId = pending?.artifactId || correlation?.artifactId || null;
+    const flipbookId =
+      pending?.flipbookId || correlation?.flipbookId || jobIdFromQuery || null;
+    const flipbookSlug = pending?.slug || correlation?.slug || slug || '';
+    const resolvedRef =
+      refFromQuery || pending?.invoiceReference || correlation?.invoiceReference || '';
+
+    fetch(`${API_BASE_URL}/api/downloads/redeem`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
+      },
+      body: JSON.stringify({
+        operation: OPERATION,
+        artifactId,
+        jobId: flipbookId || undefined,
+        invoiceReference: resolvedRef || undefined,
+      }),
+    })
+      .then(async (res) => {
+        const data = await res.json().catch(() => ({}));
+        if (res.status === 402) {
+          clearPendingItemisedState();
+          setItemisedModal({
+            open: true,
+            operation: OPERATION,
+            artifactId,
+            fileName: pending?.fileName || effectiveFile?.name || 'Flipbook.pdf',
+            outputBytes: pending?.outputBytes || effectiveFile?.size || 0,
+            sha256: pending?.sha256 || correlation?.sha256 || '',
+          });
+          return;
+        }
+        if (!res.ok) {
+          throw new Error(data.error || 'Could not redeem flipbook entitlement.');
+        }
+
+        const nextToken = data.redemptionToken || '';
+        if (nextToken) {
+          setRedemptionToken(nextToken);
+          try {
+            window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, nextToken);
+          } catch {
+            // ignore
+          }
+        }
+
+        await finalizePaidPublish({
+          flipbookId: data.jobId || flipbookId,
+          flipbookSlug,
+          nextRedemptionToken: nextToken,
+          invoiceReference: data.invoiceReference || resolvedRef,
+        });
+      })
+      .catch((err) => {
+        setError(err?.message || 'Unable to complete itemised flipbook publish.');
+      });
+  }, [
+    authToken,
+    clearPendingItemisedState,
+    effectiveFile?.name,
+    effectiveFile?.size,
+    finalizePaidPublish,
+    slug,
+  ]);
 
   const addHotspot = (e) => {
     e.preventDefault();
@@ -172,7 +399,6 @@ export default function FlipbookStudio({
         label: draftLink.label.trim() || 'Open link',
         url: draftLink.url.trim(),
         mediaType: draftLink.mediaType,
-        // Normalized 0-100 coordinates for responsive overlays
         x: 15,
         y: Math.min(82, 20 + prev.length * 8),
         w: 32,
@@ -188,7 +414,6 @@ export default function FlipbookStudio({
 
   const handlePublish = async () => {
     setError('');
-    setCheckoutInfo(null);
 
     if (!authToken || !user) {
       onRequireAuth?.('flipbook');
@@ -244,7 +469,7 @@ export default function FlipbookStudio({
     }
   };
 
-  const handlePayAfterPreview = async () => {
+  const openItemisedCheckout = async () => {
     setError('');
     if (!authToken || !user) {
       onRequireAuth?.('flipbook');
@@ -255,42 +480,58 @@ export default function FlipbookStudio({
       return;
     }
 
-    setCheckingOut(true);
-    try {
-      const res = await fetch(`${API_BASE_URL}/api/flipbooks/${publication.id}/checkout`, {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${authToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          billingMode: 'itemized',
-          amount: Number(publication.amount ?? ITEMIZED_PRICE),
-          currency: publication.currency || ITEMIZED_CURRENCY,
-        }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data?.error || 'Failed to initiate itemized checkout.');
+    const sha256 = effectiveFile ? await computeSha256Hex(effectiveFile) : '';
+    const outFileName = `${publication.slug || slug || 'flipbook'}.pdf`;
+    const artifactId = publication.id;
 
-      if (data.alreadyPaid || data.status === 'published') {
-        const shareUrl =
-          data.url || `${window.location.origin}/flipbook/${publication.slug}`;
-        setPublication((prev) => ({ ...prev, status: 'published', requiresPayment: false }));
-        setPublishedUrl(shareUrl);
-        await loadAnalytics(publication.id);
-        return;
-      }
+    const correlation = {
+      jobId: publication.id,
+      flipbookId: publication.id,
+      artifactId,
+      slug: publication.slug || slug,
+      fileName: outFileName,
+      sha256,
+      invoiceReference: invoiceRef || null,
+      createdAt: Date.now(),
+    };
+    writeSessionJson(CHECKOUT_CORRELATION_KEY, correlation);
 
-      setCheckoutInfo(data);
-      if (data.checkoutUrl) {
-        window.location.assign(data.checkoutUrl);
-      }
-    } catch (err) {
-      setError(err?.message || 'Unable to start R19.99 checkout.');
-    } finally {
-      setCheckingOut(false);
-    }
+    const job = {
+      operation: OPERATION,
+      artifactId,
+      flipbookId: publication.id,
+      slug: publication.slug || slug,
+      fileName: outFileName,
+      outputBytes: effectiveFile?.size || 0,
+      sha256,
+    };
+    writeSessionJson(PENDING_ITEMISED_KEY, job);
+
+    setItemisedModal({ open: true, ...job });
   };
+
+  const handleModalRedeemed = useCallback(
+    async (payload = {}) => {
+      const nextToken = payload?.redemptionToken || '';
+      if (nextToken) {
+        setRedemptionToken(nextToken);
+        try {
+          window.sessionStorage?.setItem(REDEMPTION_TOKEN_KEY, nextToken);
+        } catch {
+          // ignore
+        }
+      }
+      setItemisedModal((prev) => ({ ...prev, open: false }));
+
+      await finalizePaidPublish({
+        flipbookId: publication?.id || payload?.jobId || null,
+        flipbookSlug: publication?.slug || slug,
+        nextRedemptionToken: nextToken,
+        invoiceReference: payload?.invoiceReference || '',
+      });
+    },
+    [finalizePaidPublish, publication?.id, publication?.slug, slug]
+  );
 
   const copyShareUrl = async () => {
     if (!publishedUrl) return;
@@ -314,12 +555,12 @@ export default function FlipbookStudio({
             <span>Interactive Flipbooks &amp; Web Publications</span>
           </div>
           <p className="text-xs text-slate-600">
-            Preview your flipbook first, then pay R{ITEMIZED_PRICE.toFixed(2)} itemized only when ready to publish
-            (or publish free with Pro).
+            Preview your flipbook first, then pay R{ITEMIZED_PRICE.toFixed(2)} via Yoco itemized only when
+            ready to publish (or publish free with Pro).
           </p>
         </div>
         <span className="text-[11px] px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200 font-semibold">
-          {isPro ? 'Pro • Included' : `Itemized • R${ITEMIZED_PRICE.toFixed(2)} after preview`}
+          {isPro ? 'Pro • Included' : `Preview free • R${ITEMIZED_PRICE.toFixed(2)} / publish`}
         </span>
       </div>
 
@@ -436,30 +677,24 @@ export default function FlipbookStudio({
           {requiresPayment && (
             <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-2.5">
               <div className="text-xs font-semibold text-amber-950">
-                Preview Ready — Pay {billingCurrency} {billingAmount} to Publish
+                Preview Ready — Pay R{billingAmount} via Yoco to Publish
               </div>
               <p className="text-[11px] text-amber-800">
-                No charge has been made yet. Completing itemized checkout unlocks the public URL and live
+                No charge has been made yet. Completing the itemized modal unlocks your public URL and live
                 analytics.
               </p>
               <button
                 type="button"
-                disabled={checkingOut}
-                onClick={handlePayAfterPreview}
-                className="w-full py-2 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition disabled:opacity-60 inline-flex items-center justify-center gap-2"
+                onClick={openItemisedCheckout}
+                className="w-full py-2 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold transition inline-flex items-center justify-center gap-2"
               >
                 <CreditCard className="w-4 h-4" />
                 <span>
-                  {checkingOut
-                    ? 'Creating Invoice...'
-                    : `Pay ${billingCurrency} ${billingAmount} & Publish`}
+                  {redemptionToken
+                    ? 'Redeem & Publish Flipbook'
+                    : `Pay R${billingAmount} via Yoco & Publish`}
                 </span>
               </button>
-              {checkoutInfo?.invoiceId && !checkoutInfo?.checkoutUrl && (
-                <div className="text-[11px] text-amber-900 font-mono break-all">
-                  Invoice {checkoutInfo.invoiceId} created ({checkoutInfo.status}).
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -602,7 +837,10 @@ export default function FlipbookStudio({
             )}
 
             <div className="text-[11px] text-slate-400 flex items-center justify-between gap-2">
-              <span>{hotspots.length} total interactive overlay(s)</span>
+              <span>
+                {hotspots.length} total interactive overlay(s)
+                {invoiceRef ? ` • Invoice ${invoiceRef}` : ''}
+              </span>
               {previewHref && requiresPayment ? (
                 <a
                   href={previewHref}
@@ -614,7 +852,7 @@ export default function FlipbookStudio({
                   Open Private Preview
                 </a>
               ) : (
-                <span>POPIA opt-in publish</span>
+                <span>{billingCurrency} itemized billing</span>
               )}
             </div>
           </div>
@@ -651,6 +889,23 @@ export default function FlipbookStudio({
           )}
         </div>
       </div>
+
+      <ItemisedDownloadModal
+        isOpen={itemisedModal.open}
+        onClose={() => setItemisedModal((prev) => ({ ...prev, open: false }))}
+        operation={itemisedModal.operation}
+        artifactId={itemisedModal.artifactId}
+        fileName={itemisedModal.fileName}
+        outputBytes={itemisedModal.outputBytes}
+        sha256={itemisedModal.sha256}
+        apiBaseUrl={API_BASE_URL}
+        authToken={authToken}
+        onRedeemed={handleModalRedeemed}
+        onUpgradeToPro={() => {
+          setItemisedModal((prev) => ({ ...prev, open: false }));
+          onOpenProCheckout?.();
+        }}
+      />
     </div>
   );
 }
